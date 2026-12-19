@@ -1,0 +1,46 @@
+/*
+ * Segoe UI Web (West European), as Outlook on the web declares it (analysis/95-webmail.md §6.3): the second name of
+ * Fluent's font stack. An installed Segoe UI is used first; else the owner's files under [webmail] assets_dir
+ * (served at /mail/assets/, never bundled). main.tsx loads this file only when the server reports those files
+ * (<meta name="exmail-fonts">), so a server without them makes no font requests.
+ */
+@font-face {
+  font-family: 'Segoe UI Web (West European)';
+  font-weight: 100;
+  font-display: swap;
+  src: local('Segoe UI Light'), local('SegoeUI-Light'),
+    url('/mail/assets/fonts/segoeui-westeuropean/segoeui-light.woff2') format('woff2'),
+    url('/mail/assets/fonts/segoeui-westeuropean/segoeui-light.woff') format('woff');
+}
+@font-face {
+  font-family: 'Segoe UI Web (West European)';
+  font-weight: 300;
+  font-display: swap;
+  src: local('Segoe UI Semilight'), local('SegoeUI-Semilight'),
+    url('/mail/assets/fonts/segoeui-westeuropean/segoeui-semilight.woff2') format('woff2'),
+    url('/mail/assets/fonts/segoeui-westeuropean/segoeui-semilight.woff') format('woff');
+}
+@font-face {
+  font-family: 'Segoe UI Web (West European)';
+  font-weight: 400;
+  font-display: swap;
+  src: local('Segoe UI'), local('SegoeUI'),
+    url('/mail/assets/fonts/segoeui-westeuropean/segoeui-regular.woff2') format('woff2'),
+    url('/mail/assets/fonts/segoeui-westeuropean/segoeui-regular.woff') format('woff');
+}
+@font-face {
+  font-family: 'Segoe UI Web (West European)';
+  font-weight: 600;
+  font-display: swap;
+  src: local('Segoe UI Semibold'), local('SegoeUI-Semibold'),
+    url('/mail/assets/fonts/segoeui-westeuropean/segoeui-semibold.woff2') format('woff2'),
+    url('/mail/assets/fonts/segoeui-westeuropean/segoeui-semibold.woff') format('woff');
+}
+@font-face {
+  font-family: 'Segoe UI Web (West European)';
+  font-weight: 700;
+  font-display: swap;
+  src: local('Segoe UI Bold'), local('SegoeUI-Bold'),
+    url('/mail/assets/fonts/segoeui-westeuropean/segoeui-bold.woff2') format('woff2'),
+    url('/mail/assets/fonts/segoeui-westeuropean/segoeui-bold.woff') format('woff');
+}

@@ -1,0 +1,111 @@
+# Public host name clients use; Autodiscover hands it out and the TLS certificate must match it.
+hostname = "mail.example.com"
+# Accepted email domains. The first one completes logins given as "user" or "DOMAIN\user".
+domains = ["example.com"]
+data_dir = "/var/lib/exmail"
+
+[listen]
+https = "0.0.0.0:443"
+# http = "127.0.0.1:8080"   # plain HTTP, e.g. behind a reverse proxy
+smtp = "0.0.0.0:25"          # inbound mail
+submission = "0.0.0.0:587"   # clients, STARTTLS + AUTH
+submissions = "0.0.0.0:465"  # clients, implicit TLS + AUTH
+imap = "0.0.0.0:143"
+imaps = "0.0.0.0:993"
+pop3 = "0.0.0.0:110"
+pop3s = "0.0.0.0:995"
+
+# Behind HAProxy or another reverse proxy: see docs/haproxy.md.
+# [proxy]
+# trusted = ["127.0.0.1", "10.0.1.0/24"]   # the proxies: only they may name the real client (X-Forwarded-For, PROXY protocol)
+# proxy_protocol = ["smtp", "submission", "submissions", "imap", "imaps", "pop3", "pop3s"]   # listeners that require a PROXY v1/v2 header from a trusted proxy
+# The plain-HTTP listener answers 403 to peers that are neither loopback nor trusted.
+
+# Without this section a self-signed certificate is generated in data_dir (testing only).
+# [tls]
+# cert = "/etc/exmail/fullchain.pem"
+# key  = "/etc/exmail/privkey.pem"
+
+# How message files are stored under data_dir/blobs (one file per distinct message).
+[storage]
+# "none" (default): leave compression to the filesystem (e.g. ZFS `compression=zstd`).
+# "zstd": compress new files in exmail. Can be switched any time; existing files are read either way.
+compression = "none"
+# zstd_level = 3
+# Expired Recoverable Items (RetainDeletedItemsFor, Calendar Logging age limit) are purged every 15 minutes.
+# Set to true to keep them until removed by hand.
+# disable_recoverable_items_purge = false
+
+# Check passwords against Active Directory instead of (or next to) local passwords; see docs/active-directory.md.
+# Mailboxes choose their source with `exmail user auth <address> ldap|local`; default_auth applies to the rest.
+# [ldap]
+# urls = ["ldaps://dc1.contoso.com", "ldaps://dc2.contoso.com"]   # tried in order; ldap:// means StartTLS
+# ca_file = "/etc/exmail/contoso-ca.pem"        # the domain's CA (PEM); default: the system trust store
+# login_template = "{user}@contoso.com"        # direct bind: UPN, or "CONTOSO\\{user}", or "{address}"
+# ...or search then bind (use instead of login_template):
+# bind_dn = "CN=svc-exmail,OU=Service Accounts,DC=contoso,DC=com"
+# bind_password_file = "/etc/exmail/ldap-bind.pw"   # mode 0600
+# base_dn = "DC=contoso,DC=com"
+# default_auth = "local"                       # or "ldap" for mailboxes without their own setting
+# cache_ttl_secs = 600                         # 0 = ask AD on every login; AD password changes can take this long
+# connect_timeout_secs = 5
+# timeout_secs = 10
+# insecure_skip_verify = false                 # LAB ONLY
+# allow_plaintext = false                      # LAB ONLY: ldap:// without StartTLS
+
+# Transport DNS settings (Set-TransportService): used for the queue's MX lookups, DNS block lists and Sender ID.
+# [dns]
+# external_dns_adapter_enabled = true   # true: the system's resolver (/etc/resolv.conf); false: the servers below
+# external_dns_servers = ["10.0.0.53"]
+# external_dns_protocol_option = "Any"  # Any | UseUdpOnly | UseTcpOnly
+
+# Exchange's anti-spam agents on port 25 (anonymous mail only; authenticated and internal mail bypasses them).
+# Not installed by default, as on Exchange before Install-AntiSpamAgents.ps1 is run. Every sub-table is the object of
+# the cmdlet named, with its defaults. Full reference: docs/antispam.md.
+# [antispam]
+# enabled = true                        # Install-AntiSpamAgents.ps1
+# scl_junk_threshold = 4                # Set-OrganizationConfig -SCLJunkThreshold (Junk E-mail rule, store driver)
+#
+# [antispam.ip_block_list]              # Connection Filtering, Add-IPBlockListEntry
+# [[antispam.ip_block_list.entries]]
+# ip_range = "198.51.100.0/24"          # or ip_address = "198.51.100.7"
+# expiration_time = "2027-01-01T00:00:00Z"
+# [[antispam.ip_allow_list.entries]]    # beats the block list and skips every other agent
+# ip_address = "203.0.113.25"
+# [[antispam.block_list_providers]]     # Add-IPBlockListProvider
+# name = "example-rbl"
+# lookup_domain = "rbl.example.net"
+# bitmask_match = "0.0.0.2"             # or any_match = true, or ip_addresses_match = ["127.0.0.2"]
+#
+# [antispam.recipient_filter]           # Set-RecipientFilterConfig
+# blocked_recipients = ["nobody@example.com"]
+#
+# [antispam.sender_filter]              # Set-SenderFilterConfig
+# blocked_senders = ["spammer@example.net"]
+# blocked_domains = ["example.org"]
+# blocked_domain_and_subdomains = ["example.biz"]
+#
+# [antispam.sender_id]                  # Set-SenderIdConfig: SPF of the purported responsible address
+# spoofed_domain_action = "StampStatus" # StampStatus | Reject | Delete
+#
+# [antispam.content_filter]             # Set-ContentFilterConfig (no SmartScreen; SCL comes from custom words only)
+# scl_reject_threshold = 7
+# quarantine_mailbox = "quarantine@example.com"
+# [[antispam.content_filter.phrases]]   # Add-ContentFilterPhrase
+# phrase = "lottery winner"
+# influence = "BadWord"                 # BadWord: SCL 9; GoodWord: SCL 0
+
+# Outlook on the web (/owa). The OWA client files are not part of exmail: copy `V15/ClientAccess/Owa` from your own
+# Exchange installation to this server and name the directory here (see analysis/90-owa.md).
+# [owa]
+# client_dir = "/srv/owa-client"
+# forms = true                    # forms-based logon like Exchange's default; false = HTTP Basic only
+# private_timeout_minutes = 480   # registry PrivateTimeout (private computer), 1..43200
+# public_timeout_minutes = 15     # registry PublicTimeout
+
+# Additional modern web mail client at /mail/ (not part of Exchange; /owa/ stays the Exchange client). Off by default:
+# without it /mail/ answers like any unknown path.
+# [webmail]
+# enabled = true
+# product_name = "Mail"
+# assets_dir = "/srv/webmail-assets"   # owner-provided fonts/icons/CSS, served read-only under /mail/assets/

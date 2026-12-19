@@ -1,0 +1,40 @@
+[package]
+name = "ex-eas"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow = "1.0.105"
+axum = "0.8.9"
+base64 = "0.23.1"
+chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
+ex-auth = { version = "0.1.0", path = "../ex-auth" }
+ex-cal = { version = "0.1.0", path = "../ex-cal" }
+ex-core = { version = "0.1.0", path = "../ex-core" }
+ex-directory = { version = "0.1.0", path = "../ex-directory" }
+ex-pim = { version = "0.1.0", path = "../ex-pim" }
+ex-http = { version = "0.1.0", path = "../ex-http" }
+ex-smtp = { version = "0.1.0", path = "../ex-smtp" }
+ex-store = { version = "0.1.0", path = "../ex-store" }
+ex-wbxml = { version = "0.1.0", path = "../ex-wbxml" }
+flate2 = "1.1.11"
+mail-parser = "1.0.4"
+rand = "0.10.4"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+sha2 = "0.11.3"
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "sqlite", "macros"] }
+tokio = { version = "1.54.1", features = ["full"] }
+tracing = "0.1.44"
+unicode-normalization = "0.1.26"
+ex-assist = { version = "0.1.0", path = "../ex-assist" }
+ex-ews = { version = "0.1.0", path = "../ex-ews" }
+x509-parser = { version = "0.18", features = ["verify"] }
+
+[dev-dependencies]
+http-body-util = "0.1.5"
+rcgen = "0.14.11"
+tempfile = "3.27.0"
+tower = "0.5"

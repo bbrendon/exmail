@@ -1,0 +1,42 @@
+[package]
+name = "ex-auth"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+argon2 = "0.6.0"
+aws-lc-rs = "1"
+base64 = "0.23.1"
+ex-core = { version = "0.1.0", path = "../ex-core" }
+ex-directory = { version = "0.1.0", path = "../ex-directory" }
+ex-store = { version = "0.1.0", path = "../ex-store" }
+getrandom = "0.4.3"
+hmac = "0.13.0"
+ldap3 = { version = "0.12.1", default-features = false, features = ["tls-native"] }
+md-5 = "0.11.0"
+md4 = "0.11.0"
+native-tls = { version = "0.2", features = ["vendored"] }
+picky-asn1 = "0.10"
+picky-asn1-der = "0.5"
+picky-krb = "0.13.3"
+rustls-pemfile = "2.2.0"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+sha1 = "0.11.0"
+sha2 = "0.11.3"
+subtle = "2.6.1"
+thiserror = "2.0.21"
+tokio = { version = "1", features = ["net", "rt", "sync", "time"] }
+tracing = "0.1.44"
+x509-parser = "0.18"
+
+[dev-dependencies]
+rcgen = "0.14.11"
+tempfile = "3.27.0"
+tokio = { version = "1.54.1", features = ["full"] }
+tokio-rustls = "0.26.6"
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+openssl = { version = "0.10", features = ["vendored"] }
+tokio-openssl = "0.6"

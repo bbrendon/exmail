@@ -1,0 +1,36 @@
+[package]
+name = "ex-directory"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Directory resolution on top of ex-store: groups, permissions, recipient resolution, booking standing, plus the Exchange Management Shell commands of `exmail`"
+
+[dependencies]
+base64 = "0.23.1"
+bytes = "1.12.2"
+chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
+ex-core = { version = "0.1.0", path = "../ex-core" }
+ex-cal = { version = "0.1.0", path = "../ex-cal" }
+ex-pim = { version = "0.1.0", path = "../ex-pim" }
+ex-store = { version = "0.1.0", path = "../ex-store" }
+http-body-util = "0.1.5"
+hyper = { version = "1.13.0", features = ["client", "http1"] }
+hyper-util = { version = "0.1.21", features = ["tokio"] }
+quick-xml = "0.42.0"
+rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+rustls-native-certs = "0.8.5"
+rustls-pemfile = "2.2.0"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync", "time", "net"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs", "tls12"] }
+tracing = "0.1.44"
+uuid = { version = "1.29.3", features = ["v4"] }
+regex = "1.13.1"
+
+[dev-dependencies]
+tempfile = "3.27.0"
+tokio = { version = "1.54.1", features = ["full"] }
+image = { version = "0.25.10", default-features = false, features = ["png"] }

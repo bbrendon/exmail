@@ -1,0 +1,33 @@
+[package]
+name = "ex-smtp"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow = "1.0.105"
+base64 = "0.22"
+chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
+ex-assist = { version = "0.1.0", path = "../ex-assist" }
+ex-auth = { version = "0.1.0", path = "../ex-auth" }
+ex-cal = { version = "0.1.0", path = "../ex-cal" }
+ex-core = { version = "0.1.0", path = "../ex-core" }
+ex-directory = { version = "0.1.0", path = "../ex-directory" }
+ex-pim = { version = "0.1.0", path = "../ex-pim" }
+ex-http = { version = "0.1.0", path = "../ex-http" }
+ex-store = { version = "0.1.0", path = "../ex-store" }
+ex-rules = { version = "0.1.0", path = "../ex-rules" }
+hickory-resolver = "0.26.4"
+mail-parser = "1.0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1.54.1", features = ["full"] }
+tokio-rustls = "0.26.6"
+socket2 = "0.6"
+tracing = "0.1.44"
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+rcgen = "0.14.11"
+tempfile = "3"

@@ -1,0 +1,30 @@
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+}
+
+body {
+  /* Fluent's default stack, which is OWA's (analysis/95-webmail.md §1.2). */
+  font-family: 'Segoe UI', 'Segoe UI Web (West European)', -apple-system, BlinkMacSystemFont, Roboto, 'Helvetica Neue', sans-serif;
+  overflow: hidden;
+}
+
+/* The app's FluentProvider (not its portals) fills the page. */
+#app-provider {
+  height: 100%;
+}
+
+/*
+ * The width of the message list, shared by the title bar search (which lines up with it). Outlook: 557px at 1465,
+ * 380px at 1024 (the reading pane keeps about 366px), full width in the single-pane layout (§3).
+ */
+:root {
+  --wm-list-w: min(557px, max(280px, calc(100vw - 644px)));
+}
+
+/* Message list: the hover actions replace the item's icons while the pointer is over it (Outlook). */
+.wm-row .wm-actions { visibility: hidden; }
+.wm-row:hover .wm-actions { visibility: visible; }
+.wm-row:hover .wm-icons { visibility: hidden; }

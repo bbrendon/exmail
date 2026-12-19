@@ -1,0 +1,11 @@
+[package]
+name = "ex-rules"
+description = "Inbox rules (MS-OXORULE): MAPI wire types, restriction and rule-action codecs, and the delivery-time rule evaluator"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ex-core = { path = "../ex-core" }
+uuid = { version = "1.29.3", features = ["v4", "v5"] }

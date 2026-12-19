@@ -1,0 +1,10 @@
+target/
+dist/
+analysis/raw/
+exchange-install/
+.claude-home/
+tests/e2e/.venv/
+.git/
+**/__pycache__/
+*.log
+webmail/node_modules/

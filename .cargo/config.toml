@@ -1,0 +1,4 @@
+# Parallel agents each run cargo: cap jobs per cargo process so they don't oversubscribe the 32 cores
+# (about cores / concurrent agents). scripts/verify-subset.sh sets CARGO_BUILD_JOBS itself, which overrides this.
+[build]
+jobs = 6

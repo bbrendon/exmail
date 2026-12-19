@@ -1,0 +1,58 @@
+[Unit]
+Description=exmail Exchange-compatible mail server
+After=network-online.target
+Wants=network-online.target
+# exmail refuses to start without its configuration; install.sh writes it and enables the unit.
+ConditionPathExists=/etc/exmail/exmail.toml
+
+[Service]
+Type=simple
+User=exmail
+Group=exmail
+ExecStart=/usr/local/bin/exmail --config /etc/exmail/exmail.toml serve
+# Reload the TLS certificate and key without dropping connections (`systemctl reload exmail`). Certificates only:
+# a changed exmail.toml or a new binary needs `systemctl restart exmail`.
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=2
+Environment=RUST_LOG=info
+UMask=0027
+LimitNOFILE=65536
+
+# --- Sandboxing, chosen to work inside an unprivileged LXC container (Proxmox, Debian 12/13) ---
+# Everything below is a mount-namespace or seccomp feature of the container's own systemd. Mount-namespace options
+# (ProtectSystem, ProtectHome, PrivateTmp, ReadWritePaths) need the container option `nesting=1`
+# (Proxmox: Options > Features > Nesting; `pct set <id> --features nesting=1`), which Proxmox's Debian
+# template setup enables by default for unprivileged containers. If the service fails with status=226/NAMESPACE,
+# enable nesting, or create a drop-in (`systemctl edit exmail`) that resets the failing option, e.g.
+#   [Service]
+#   ProtectSystem=
+#   ProtectHome=
+#   PrivateTmp=no
+
+# Bind 25/443/465/587/993/995 (all below 1024) without running as root.
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=yes
+# The whole file system is read-only except the data directory (store.db, blobs/, queue/, the generated
+# self-signed certificate). The configuration and certificates in /etc/exmail are only read.
+ProtectSystem=strict
+ReadWritePaths=/var/lib/exmail
+ProtectHome=yes
+PrivateTmp=yes
+# glibc's getaddrinfo asks the kernel for interface addresses over netlink; AF_UNIX for the journal/syslog socket.
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+# Deliberately NOT set, because they fail or are pointless in an unprivileged container (the host kernel, /dev and
+# cgroups are not the container's to restrict, and remounting /proc/sys or /sys read-only is denied there):
+#   PrivateDevices, ProtectKernelTunables, ProtectKernelModules, ProtectKernelLogs, ProtectControlGroups, ProtectClock,
+#   PrivateNetwork, PrivateUsers, ProtectProc, ProcSubset.
+# On a normal host or VM you can add them.
+
+[Install]
+WantedBy=multi-user.target

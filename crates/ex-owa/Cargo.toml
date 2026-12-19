@@ -1,0 +1,45 @@
+[package]
+name = "ex-owa"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+aws-lc-rs = "1"
+axum = "0.8.9"
+ammonia = "4"
+chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
+ex-cal = { version = "0.1.0", path = "../ex-cal" }
+base64 = "0.23.1"
+ex-assist = { version = "0.1.0", path = "../ex-assist" }
+ex-auth = { version = "0.1.0", path = "../ex-auth" }
+ex-core = { version = "0.1.0", path = "../ex-core" }
+ex-directory = { version = "0.1.0", path = "../ex-directory" }
+ex-eas = { version = "0.1.0", path = "../ex-eas" }
+ex-ews = { version = "0.1.0", path = "../ex-ews" }
+ex-http = { version = "0.1.0", path = "../ex-http" }
+ex-pim = { version = "0.1.0", path = "../ex-pim" }
+ex-rules = { version = "0.1.0", path = "../ex-rules" }
+ex-smtp = { version = "0.1.0", path = "../ex-smtp" }
+ex-store = { version = "0.1.0", path = "../ex-store" }
+flate2 = "1.1.11"
+form_urlencoded = "1.2.2"
+futures-util = "0.3.34"
+getrandom = "0.4.3"
+hmac = "0.13.0"
+percent-encoding = "2.3.2"
+quick-xml = "0.42.0"
+serde_json = "1.0.154"
+sha2 = "0.11.3"
+tokio = { version = "1.54.1", features = ["full"] }
+tracing = "0.1.44"
+x509-parser = "0.18"
+uuid = { version = "1.29.3", features = ["v4"] }
+
+[dev-dependencies]
+ex-wbxml = { version = "0.1.0", path = "../ex-wbxml" }
+sqlx = { version = "0.9.1", default-features = false, features = ["sqlite", "runtime-tokio"] }
+tempfile = "3.27.0"
+rcgen = { version = "0.14.11", features = ["aws_lc_rs"] }
+image = { version = "0.25.10", default-features = false, features = ["png"] }

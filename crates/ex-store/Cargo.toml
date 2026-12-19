@@ -1,0 +1,31 @@
+[package]
+name = "ex-store"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ex-rules = { path = "../ex-rules" }
+base64 = "0.23.1"
+chrono = { version = "0.4.45", default-features = false, features = ["clock", "std", "serde"] }
+hex = "0.4.3"
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "gif", "bmp"] }
+mail-parser = "1.0.4"
+md-5 = "0.11.0"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+sha2 = "0.11.3"
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "sqlite", "macros", "migrate", "chrono", "json"] }
+thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = ["fs", "rt", "macros", "sync"] }
+tracing = "0.1.44"
+uuid = { version = "1.29.3", features = ["v5", "v4"] }
+zstd = "0.14.5"
+
+[dev-dependencies]
+serde_json = "1.0.154"
+sqlx = { version = "0.9.1", default-features = false, features = ["sqlite", "runtime-tokio"] }
+tempfile = "3.27.0"
+tokio = { version = "1.54.1", features = ["full"] }
+uuid = "1.29.3"

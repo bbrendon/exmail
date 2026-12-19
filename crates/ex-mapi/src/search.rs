@@ -1,0 +1,434 @@
+//! Search folders (MS-OXCFOLD RopSetSearchCriteria / RopGetSearchCriteria).
+//!
+//! Exchange populates a search folder in a background task and a client polls the search state (or waits for the
+//! search-complete notification). Here the search folder keeps only its criteria; the results are evaluated over the
+//! scope whenever a table, a count or an open asks for them, so they are always current and a search is complete the
+//! moment RopSetSearchCriteria returns (the Rebuild bit is never seen).
+
+use crate::env::Env;
+use crate::ids::StoreId;
+use crate::objects::Obj;
+use crate::props::ec;
+use crate::restrict::{MapSource, Restriction};
+use crate::rights::sd;
+use crate::rop::{EC_NOT_FOUND, EC_NULL_OBJECT, EmsmdbSession, fail, ok};
+use crate::ropids as id;
+use crate::view::ItemView;
+use crate::wire::{Reader, WireResult, Writer};
+use ex_store::{SearchCriteria, search_state as st};
+use std::collections::HashSet;
+
+/// `ecNotSearchFolder`, `ecSearchFolder`, `ecSearchFolderScopeViolation`, `ecNestedSearchChainTooDeep`,
+/// `ecSearchEvaluationInProgress`, `ecNotInitialized`.
+pub const EC_NOT_SEARCH_FOLDER: u32 = 0x0000_0461;
+pub const EC_SEARCH_FOLDER: u32 = 0x0000_0460;
+pub const EC_SCOPE_VIOLATION: u32 = 0x0000_0490;
+pub const EC_NESTED_TOO_DEEP: u32 = 0x0000_049D;
+pub const EC_NOT_INITIALIZED: u32 = 0x8004_0605;
+
+/// SetSearchCriteriaFlags.
+const F_STOP: u32 = 0x01;
+const F_RESTART: u32 = 0x02;
+const F_RECURSIVE: u32 = 0x04;
+const F_SHALLOW: u32 = 0x08;
+const F_FOREGROUND: u32 = 0x10;
+const F_BACKGROUND: u32 = 0x20;
+const F_CONTENT_INDEXED: u32 = 0x1_0000;
+const F_NON_CONTENT_INDEXED: u32 = 0x2_0000;
+const F_STATIC: u32 = 0x4_0000;
+const F_STATISTICS_ONLY: u32 = 0x100_0000;
+/// All bits `EnumValidator.IsValidValue` accepts.
+const F_VALID: u32 = F_STOP | F_RESTART | F_RECURSIVE | F_SHALLOW | F_FOREGROUND | F_BACKGROUND | 0x4000 | F_CONTENT_INDEXED | F_NON_CONTENT_INDEXED | F_STATIC | 0x80_0000 | F_STATISTICS_ONLY | 0x200_0000 | 0x400_0000 | 0x800_0000;
+
+/// What Exchange stores for a search folder nobody set a restriction on: `RestrictionTrue`.
+const RESTRICTION_TRUE: &[u8] = &[0x83];
+/// Nested searches may be at most this deep (`SearchFolder.MaxNestedSearchDepth`).
+const MAX_NESTED_DEPTH: u32 = 10;
+
+fn validate_flags(f: u32) -> Result<(), u32> {
+    if f & !F_VALID != 0 {
+        return Err(ec::INVALID_PARAMETER);
+    }
+    let both = |a: u32, b: u32| f & a != 0 && f & b != 0;
+    if both(F_STOP, F_RESTART) || both(F_RECURSIVE, F_SHALLOW) || both(F_FOREGROUND, F_BACKGROUND) || both(F_CONTENT_INDEXED, F_NON_CONTENT_INDEXED) {
+        return Err(ec::INVALID_PARAMETER);
+    }
+    if f & F_STATISTICS_ONLY != 0 && f & (F_CONTENT_INDEXED | F_STATIC) != (F_CONTENT_INDEXED | F_STATIC) {
+        return Err(ec::INVALID_PARAMETER);
+    }
+    Ok(())
+}
+
+fn new_state(flags: u32, existing: u32, changed: bool) -> u32 {
+    let mut s = 0;
+    if flags & F_RECURSIVE != 0 {
+        s |= st::RECURSIVE;
+    }
+    if flags & F_FOREGROUND != 0 {
+        s |= st::FOREGROUND;
+    }
+    if flags & F_NON_CONTENT_INDEXED != 0 {
+        s |= st::TWIR_TOTALLY;
+    }
+    if flags & F_STATIC != 0 {
+        s |= st::STATIC;
+    }
+    if flags & F_STATISTICS_ONLY != 0 {
+        s |= st::STATISTICS_ONLY;
+    }
+    let rebuild = flags & F_RESTART != 0
+        || changed
+        || (s & st::RECURSIVE) != (existing & st::RECURSIVE)
+        || (s & st::STATIC) != (existing & st::STATIC)
+        || (s & st::STATISTICS_ONLY) != (existing & st::STATISTICS_ONLY)
+        || (s & st::TWIR_TOTALLY != 0 && existing & st::TWIR_TOTALLY == 0)
+        || existing & 0x1000_0000 != 0;
+    if rebuild {
+        s |= st::RUNNING | st::REBUILD;
+    }
+    s
+}
+
+/// The restriction of the criteria (`None`: everything matches).
+fn restriction_of(c: &SearchCriteria) -> Option<Restriction> {
+    let bytes = c.restriction.as_deref().filter(|b| *b != RESTRICTION_TRUE)?;
+    Restriction::read(&mut Reader::new(bytes)).ok()
+}
+
+fn has_content_restriction(r: &Restriction) -> bool {
+    match r {
+        Restriction::Content { .. } => true,
+        Restriction::And(v) | Restriction::Or(v) => v.iter().any(has_content_restriction),
+        Restriction::Not(i) | Restriction::Sub { inner: i, .. } | Restriction::Count { inner: i, .. } => has_content_restriction(i),
+        Restriction::Comment { inner } => inner.as_deref().is_some_and(has_content_restriction),
+        _ => false,
+    }
+}
+
+/// The folders a search looks into: the scope, or for a recursive search the scope and everything below it.
+/// Search folders and internal folders are not entered.
+pub(crate) fn scope_folders(env: &Env, c: &SearchCriteria) -> Vec<i64> {
+    let mut out: Vec<i64> = Vec::new();
+    let mut seen: HashSet<i64> = HashSet::new();
+    for &f in &c.scope {
+        if env.folders.get(f).is_none() || !seen.insert(f) {
+            continue;
+        }
+        out.push(f);
+        if c.recursive() && !env.folders.get(f).is_some_and(|x| x.is_search()) {
+            let mut stack = vec![f];
+            while let Some(p) = stack.pop() {
+                for k in env.folders.children(p) {
+                    if k.is_search() || k.special.is_some() || out.len() > 100_000 || !seen.insert(k.id) {
+                        continue;
+                    }
+                    out.push(k.id);
+                    stack.push(k.id);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The messages of a search folder: those of the scope the restriction accepts. Search population
+/// (`SearchFolder.DoSearchPopulation`) evaluates the restriction over the messages (not the associated ones) of the
+/// scope folders; a search folder in the scope contributes its own results.
+pub(crate) async fn results(env: &Env, folder: i64) -> Vec<ItemView> {
+    results_at(env, folder, 0).await
+}
+
+fn results_at<'a>(env: &'a Env, folder: i64, depth: u32) -> std::pin::Pin<Box<dyn std::future::Future<Output = Vec<ItemView>> + Send + 'a>> {
+    Box::pin(async move {
+        let Some(c) = env.folders.search(folder) else { return Vec::new() };
+        results_of(env, c, depth).await
+    })
+}
+
+fn results_of<'a>(env: &'a Env, c: &'a SearchCriteria, depth: u32) -> std::pin::Pin<Box<dyn std::future::Future<Output = Vec<ItemView>> + Send + 'a>> {
+    Box::pin(async move {
+        if depth >= MAX_NESTED_DEPTH {
+            return Vec::new();
+        }
+        if let Some(frozen) = &c.frozen {
+            // A static search lists the messages it found (those still there).
+            let mut out = Vec::new();
+            for id in frozen {
+                if let Ok(it) = env.store().item(env.account(), *id).await {
+                    let ov = env.store().item_overlay(env.account(), it.id).await.unwrap_or_default();
+                    out.push(ItemView::new(it, crate::pv::from_blobs(&ov)));
+                }
+            }
+            return out;
+        }
+        let restriction = restriction_of(c);
+        let mut tags = Vec::new();
+        if let Some(r) = &restriction {
+            r.tags(&mut tags);
+        }
+        let mut out: Vec<ItemView> = Vec::new();
+        let mut seen: HashSet<i64> = HashSet::new();
+        for src in scope_folders(env, c) {
+            let mut candidates: Vec<ItemView> = Vec::new();
+            if env.folders.search(src).is_some() {
+                // Nested search: the scope folder's results; the restriction applies on top.
+                candidates = results_at(env, src, depth + 1).await;
+            } else if let Ok(items) = env.store().items_filtered(env.account(), src, Some(false)).await {
+                let mut overlays = env.store().folder_item_overlays(env.account(), src).await.unwrap_or_default();
+                let creators = if env.access.full { Default::default() } else { env.store().folder_item_creators(env.account(), src).await.unwrap_or_default() };
+                for it in items {
+                    // Only the messages the user may see (the contents table rule).
+                    let creator = !env.access.full && creators.get(&it.id) == Some(&env.access.user);
+                    if !env.message_allows(src, creator, sd::VIEW_ITEM, true) {
+                        continue;
+                    }
+                    let ov = overlays.remove(&it.id).map(|b| crate::pv::from_blobs(&b)).unwrap_or_default();
+                    candidates.push(ItemView::new(it, ov));
+                }
+            }
+            for mut iv in candidates {
+                if !seen.insert(iv.item.id) {
+                    continue;
+                }
+                if let Some(r) = &restriction {
+                    let mut vals = Vec::with_capacity(tags.len());
+                    for t in &tags {
+                        if let Some(v) = iv.get(env, *t).await {
+                            vals.push((*t, v));
+                        }
+                    }
+                    if !r.matches(&MapSource(&vals)) {
+                        continue;
+                    }
+                }
+                out.push(iv);
+            }
+        }
+        out
+    })
+}
+
+/// Does the restriction reference something the store refuses? Same rules as RopRestrict on a contents table
+fn restriction_error(env: &Env, r: &Restriction) -> Option<u32> {
+    if matches!(r, Restriction::Unsupported(_)) {
+        return Some(crate::table::EC_NOT_SUPPORTED);
+    }
+    let mut tags = Vec::new();
+    r.tags_with_column_use(&mut tags);
+    for (tag, needs_column) in tags {
+        if crate::named::is_named_id(tag.id()) && env.named.key_of(tag.id()).is_none() {
+            return Some(crate::table::EC_NOT_SUPPORTED);
+        }
+        if let Some(code) = crate::schema::message_restriction_error_for(tag.0, needs_column) {
+            return Some(code);
+        }
+    }
+    None
+}
+
+/// Depth of the chain of searches below a scope folder that is itself a search folder.
+fn nested_depth(env: &Env, scope_folder: i64, myself: i64, depth: u32) -> Result<u32, u32> {
+    let Some(sf) = env.folders.search(scope_folder) else { return Ok(0) };
+    if scope_folder == myself || depth > MAX_NESTED_DEPTH {
+        return Err(EC_SCOPE_VIOLATION);
+    }
+    let mut n = 1;
+    if sf.state != 0 && !sf.recursive() && sf.scope.len() == 1 {
+        n += nested_depth(env, sf.scope[0], myself, depth + 1)?;
+    }
+    Ok(n)
+}
+
+/// Longest chain of dynamic searches whose (shallow) scope contains `folder`.
+fn backlink_depth(env: &Env, folder: i64, depth: u32) -> u32 {
+    if depth > MAX_NESTED_DEPTH {
+        return depth;
+    }
+    let mut best = depth;
+    for c in env.folders.searches() {
+        if !c.is_static() && !c.recursive() && c.scope.contains(&folder) {
+            best = best.max(backlink_depth(env, c.folder_id, depth + 1));
+        }
+    }
+    best
+}
+
+impl EmsmdbSession {
+    /// RopSetSearchCriteria.
+    pub(crate) async fn rop_set_search_criteria(&mut self, env: &Env, r: &mut Reader<'_>, hs: &mut [u32], w: &mut Writer) -> WireResult<()> {
+        let _logon = r.u8()?;
+        let idx = r.u8()?;
+        let restriction = Restriction::read_sized_raw(r)?;
+        let n = r.u16()? as usize;
+        let ids = crate::rop_folder::read_ids(r, n)?;
+        let flags = r.u32()?;
+        let rop = id::SET_SEARCH_CRITERIA;
+        let Some(folder) = self.folder_at(env, hs, idx) else {
+            fail(w, rop, idx, EC_NULL_OBJECT);
+            return Ok(());
+        };
+        let code = self.set_search_criteria(env, folder, restriction, &ids, flags).await;
+        match code {
+            Ok(()) => ok(w, rop, idx),
+            Err(code) => fail(w, rop, idx, code),
+        }
+        Ok(())
+    }
+
+    async fn set_search_criteria(&mut self, env: &Env, folder: i64, restriction: Option<(Vec<u8>, Restriction)>, ids: &[StoreId], flags: u32) -> Result<(), u32> {
+        if let Some((_, r)) = &restriction
+            && let Some(code) = restriction_error(env, r)
+        {
+            return Err(code);
+        }
+        if !env.folder_allows(folder, sd::WRITE_PROPERTY, true) {
+            return Err(crate::rop::EC_ACCESS_DENIED);
+        }
+        let Some(cur) = env.folders.search(folder) else { return Err(EC_NOT_SEARCH_FOLDER) };
+        validate_flags(flags)?;
+        let mut crit = cur.clone();
+        if flags & F_STOP != 0 {
+            // Stopping a running search makes it static; anything else is a no-op.
+            if crit.state & st::RUNNING != 0 {
+                // The folder's stored results stay as they are and nothing tracks new mail for it any more, so
+                // the search keeps what it found up to now; a later delivery does not appear in it.
+                if crit.frozen.is_none() {
+                    crit.frozen = Some(results_of(env, &crit, 0).await.iter().map(|i| i.item.id).collect());
+                }
+                crit.state = (crit.state | st::STATIC) & !(st::RUNNING | st::REBUILD);
+                self.save_criteria(env, &crit).await?;
+            }
+            return Ok(());
+        }
+        // The scope: ascending without duplicates; folders that are not of this mailbox do not exist.
+        let mut scope: Vec<i64> = Vec::with_capacity(ids.len());
+        let mut foreign = false;
+        for sid in ids {
+            match env.folder_row(*sid).await {
+                Some(f) => scope.push(f),
+                None => foreign = true,
+            }
+        }
+        scope.sort_unstable();
+        scope.dedup();
+        let scope_given = !ids.is_empty();
+        // IsScopeChanged: nothing given and nothing stored is an error.
+        let scope_changed = if scope_given {
+            foreign || crit.scope.is_empty() || crit.scope != scope
+        } else if crit.scope.is_empty() {
+            return Err(EC_NOT_INITIALIZED);
+        } else {
+            false
+        };
+        let new_bytes = restriction.as_ref().map(|(b, _)| b.as_slice());
+        let stored = crit.restriction.as_deref().unwrap_or(RESTRICTION_TRUE);
+        let restriction_changed = new_bytes.is_some_and(|b| b != stored);
+        let state = new_state(flags, crit.state, scope_changed || restriction_changed);
+        if state & st::REBUILD == 0 {
+            return Ok(());
+        }
+        let new_scope = if scope_given { scope.clone() } else { crit.scope.clone() };
+        if foreign {
+            return Err(EC_NOT_FOUND);
+        }
+        let mut depth = 0;
+        for f in &new_scope {
+            if env.folders.get(*f).is_none() {
+                return Err(EC_NOT_FOUND);
+            }
+            if env.folders.search(*f).is_some() {
+                if new_scope.len() > 1 || state & st::RECURSIVE != 0 {
+                    return Err(EC_SCOPE_VIOLATION);
+                }
+                depth = depth.max(nested_depth(env, *f, folder, 0)?);
+            }
+        }
+        if depth + backlink_depth(env, folder, 0) >= MAX_NESTED_DEPTH {
+            return Err(EC_NESTED_TOO_DEEP);
+        }
+        if restriction_changed {
+            crit.restriction = new_bytes.map(<[u8]>::to_vec);
+        }
+        crit.scope = new_scope;
+        crit.set_flags = flags;
+        // The search finishes at once: Exchange's population task ends with the Rebuild bit cleared (and Running too
+        // for a static search) and the kind of evaluation recorded (full text index or the table scan).
+        let has_content = restriction_of(&crit).as_ref().is_some_and(has_content_restriction);
+        let kind = if has_content && flags & F_NON_CONTENT_INDEXED == 0 { st::CI_TOTALLY } else { st::TWIR_TOTALLY };
+        let mut done = state & !(st::REBUILD | st::TWIR_TOTALLY | st::CI_TOTALLY) | kind;
+        if done & st::STATIC != 0 {
+            done &= !st::RUNNING;
+        }
+        crit.state = done;
+        // A static search keeps what it found now; a dynamic one is evaluated when read.
+        crit.frozen = None;
+        if done & st::STATIC != 0 {
+            crit.frozen = Some(results_of(env, &crit, 0).await.iter().map(|i| i.item.id).collect());
+        }
+        self.save_criteria(env, &crit).await?;
+        // The population task raises a SearchComplete notification when it ends.
+        self.notify.search_complete(folder);
+        Ok(())
+    }
+
+    async fn save_criteria(&mut self, env: &Env, crit: &SearchCriteria) -> Result<(), u32> {
+        match env.store().save_search_criteria(env.account(), crit).await {
+            Ok(()) => {
+                self.folders_dirty = true;
+                Ok(())
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "SetSearchCriteria failed");
+                Err(ec::GENERAL_FAILURE)
+            }
+        }
+    }
+
+    /// RopGetSearchCriteria.
+    pub(crate) fn rop_get_search_criteria(&mut self, env: &Env, r: &mut Reader<'_>, hs: &mut [u32], w: &mut Writer) -> WireResult<()> {
+        let logon = r.u8()?;
+        let idx = r.u8()?;
+        let _unicode = r.u8()? != 0;
+        let want_restriction = r.u8()? != 0;
+        let want_folders = r.u8()? != 0;
+        let rop = id::GET_SEARCH_CRITERIA;
+        let Some(folder) = self.folder_at(env, hs, idx) else {
+            fail(w, rop, idx, EC_NULL_OBJECT);
+            return Ok(());
+        };
+        if !env.folder_allows(folder, sd::READ_PROPERTY, true) {
+            fail(w, rop, idx, crate::rop::EC_ACCESS_DENIED);
+            return Ok(());
+        }
+        let Some(c) = env.folders.search(folder) else {
+            fail(w, rop, idx, EC_NOT_SEARCH_FOLDER);
+            return Ok(());
+        };
+        // Asking for the restriction implies reading the folders; no scope yet is ecNotInitialized.
+        if c.scope.is_empty() {
+            fail(w, rop, idx, EC_NOT_INITIALIZED);
+            return Ok(());
+        }
+        ok(w, rop, idx);
+        if want_restriction {
+            let b = c.restriction.as_deref().unwrap_or(RESTRICTION_TRUE);
+            w.u16(b.len() as u16).bytes(b);
+        } else {
+            w.u16(0);
+        }
+        w.u8(logon);
+        if want_folders {
+            w.u16(c.scope.len() as u16);
+            for f in &c.scope {
+                crate::ids::fid_for_folder_row(*f).write(w);
+            }
+        } else {
+            w.u16(0);
+        }
+        w.u32(c.state);
+        Ok(())
+    }
+}
+
+#[allow(unused_imports)]
+use Obj as _;

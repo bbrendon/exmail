@@ -1,0 +1,39 @@
+[package]
+name = "ex-mapi"
+description = "MAPI over HTTP: EMSMDB (/mapi/emsmdb) and NSPI (/mapi/nspi) endpoints"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ex-core = { path = "../ex-core" }
+ex-http = { path = "../ex-http" }
+ex-store = { path = "../ex-store" }
+ex-rules = { path = "../ex-rules" }
+axum = "0.8.9"
+uuid = { version = "1.29.3", features = ["v4", "v5"] }
+bytes = "1.12.2"
+tokio = { version = "1.54.1", features = ["full"] }
+futures-util = { version = "0.3.34", features = ["std"] }
+tracing = "0.1.44"
+chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
+mail-parser = "1.0.4"
+mail-builder = "2.0.1"
+sha1 = "0.11.0"
+serde_json = "1.0.154"
+ex-pim = { version = "0.1.0", path = "../ex-pim" }
+ex-smtp = { version = "0.1.0", path = "../ex-smtp" }
+serde = "1.0.229"
+ex-directory = { version = "0.1.0", path = "../ex-directory" }
+ex-assist = { version = "0.1.0", path = "../ex-assist" }
+ex-cal = { version = "0.1.0", path = "../ex-cal" }
+
+base64 = "0.23.1"
+md-5 = "0.11.0"
+
+[dev-dependencies]
+ex-auth = { path = "../ex-auth" }
+http-body-util = "0.1.5"
+tempfile = "3.27.0"
+toml = "1.2.3"

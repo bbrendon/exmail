@@ -1,0 +1,113 @@
+# Expected (volatile) differences between the lab's answers and exmail's, for tests/live/mapi_regress.py.
+# One rule per line: key=glob pairs that must all match a finding (keys: case rop kind obj field lab local; `_` in a
+# glob stands for a space). A `#` line above a rule says why the rule is safe. kind is one of result, cascade,
+# lab-only, local-only, missing, extra, value. Findings no rule matches are real differences.
+
+# --- a follow-on of an earlier failure -----------------------------------------------------------------------
+# After a ROP the lab answered ok and exmail did not (that one is reported on its own), the replay lacks the object
+# the later ROPs address (handle 0x4B9 / ecNotFound). The first failure is always reported, so nothing is hidden.
+kind=cascade
+
+# --- ids, change numbers, ICS state: depend on the order the server allocated them -----------------------------
+# A folder's change number / PCL / CN set: every server numbers its changes differently; what counts is that the
+# property is present (a missing/extra property is still reported, only a different value is not).
+kind=value field=0E230003*
+kind=value field=65E30102*
+# ICS state properties (IdsetGiven, CnsetSeen, CnsetSeenFAI, CnsetRead, the final state blob): idsets of the ids each
+# server allocated. exmail's are checked by its own unit tests; two servers' idsets are never equal.
+kind=value field=40170003*
+kind=value field=40210003*
+kind=value field=67960102*
+kind=value field=67D20102*
+kind=value field=67DA0102*
+kind=value field=67930102*
+# An idset that is empty in the lab (nothing downloaded) and absent in exmail, or the other way round.
+kind=missing field=40170003*
+kind=missing field=67960102*
+kind=extra field=40170003*
+kind=extra field=67960102*
+
+# --- the lab mailbox holds data exmail's test mailbox does not ---------------------------------------------------
+# Messages (with their recipients/attachments) the lab sent in a content sync, and the per-message progress markers
+# that come with them. The recorded mailbox is the lab's, the replayed one is a fresh account.
+kind=lab-only obj=message*
+kind=local-only obj=message*
+kind=lab-only obj=IncrSyncProgressPerMsg
+kind=local-only obj=IncrSyncProgressPerMsg
+kind=lab-only obj=IncrSyncRead
+kind=local-only obj=IncrSyncRead
+# Property values of such messages (matched ones): ids, times, bodies of lab-only mail.
+kind=value obj=message*
+
+# --- state the lab mailbox had from earlier sessions and background assistants, not server behaviour in the recording --------
+# The Managed Folder Assistant marks a folder it has not processed with PidTagRetentionFlags = NeedsRescan (0x80)
+# (ElcEventProcessor, RetentionAndArchiveFlags.NeedsRescan); exmail runs no assistants, no ROP or client reads it.
+kind=missing field=301D0003*
+# Inbox properties written by earlier sessions of the lab mailbox: the reminders search folder Outlook created (36D5), the
+# UMVoicemail and AllItems default folders created on first use (35EB, 35EE: DefaultFolderManager LocationEntryIdStrategy, the
+# folders are created lazily, `AlwaysDeferInitialization`), and the store's caches of the configuration messages and the
+# conversation topic hashes of messages the replayed mailbox does not have (OwnerLogonUserConfigurationCache 3646,
+# ConversationTopicHashEntries 3660).
+kind=missing obj=IncrSyncChg:'Inbox' field=35EB0102*
+kind=missing obj=IncrSyncChg:'Inbox' field=35EE0102*
+kind=missing obj=IncrSyncChg:'Inbox' field=36460102*
+kind=missing obj=IncrSyncChg:'Inbox' field=36600102*
+kind=missing obj=IncrSyncChg:'Inbox' field=36D50102*
+# The well-known folder pointers a client extends with the folders it created (RSS Feeds 0x8001, 0x800F, the Sync Issues tree,
+# the Local Freebusy message): the lab's lists are longer than a fresh mailbox's. The fresh-mailbox shape is checked by
+# view.rs unit tests.
+kind=value obj=IncrSyncChg:'Inbox' field=36D81102*
+kind=value obj=IncrSyncChg:'Inbox' field=36D90102*
+kind=value obj=IncrSyncChg:'Inbox' field=36E41102*
+# PidTagAssociatedContentCount: the lab's Inbox and Calendar hold Outlook/OWA configuration messages (FAI) a fresh mailbox lacks.
+kind=value field=36170003*
+# RopSynchronizationImportMessageMove names its source folder and message with 22-byte SourceKeys: the GUID of the
+# replica they live in plus their global counter. This recording names the LAB mailbox's replica GUIDs, and no other
+# mailbox knows them. Exchange (ExchangeId.CreateFrom22ByteArray -> ReplidGuidMap.GetReplidFromGuid) registers an
+# unknown GUID under a fresh REPLID, so IcsContentUploadContext.ImportMessageMove finds no folder with that id and
+# answers CreateNotFound (LID 41880) -> ecNotFound, which is what exmail answers. The lab answered
+# SyncClientChangeNewer (0x00040821) only because the source keys named its own replica and its own saved message.
+case=cached-sync-upload rop=Rop0x78 kind=result
+
+# --- named properties, client-created folders and client-written properties of the lab mailbox (re-verified against the recordings) ---
+# GetPropertyIdsFromNames with flags=0 (no create) asks for names the lab's client had registered in an earlier session (the
+# dump starts later); the lab database answers its id (33173 = 0x8195 for the PSETID_Sharing name), a fresh account has none and
+# Exchange answers 0 for a name that is not registered. Only that exact answer pair is expected.
+rop=GetPropertyIdsFromNames kind=result lab=*named_ids_?0,_0,_33173,_0,_0?* local=*named_ids_?0,_0,_0,_0,_0?*
+# SetSearchCriteria of calendar-create-online restricts on the named ids 0x811B and 0x8196, numbers the lab database gave names its
+# client registered before the recording (the slice has no GetPropertyIdsFromNames for them) and that the replay sends verbatim.
+# A named id the mailbox does not know is ecNotSupported (Restriction.ToSearchCriteria, restriction_error in search.rs).
+case=calendar-create-online i=144 rop=SetSearchCriteria kind=result lab=*->_ok* local=*ecNotSupported*
+# The lab folders the user and Outlook created before the recording (RSS Feeds, Team calendar, Projects, 2026, Q4, Ärger & Übung and
+# Outlook's Quick Step Settings): the hierarchy sync sends them, the fresh mailbox has none. They are the seven folder ids
+# (0x16fcb6/7, 0x5296..0x529a) the content-sync part opens next, which the replay cannot map (see the OpenFolder rule below).
+case=cached-first-sync rop=FastTransferSourceGetBuffer kind=lab-only obj=IncrSyncChg:'RSS_Feeds'
+case=cached-first-sync rop=FastTransferSourceGetBuffer kind=lab-only obj=IncrSyncChg:'Team_calendar'
+case=cached-first-sync rop=FastTransferSourceGetBuffer kind=lab-only obj=IncrSyncChg:'Ärger_&_Übung'
+case=cached-first-sync rop=FastTransferSourceGetBuffer kind=lab-only obj=IncrSyncChg:'Projects'
+case=cached-first-sync rop=FastTransferSourceGetBuffer kind=lab-only obj=IncrSyncChg:'Quick_Step_Settings'
+case=cached-first-sync rop=FastTransferSourceGetBuffer kind=lab-only obj=IncrSyncChg:'2026'
+case=cached-first-sync rop=FastTransferSourceGetBuffer kind=lab-only obj=IncrSyncChg:'Q4'
+# The first of those folders the replay opens (0x16fcb6): the id belongs to a lab-only folder, so it is ecNotFound here; the six
+# after it fail the same way and are reported as cascade.
+case=cached-first-sync i=169 rop=OpenFolder kind=result lab=*->_ok* local=*ecNotFound*
+# PidTagExtendedFolderFlags (0x36DA0102) is written by the client (Outlook SetProperties, MS-OXCFOLD) and Exchange sets it for no
+# default folder (no store code does); the lab's Calendar, its hidden {06967759-...} folder and its Inbox hold what Outlook stored
+# in an earlier session. Where the recording itself sets it, exmail stores the same value and nothing differs.
+case=cached-first-sync kind=missing obj=IncrSyncChg:'Calendar' field=36DA0102*
+case=cached-first-sync kind=missing obj=IncrSyncChg:'{06967759-274D-40B2-A3EB-D7F9E73727D7}' field=36DA0102*
+case=cached-sync-upload kind=missing obj=IncrSyncChg:'Inbox' field=36DA0102*
+# The lab's content sync of a folder that holds messages ends its first FastTransfer buffer Partial (the lab-only messages above);
+# the fresh folder is empty, so exmail finishes in that buffer and sends the state and end markers there.
+case=cached-first-sync i=523 rop=FastTransferSourceGetBuffer kind=local-only obj=IncrSync[SE]*
+case=cached-first-sync i=1060 rop=FastTransferSourceGetBuffer kind=local-only obj=IncrSync[SE]*
+case=cached-first-sync i=1078 rop=FastTransferSourceGetBuffer kind=local-only obj=IncrSync[SE]*
+
+# --- the lab's Junk E-mail Rule was saved by a user's Outlook; exmail generates it itself -------------------------------
+# The ICS stream pairs the subject-less hidden `IPM.ExtendedRule.Message` (JunkEmailRule) of both servers. The lab's copy was
+# last saved by the recording user's client, so the store stamped the creator/last-modifier and delivery-style properties
+# (importance, sensitivity, search key, sender/creator address, internet message id, ...) and the progress marker carries its
+# size; exmail's is made by the server from the config (ex-mapi/src/junk_rule.rs) and has only the rule properties.
+kind=missing obj=message:|*IPM.ExtendedRule.Message*
+kind=value obj=message:|*IPM.ExtendedRule.Message*
+case=cached-first-sync kind=value obj=IncrSyncProgressPerMsg field=00000003*
