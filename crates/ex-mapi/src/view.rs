@@ -622,7 +622,8 @@ impl ItemView {
         }
         // Categories live in the keyword list shared with IMAP.
         if let Some(def) = env.named.def_of(idn)
-            && std::ptr::eq(def, keywords_def())
+            // By name: a `const` definition has no single address, so a pointer comparison depends on the optimizer.
+            && def.canonical == keywords_def().canonical
         {
             return if it.keywords.is_empty() { None } else { Some(PropValue::MvUnicode(it.keywords.clone())) };
         }

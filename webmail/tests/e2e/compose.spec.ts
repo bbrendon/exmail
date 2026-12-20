@@ -211,7 +211,7 @@ test('reply and forward quote the original; drafts autosave, reopen, pop out', a
   await expect(pane.getByRole('heading', { name: 'Project kickoff' })).toBeVisible();
 
   // Reply from the reading pane: to the sender, RE:, the cursor above Outlook's quote block.
-  await pane.getByRole('toolbar', { name: 'Message actions' }).getByRole('button', { name: 'Reply', exact: true }).click();
+  await pane.getByRole('toolbar', { name: 'Message actions' }).getByRole('menuitem', { name: 'Reply', exact: true }).click();
   const form = page.getByTestId('compose');
   await expect(form.getByRole('textbox', { name: 'Subject' })).toHaveValue('RE: Project kickoff');
   await expect(form.getByRole('group', { name: 'To recipients' }).getByText('Carol Sender')).toBeVisible();
@@ -245,7 +245,7 @@ test('reply and forward quote the original; drafts autosave, reopen, pop out', a
   await expect(form.getByRole('textbox', { name: 'Subject' })).toHaveValue('FW: Project kickoff');
   await expect(form.getByRole('combobox', { name: 'To' })).toBeFocused();
   await expect(body).toContainText('Kickoff is on Monday at nine.');
-  await page.keyboard.type(`${ERIN},`);
+  await page.keyboard.type(`${ERIN};`);
   await expect(form.getByRole('group', { name: 'To recipients' }).getByText(ERIN)).toBeVisible();
   // The top of the body (above the quoted original).
   await body.click({ position: { x: 20, y: 12 } });

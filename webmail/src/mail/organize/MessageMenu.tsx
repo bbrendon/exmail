@@ -5,17 +5,15 @@
 // read/flag tags are), Categorize ▸, then Report junk (Not junk in Junk Email) and Print. With several messages
 // selected the commands act on all of them and the answers and Print are left out. Pin, Ignore and Mark complete
 // follow Flag; Ignore acts on every selected row's conversation. Round 3 (§7.26): 365's order is Mark as read, Pin,
-// Categorize, Flag, Rules (Manage rules / Create rule), Set quick actions; Ignore moved into Advanced actions; no Quick steps.
+// Categorize, Flag, Rules (Manage rules / Create rule), Set quick actions; Round 5 (§7.30): Ignore is top level after Block, View = Open in new tab / View message details, Advanced actions = Create task; no Quick steps.
 
-import { Menu, MenuDivider, MenuItem, MenuList, MenuPopover, MenuTrigger, makeStyles, type PositioningVirtualElement } from '@fluentui/react-components';
+import { Menu, MenuDivider, MenuItem, MenuList, MenuPopover, makeStyles, type PositioningVirtualElement } from '@fluentui/react-components';
 import {
   Archive20Regular,
   ArrowForward20Regular,
   ArrowReply20Regular,
   ArrowReplyAll20Regular,
-  ArrowSwap20Regular,
   ArrowDownload20Regular,
-  Copy20Regular,
   Delete20Regular,
   Eye20Regular,
   FolderMail20Regular,
@@ -26,30 +24,30 @@ import {
   DismissCircle20Regular,
   Flag20Regular,
   Settings20Regular,
+  Add20Regular,
+  Info20Regular,
+  Open20Regular,
+  PersonAvailable20Regular,
   MoreHorizontal20Regular,
   FlagOff20Regular,
   Pin20Regular,
   PinOff20Regular,
-  Folder20Regular,
-  FolderArrowRight20Regular,
   MailRead20Regular,
   MailUnread20Regular,
-  Print20Regular,
   ShieldCheckmark20Regular,
   ShieldError20Regular,
 } from '@fluentui/react-icons';
-import { useMemo, type ReactElement, type ReactNode } from 'react';
+import { useMemo, useState } from 'react';
 import type { MailFolder, MessageSummary } from '../../api/types';
 import { owa, shellVars, type ThemeName } from '../../theme';
-import { CategorizeSubmenu } from '../categories/Categorize';
-import { FlagSubmenu } from '../automation/FlagMenu';
+import { AssignPolicySubmenu } from '../AssignPolicy';
+import { CategorizeRowSubmenu, FlagRowSubmenu, FolderPickDialog, MoveCopySubmenu, NewFolderDialog, Submenu } from './rowSubmenus';
+import { useEscapeToClose } from './useEscape';
 import { senderAddress, type MessageExtras } from '../messageExtras';
 
 const useStyles = makeStyles({
   list: { minWidth: '172px' },
   reply: { color: owa('menuReply') },
-  move: { color: owa('menuMove') },
-  submenu: { maxHeight: '60vh', overflowY: 'auto' },
 });
 
 export interface MessageMenuActions {
@@ -71,47 +69,12 @@ export interface MessageMenuActions {
   onManageCategories?: () => void;
   /** Report junk (`true`) / Not junk. */
   onJunk?: (ids: string[], junk: boolean) => void;
-  onPrint?: (m: MessageSummary) => void;
-  /** Move to Focused / Other (`other`), or "Always move" the sender (Inbox with Focused Inbox on). */
+  /** Move to Other inbox / Always move (Focused Inbox on in the Inbox). */
   onClassify?: (ids: string[], other: boolean, always: boolean) => void;
+  /** Create a folder (Move > Create a new folder). */
+  onCreateFolder?: (name: string) => Promise<MailFolder>;
   /** Copy, Rules, Block, Download, Find related, View (messageExtras.tsx). */
   extras?: MessageExtras;
-}
-
-/** A submenu of folders (Move, Copy, Rules > Always move messages from ...). */
-function FolderSubmenu({ label, icon, folders, onPick, disabled }: { label: string; icon: ReactElement; folders: MailFolder[]; onPick: (f: MailFolder) => void; disabled?: boolean }) {
-  const styles = useStyles();
-  return (
-    <Menu>
-      <MenuTrigger disableButtonEnhancement>
-        <MenuItem icon={icon} disabled={disabled || folders.length === 0}>
-          {label}
-        </MenuItem>
-      </MenuTrigger>
-      <MenuPopover>
-        <MenuList className={styles.submenu}>
-          {folders.map((f) => (
-            <MenuItem key={f.id} icon={<Folder20Regular />} onClick={() => onPick(f)}>
-              {f.displayName}
-            </MenuItem>
-          ))}
-        </MenuList>
-      </MenuPopover>
-    </Menu>
-  );
-}
-
-function Submenu({ label, icon, children }: { label: string; icon?: ReactElement; children: ReactNode }) {
-  return (
-    <Menu>
-      <MenuTrigger disableButtonEnhancement>
-        <MenuItem icon={icon}>{label}</MenuItem>
-      </MenuTrigger>
-      <MenuPopover>
-        <MenuList>{children}</MenuList>
-      </MenuPopover>
-    </Menu>
-  );
 }
 
 export interface MessageMenuProps extends MessageMenuActions {
@@ -144,28 +107,52 @@ export function MessageMenu({
   onPin,
   onIgnore,
   onCategorize,
-  onClearCategories,
   onNewCategory,
   onManageCategories,
   onJunk,
-  onPrint,
   onClassify,
+  onCreateFolder,
   extras,
 }: MessageMenuProps) {
   const styles = useStyles();
   const target = useMemo<PositioningVirtualElement | undefined>(
-    () => {
-      if (!at) return undefined;
-      // The menu opens at the pointer but is moved up so that all of it fits (365 does not scroll its row menu): about 32px
-      // an item; a menu taller than the window scrolls.
-      // 120px stay free below it for the submenu of its last items. The height is a guess from the item count.
-      const est = 40 + 32 * (messages.length === 1 ? 22 : 18);
-      const y = Math.max(8, Math.min(at.y, window.innerHeight - 8 - est - 120));
-      return { getBoundingClientRect: () => ({ x: at.x, y, top: y, left: at.x, bottom: y, right: at.x, width: 0, height: 0 }) as DOMRect };
-    },
-    [at, messages.length],
+    () => (at ? { getBoundingClientRect: () => ({ x: at.x, y: at.y, top: at.y, left: at.x, bottom: at.y, right: at.x, width: 0, height: 0 }) as DOMRect } : undefined),
+    [at],
   );
-  if (!at || messages.length === 0) return null;
+  // The dialogs of Move > Select a different folder / Create a new folder / Move all messages from... outlive the menu.
+  const [dialog, setDialog] = useState<{ kind: 'pick' | 'new' | 'all'; copy: boolean; messages: MessageSummary[] } | null>(null);
+  useEscapeToClose(at !== null, onClose);
+  const dialogs = dialog && (
+    <>
+      {dialog.kind !== 'new' && (
+        <FolderPickDialog
+          title={dialog.kind === 'all' ? 'Move all messages from...' : dialog.copy ? 'Copy to folder' : 'Move to folder'}
+          action={dialog.copy ? 'Copy' : 'Move'}
+          folders={moveTargets}
+          onClose={() => setDialog(null)}
+          onPick={(f) => {
+            const ms = dialog.messages;
+            setDialog(null);
+            if (dialog.kind === 'all') extras?.onRuleMove(ms[0], f.id, f.displayName);
+            else if (dialog.copy) extras?.onCopy(ms.map((m) => m.id), f.id);
+            else onMove(ms.map((m) => m.id), f.id);
+          }}
+        />
+      )}
+      {dialog.kind === 'new' && onCreateFolder && (
+        <NewFolderDialog
+          onClose={() => setDialog(null)}
+          onCreate={async (name) => {
+            const f = await onCreateFolder(name);
+            const ids = dialog.messages.map((m) => m.id);
+            if (dialog.copy) extras?.onCopy(ids, f.id);
+            else onMove(ids, f.id);
+          }}
+        />
+      )}
+    </>
+  );
+  if (!at || messages.length === 0) return dialogs || null;
   const ids = messages.map((m) => m.id);
   const one = messages.length === 1 ? messages[0] : undefined;
   const anyUnread = messages.some((m) => !m.isRead);
@@ -179,13 +166,15 @@ export function MessageMenu({
   const noDrafts = messages.every((m) => !m.isDraft);
   // In Deleted Items the command undoes an Ignore; elsewhere it ignores.
   const stopIgnoring = inDeleted && messages.some((m) => m.isIgnored === true);
-  // Focused messages offer Other, the others offer Focused.
-  const toOther = messages.every((m) => m.inferenceClassification !== 'other');
   const copyTargets = moveTargets;
   const auto = extras?.automation;
+  const ignore = !!onIgnore && noDrafts && (!inDeleted || messages.some((m) => m.isIgnored === true));
+  const single = !!extras && !!one && !one.isDraft;
   const targets = moveTargets.filter((f) => !messages.every((m) => m.parentFolderId === f.id));
   return (
-    <Menu open onOpenChange={(_, d) => !d.open && onClose()} positioning={{ target, position: 'below', align: 'start' }}>
+    <>
+    {dialogs}
+    <Menu open onOpenChange={(_, d) => !d.open && onClose()} positioning={{ target, position: 'after', align: 'top', autoSize: 'height', overflowBoundaryPadding: 8 }}>
       <MenuPopover data-testid="message-menu" style={{ ...shellVars(theme), maxHeight: 'calc(100vh - 16px)', overflowY: 'auto' }}>
         <MenuList className={styles.list}>
           {one && !one.isDraft && (
@@ -209,8 +198,28 @@ export function MessageMenu({
               Archive
             </MenuItem>
           )}
-          <FolderSubmenu label="Move" icon={<FolderArrowRight20Regular className={styles.move} />} folders={targets} onPick={(f) => onMove(ids, f.id)} />
-          {extras && <FolderSubmenu label="Copy" icon={<Copy20Regular className={styles.move} />} folders={copyTargets} onPick={(f) => extras.onCopy(ids, f.id)} />}
+          <MoveCopySubmenu
+            kind="move"
+            onArchive={inArchive ? undefined : () => onArchive(ids)}
+            messages={messages}
+            folders={targets}
+            onPick={(f) => onMove(ids, f.id)}
+            onSelect={() => setDialog({ kind: 'pick', copy: false, messages })}
+            onCreate={() => onCreateFolder && setDialog({ kind: 'new', copy: false, messages })}
+            onClassify={onClassify && noDrafts ? onClassify : undefined}
+            onMoveAll={extras && one && senderAddress(one) ? () => setDialog({ kind: 'all', copy: false, messages }) : undefined}
+          />
+          {extras && (
+            <MoveCopySubmenu
+              kind="copy"
+              messages={messages}
+              folders={copyTargets}
+              onPick={(f) => extras.onCopy(ids, f.id)}
+              onSelect={() => setDialog({ kind: 'pick', copy: true, messages })}
+              onCreate={() => onCreateFolder && setDialog({ kind: 'new', copy: true, messages })}
+              onClipboard={() => void navigator.clipboard?.writeText(messages.map((m) => [m.subject, m.from?.emailAddress.address ?? '', m.bodyPreview ?? ''].join('\n')).join('\n\n'))}
+            />
+          )}
           <MenuDivider />
           <MenuItem icon={anyUnread ? <MailRead20Regular /> : <MailUnread20Regular />} onClick={() => onRead(ids, anyUnread)}>
             {anyUnread ? 'Mark as read' : 'Mark as unread'}
@@ -221,16 +230,10 @@ export function MessageMenu({
             </MenuItem>
           )}
           {onCategorize && (
-            <CategorizeSubmenu
-              messages={messages}
-              onToggle={(name, on) => onCategorize(ids, name, on)}
-              onClear={() => onClearCategories?.(ids)}
-              onNew={() => onNewCategory?.(ids)}
-              onManage={() => onManageCategories?.()}
-            />
+            <CategorizeRowSubmenu messages={messages} onToggle={(name, on) => onCategorize(ids, name, on)} onNew={() => onNewCategory?.(ids)} onManage={() => onManageCategories?.()} />
           )}
           {auto && onComplete ? (
-            <FlagSubmenu messages={messages} automation={auto} onComplete={(ms, complete) => onComplete(ms.map((m) => m.id), complete)} />
+            <FlagRowSubmenu messages={messages} automation={auto} onComplete={(ms, complete) => onComplete(ms.map((m) => m.id), complete)} />
           ) : (
             <>
               <MenuItem icon={anyUnflagged ? <Flag20Regular /> : <FlagOff20Regular />} onClick={() => onFlag(ids, anyUnflagged)}>
@@ -252,8 +255,12 @@ export function MessageMenu({
             // 365 (owa.mail.runtime "Manage rules" `LwJzWc`, "Create rule"): the first opens the Rules page, the second the
             // small "Create a rule" dialog for the sender.
             <Submenu label="Rules" icon={<FolderMail20Regular />}>
-              <MenuItem onClick={() => extras.onCreateRule()}>Manage rules</MenuItem>
-              <MenuItem onClick={() => (auto ? auto.createRuleDialog(one) : extras.onCreateRule())}>Create rule</MenuItem>
+              <MenuItem icon={<Settings20Regular />} onClick={() => extras.onCreateRule()}>
+                Manage rules
+              </MenuItem>
+              <MenuItem icon={<Add20Regular />} onClick={() => (auto ? auto.createRuleDialog(one) : extras.onCreateRule())}>
+                Create rule
+              </MenuItem>
             </Submenu>
           )}
           {auto && (
@@ -282,17 +289,31 @@ export function MessageMenu({
             </>
           )}
           {extras && noDrafts && (
-            <Submenu label="Block" icon={<PersonProhibited20Regular />}>
-              <MenuItem onClick={() => extras.onBlock(messages, true)}>Block sender</MenuItem>
-              <MenuItem onClick={() => extras.onBlock(messages, false)}>Never block sender</MenuItem>
+            <Submenu label="Block" icon={<PersonProhibited20Regular />} minWidth={159}>
+              <MenuItem icon={<PersonProhibited20Regular />} onClick={() => extras.onBlock(messages, true)}>
+                Block sender
+              </MenuItem>
+              <MenuItem icon={<PersonAvailable20Regular />} onClick={() => extras.onBlock(messages, false)}>
+                Never block sender
+              </MenuItem>
             </Submenu>
+          )}
+          {ignore && (
+            // 365: Ignore is a top-level item after Block (owa.mail.runtime `Ignore`); Deleted Items offers Stop ignoring.
+            <MenuItem icon={<DismissCircle20Regular />} onClick={() => onIgnore(inDeleted ? messages.filter((m) => m.isIgnored === true) : messages, !stopIgnoring)}>
+              {stopIgnoring ? 'Stop ignoring' : 'Ignore'}
+            </MenuItem>
           )}
           {extras && one && (
             <>
               <MenuDivider />
-              <Submenu label="Download" icon={<ArrowDownload20Regular />}>
-                <MenuItem onClick={() => extras.onDownload(one)}>Download as EML</MenuItem>
-                <MenuItem onClick={() => extras.onDownloadHeaders(one)}>Download headers</MenuItem>
+              <Submenu label="Download" icon={<ArrowDownload20Regular />} minWidth={153}>
+                <MenuItem icon={<ArrowDownload20Regular />} onClick={() => extras.onDownload(one)}>
+                  Download as EML
+                </MenuItem>
+                <MenuItem icon={<ArrowDownload20Regular />} onClick={() => extras.onDownload(one, 'msg')}>
+                  Download as MSG
+                </MenuItem>
               </Submenu>
               <Submenu label="Find related" icon={<Search20Regular />}>
                 <MenuItem disabled={!senderAddress(one)} onClick={() => extras.onFindRelated(one, 'sender')}>
@@ -300,50 +321,26 @@ export function MessageMenu({
                 </MenuItem>
                 <MenuItem onClick={() => extras.onFindRelated(one, 'conversation')}>Messages in this conversation</MenuItem>
               </Submenu>
-              <Submenu label="View" icon={<Eye20Regular />}>
-                <MenuItem onClick={() => extras.onViewDetails(one)}>View message details</MenuItem>
-                <MenuItem onClick={() => extras.onViewSource(one)}>View message source</MenuItem>
-                <MenuItem onClick={() => extras.onOpenWindow(one)}>Open in new window</MenuItem>
+              <Submenu label="View" icon={<Eye20Regular />} minWidth={199}>
+                <MenuItem icon={<Open20Regular />} onClick={() => extras.onOpenWindow(one)}>
+                  Open in new tab
+                </MenuItem>
+                <MenuItem icon={<Info20Regular />} onClick={() => extras.onViewSource(one)}>
+                  View message details
+                </MenuItem>
               </Submenu>
             </>
           )}
-          {onClassify && noDrafts && (
-            <>
-              <MenuDivider />
-              <MenuItem icon={<ArrowSwap20Regular />} onClick={() => onClassify(ids, toOther, false)}>
-                {toOther ? 'Move to Other' : 'Move to Focused'}
-              </MenuItem>
-              <MenuItem icon={<ArrowSwap20Regular />} onClick={() => onClassify(ids, toOther, true)}>
-                {toOther ? 'Always move to Other' : 'Always move to Focused'}
-              </MenuItem>
-            </>
-          )}
-          {(() => {
-            // 365 "Advanced actions" (`Cmd9Ie`): its items are not in the saved bundles (they come from the service);
-            // the ones Exchange can do are here: Ignore (on every selected row, §7.10), and for one message Create rule
-            // and View source.
-            const ignore = onIgnore && noDrafts && (!inDeleted || messages.some((m) => m.isIgnored === true));
-            const single = extras && one && !one.isDraft;
-            if (!ignore && !single) return null;
-            return (
-              <Submenu label="Advanced actions" icon={<MoreHorizontal20Regular />}>
-                {ignore && (
-                  <MenuItem icon={<DismissCircle20Regular />} onClick={() => onIgnore(inDeleted ? messages.filter((m) => m.isIgnored === true) : messages, !stopIgnoring)}>
-                    {stopIgnoring ? 'Stop ignoring' : 'Ignore'}
-                  </MenuItem>
-                )}
-                {single && <MenuItem onClick={() => (auto ? auto.createRuleDialog(one) : extras.onCreateRule())}>Create rule</MenuItem>}
-                {single && <MenuItem onClick={() => extras.onViewSource(one)}>View message source</MenuItem>}
-              </Submenu>
-            );
-          })()}
-          {one && onPrint && (
-            <MenuItem icon={<Print20Regular />} onClick={() => onPrint(one)}>
-              Print
-            </MenuItem>
+          {single && (
+            // 365 "Advanced actions" (`Cmd9Ie`, last item): Assign policy (retention tags) and Create task; the rest is cloud.
+            <Submenu label="Advanced actions" icon={<MoreHorizontal20Regular />} minWidth={145}>
+              <AssignPolicySubmenu kind="message" id={one.id} onError={extras.notify} />
+              <MenuItem onClick={() => extras.onCreateTask(one)}>Create task</MenuItem>
+            </Submenu>
           )}
         </MenuList>
       </MenuPopover>
     </Menu>
+    </>
   );
 }

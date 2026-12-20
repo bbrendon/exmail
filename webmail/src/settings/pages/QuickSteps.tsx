@@ -13,7 +13,7 @@ import { takeNewQuickStep } from '../../mail/automation/intent';
 import { ACTION_TYPES, actionLabel, stepComplete } from '../../mail/automation/quickSteps';
 import type { QuickStep, QuickStepAction, QuickStepActionType } from '../../mail/automation/types';
 import { useMasterCategories } from '../../mail/categories/store';
-import { Hint, Page, errorText } from '../parts';
+import { Hint, ListToolbar, Page, SrHeading, errorText } from '../parts';
 import type { MailFolder } from '../../api/types';
 
 const useStyles = makeStyles({
@@ -50,14 +50,13 @@ export function QuickStepsPage() {
     <Page title="Quick steps" noFooter>
       <Hint>Quick steps are like rules but applied manually per message. With them, you can take multiple actions on a message in one click.</Hint>
       {error && <Text style={{ color: tokens.colorPaletteRedForeground1, display: 'block', marginTop: 8 }}>{error}</Text>}
-      <div style={{ marginTop: 12 }}>
-        <Button appearance="primary" icon={<Add20Regular />} disabled={steps.length >= MAX_QUICK_STEPS} onClick={() => setEditing({ step: blank(), isNew: true })}>
+      <ListToolbar label="Search quick steps by name" value={q} onChange={setQ}>
+        <Button style={{ paddingInline: 22 }} icon={<Add20Regular />} disabled={steps.length >= MAX_QUICK_STEPS} onClick={() => setEditing({ step: blank(), isNew: true })}>
           Add quick step
         </Button>
-        {steps.length >= MAX_QUICK_STEPS && <Hint>You have reached the maximum number of quick steps, please delete a quick step to add another.</Hint>}
-      </div>
-      {/* 365: "Search quick steps by name" (`Sk8dyd`) above the list. */}
-      <Input style={{ marginTop: 12, width: '100%', maxWidth: 360 }} aria-label="Search quick steps by name" placeholder="Search quick steps by name" value={q} onChange={(_, d) => setQ(d.value)} />
+      </ListToolbar>
+      {steps.length >= MAX_QUICK_STEPS && <Hint>You have reached the maximum number of quick steps, please delete a quick step to add another.</Hint>}
+      <SrHeading>Quick steps list</SrHeading>
       {loaded && steps.length === 0 && (
         <div style={{ marginTop: 12 }}>
           <Hint>You haven't created any quick steps yet</Hint>

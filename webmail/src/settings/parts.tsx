@@ -4,6 +4,8 @@
 
 import {
   Button,
+  InfoButton,
+  Input,
   MessageBar,
   MessageBarBody,
   Spinner,
@@ -13,15 +15,20 @@ import {
   makeStyles,
   tokens,
 } from '@fluentui/react-components';
-import { TextBold20Regular, TextItalic20Regular, TextUnderline20Regular } from '@fluentui/react-icons';
+import { Search20Regular, TextBold20Regular, TextItalic20Regular, TextUnderline20Regular } from '@fluentui/react-icons';
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { ApiError } from '../api/client';
 
 const useStyles = makeStyles({
+  // 365's information buttons are 14px (a native button would take the browser's 13.33px).
+  info: { fontSize: tokens.fontSizeBase300 },
   page: { display: 'flex', flexDirection: 'column', minHeight: 0, height: '100%' },
-  body: { flex: 1, minHeight: 0, overflowY: 'auto', paddingRight: '24px', paddingBottom: '16px' },
-  heading: { fontSize: tokens.fontSizeBase500, lineHeight: tokens.lineHeightBase500, fontWeight: tokens.fontWeightSemibold, color: tokens.colorNeutralForeground1, margin: '0 0 12px' },
-  section: { fontSize: tokens.fontSizeBase400, lineHeight: tokens.lineHeightBase400, fontWeight: tokens.fontWeightSemibold, color: tokens.colorNeutralForeground1, margin: '20px 0 4px' },
+  body: { flex: 1, minHeight: 0, overflowY: 'auto', paddingRight: 0, paddingBottom: '16px' },
+  // Live 365 (settings-* captures): the page heading is 20px / 600 on a 20px line and as wide as its text; a section
+  // heading is a full-width 14px / 400 heading whose text is a 16px label.
+  heading: { fontSize: tokens.fontSizeBase500, lineHeight: '20px', fontWeight: tokens.fontWeightSemibold, color: tokens.colorNeutralForeground1, margin: '0 0 12px', width: 'fit-content' },
+  section: { fontSize: tokens.fontSizeBase300, lineHeight: '20px', fontWeight: tokens.fontWeightRegular, color: tokens.colorNeutralForeground1, margin: '20px 0 4px' },
+  sectionLabel: { display: 'inline-block', fontSize: '16px', lineHeight: '20px', fontWeight: tokens.fontWeightSemibold },
   hint: { color: tokens.colorNeutralForeground3, display: 'block', marginBottom: '8px' },
   footer: { display: 'flex', gap: '8px', paddingTop: '12px', borderTop: `${tokens.strokeWidthThin} solid ${tokens.colorNeutralStroke2}`, flexShrink: 0 },
   editor: {
@@ -43,6 +50,8 @@ const useStyles = makeStyles({
     padding: '0 4px',
   },
   wrap: { maxWidth: '640px' },
+  toolbar: { display: 'flex', alignItems: 'center', columnGap: '8px', margin: '12px 0' },
+  srOnly: { position: 'absolute', width: '1px', height: '1px', overflow: 'hidden', clip: 'rect(0 0 0 0)', margin: 0, fontSize: tokens.fontSizeBase300, fontWeight: tokens.fontWeightRegular },
   disabled: { opacity: 0.5, pointerEvents: 'none' },
 });
 
@@ -52,10 +61,31 @@ export function errorText(e: unknown): string {
 }
 
 export function SectionHeading({ children, id }: { children: ReactNode; id?: string }) {
+  const styles = useStyles();
   return (
-    <h3 className={useStyles().section} id={id}>
-      {children}
+    <h3 className={styles.section} id={id}>
+      <span className={styles.sectionLabel}>{children}</span>
     </h3>
+  );
+}
+
+/** The "information" button beside a setting (Fluent InfoButton, 14px as in 365). */
+export function InfoTip({ content }: { content: string }) {
+  return <InfoButton className={useStyles().info} content={content} />;
+}
+
+/** A heading only a screen reader gets (365 names each list: "Inbox rules list"). */
+export function SrHeading({ children }: { children: ReactNode }) {
+  return <h3 className={useStyles().srOnly}>{children}</h3>;
+}
+
+/** 365's list header: the search box, then the buttons of the page (live captures settings-mail-rules, -quick-steps, ...). */
+export function ListToolbar({ label, value, onChange, children }: { label: string; value: string; onChange: (v: string) => void; children?: ReactNode }) {
+  return (
+    <div className={useStyles().toolbar}>
+      <Input type="search" style={{ flex: 1, minWidth: 0 }} contentBefore={<Search20Regular />} aria-label={label} placeholder={label} value={value} onChange={(_, d) => onChange(d.value)} />
+      {children}
+    </div>
   );
 }
 
@@ -103,6 +133,7 @@ export function usePageState<T>(load: () => Promise<T>, store: (value: T, origin
   }, []);
   const set = useCallback((patch: Partial<T>) => {
     setSaved(false);
+    setError(undefined);
     setValue((v) => (v === undefined ? v : { ...v, ...patch }));
   }, []);
   const dirty = value !== undefined && JSON.stringify(value) !== JSON.stringify(original);
@@ -130,31 +161,43 @@ export function usePageState<T>(load: () => Promise<T>, store: (value: T, origin
   return { value, set, dirty, saving, error, saved, version, save, discard };
 }
 
-/** A page: its heading, the content, and Save / Discard (enabled while something changed). */
-export function Page<T>({ title, state, children, noFooter, skeleton }: { title: string; state?: PageState<T>; children: ReactNode; noFooter?: boolean; skeleton?: ReactNode }) {
+/** A page: its heading, the content, and Save / Discard (enabled while something changed; `saveAlwaysEnabled`: 365's Junk email page, where both are enabled at rest, live capture settings-mail-junk-email). */
+/** `back`: above the heading (a "Back to list" button); `footer`: the page's own buttons in the pinned bar (a form with its own Save / Discard). */
+export function Page<T>({ title, state, children, noFooter, skeleton, auto, saveAlwaysEnabled, back, footer }: { title: string; state?: PageState<T>; children: ReactNode; noFooter?: boolean; skeleton?: ReactNode; auto?: boolean; saveAlwaysEnabled?: boolean; back?: ReactNode; footer?: ReactNode }) {
   const styles = useStyles();
+  // `auto`: 365's pages without a Save button store a change as soon as it is made (settings-* captures).
+  const { dirty, saving, value, error, save } = state ?? { dirty: false, saving: false, value: undefined, error: undefined, save: async () => undefined };
+  const saveRef = useRef(save);
+  saveRef.current = save;
+  useEffect(() => {
+    if (!auto || !dirty || saving || error) return;
+    const t = setTimeout(() => void saveRef.current(), 400);
+    return () => clearTimeout(t);
+  }, [auto, dirty, saving, value, error]);
   return (
     <div className={styles.page}>
       <div className={styles.body}>
+        {back}
         <h2 className={styles.heading}>{title}</h2>
         {state?.error && (
           <MessageBar intent="error" style={{ marginBottom: 12 }}>
             <MessageBarBody>{state.error}</MessageBarBody>
           </MessageBar>
         )}
-        {state?.saved && !state.dirty && (
+        {state?.saved && !state.dirty && !auto && (
           <MessageBar intent="success" style={{ marginBottom: 12 }}>
             <MessageBarBody>Your changes have been saved.</MessageBarBody>
           </MessageBar>
         )}
         {state && state.value === undefined && !state.error ? (skeleton ?? <Spinner size="small" label="Loading..." />) : children}
       </div>
-      {state && !noFooter && (
+      {footer && <div className={styles.footer}>{footer}</div>}
+      {state && !noFooter && !auto && (
         <div className={styles.footer}>
-          <Button appearance="primary" disabled={!state.dirty || state.saving} onClick={() => void state.save()}>
+          <Button appearance="primary" disabled={(!state.dirty && !saveAlwaysEnabled) || state.saving} onClick={() => void state.save()}>
             {state.saving ? 'Saving...' : 'Save'}
           </Button>
-          <Button disabled={!state.dirty || state.saving} onClick={state.discard}>
+          <Button disabled={(!state.dirty && !saveAlwaysEnabled) || state.saving} onClick={state.discard}>
             Discard
           </Button>
         </div>

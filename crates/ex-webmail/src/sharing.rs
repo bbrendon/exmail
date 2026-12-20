@@ -357,7 +357,7 @@ const LEVELS: [(&str, &str, u32); 9] = [
     ("nonEditingAuthor", "noneditingauthor", rights::ROLE_NONEDITING_AUTHOR),
     ("reviewer", "reviewer", rights::ROLE_REVIEWER),
     ("contributor", "contributor", rights::ROLE_CONTRIBUTOR),
-    ("none", "none", rights::ROLE_NONE),
+    ("none", "none", 0),
 ];
 
 /// Bits of a mail folder's permission that the dialog edits. Free/busy bits belong to calendars.
@@ -374,6 +374,9 @@ const MAIL_BITS: u32 = rights::READ_ANY
 
 fn level_name(r: u32) -> &'static str {
     let m = r & MAIL_BITS;
+    if m & !(rights::CONTACT | rights::VISIBLE) == 0 {
+        return "none";
+    }
     LEVELS.iter().find(|(_, _, v)| *v == m).map_or("custom", |(n, _, _)| n)
 }
 
@@ -486,7 +489,7 @@ async fn mail_entries(state: &AppState, owner: &Account, f: &Folder) -> Result<V
     let mut acl = state.store.folder_acl(f.id).await.map_err(store_error)?;
     for t in [Trustee::Default, Trustee::Anonymous] {
         if !acl.iter().any(|a| a.trustee == t) {
-            acl.push(ex_store::FolderAce { folder_id: f.id, trustee: t, rights: rights::ROLE_NONE });
+            acl.push(ex_store::FolderAce { folder_id: f.id, trustee: t, rights: 0 });
         }
     }
     for ace in acl {

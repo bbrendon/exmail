@@ -199,16 +199,17 @@ test('read mail: live delivery, reading pane, unread, flag, delete', async ({ pa
   await build.click();
   await expect(pane.getByRole('heading', { name: 'Build is green again' })).toBeVisible();
   await expect(build).not.toHaveAttribute('data-unread', /.*/);
-  await ribbon.getByRole('button', { name: 'Mark as unread' }).click();
+  await ribbon.getByRole('button', { name: 'Read / Unread' }).click();
   await expect(build).toHaveAttribute('data-unread', 'true');
-  await ribbon.getByRole('button', { name: 'Mark as read' }).click();
+  await ribbon.getByRole('button', { name: 'Read / Unread' }).click();
   await expect(build).not.toHaveAttribute('data-unread', /.*/);
-  await ribbon.getByRole('button', { name: 'Flag', exact: true }).click();
+  await ribbon.getByRole('button', { name: 'Flag / Unflag' }).click();
   await pointerAway(page);
   await expect(build.getByLabel('Flagged')).toBeVisible();
-  await ribbon.getByRole('button', { name: 'Unflag' }).click();
+  await ribbon.getByRole('button', { name: 'Flag / Unflag' }).click();
   await expect(build.getByLabel('Flagged')).toHaveCount(0);
   await ribbon.getByRole('button', { name: 'Move to' }).click();
+  await page.getByRole('searchbox', { name: 'Search for a folder' }).fill('Junk');
   await page.getByRole('menuitem', { name: 'Junk Email' }).click();
   await expect(build).toHaveCount(0);
   await expect(list.getByRole('option')).toHaveCount(3);
@@ -232,7 +233,8 @@ test('read mail: live delivery, reading pane, unread, flag, delete', async ({ pa
   await expect(list.getByRole('option')).toHaveCount(1);
   // The context menu moves it to Focused.
   await deals.click({ button: 'right' });
-  await page.getByRole('menuitem', { name: 'Move to Focused', exact: true }).click();
+  await page.getByTestId('message-menu').getByRole('menuitem', { name: 'Move', exact: true }).click();
+  await page.getByRole('menuitem', { name: 'Move to Focused inbox', exact: true }).click();
   await expect(deals).toHaveCount(0);
   await expect(page.getByText('Nothing in Other')).toBeVisible();
   await page.getByRole('tab', { name: 'Focused' }).click();
@@ -240,7 +242,8 @@ test('read mail: live delivery, reading pane, unread, flag, delete', async ({ pa
   await expect(list.getByRole('option', { name: /Weekly deals/ })).toBeVisible();
   // And back to Other (the rest of the test counts three Focused messages).
   await list.getByRole('option', { name: /Weekly deals/ }).click({ button: 'right' });
-  await page.getByRole('menuitem', { name: 'Move to Other', exact: true }).click();
+  await page.getByTestId('message-menu').getByRole('menuitem', { name: 'Move', exact: true }).click();
+  await page.getByRole('menuitem', { name: 'Move to Other inbox', exact: true }).click();
   await expect(list.getByRole('option')).toHaveCount(3);
 
   // Screenshots (1465x830 light and dark, 1024x830, 600x830) when asked for.

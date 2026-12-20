@@ -58,13 +58,15 @@ test('conversation cards: read receipt bar, pin, flag and mark complete', async 
   await expect(bar).toHaveCount(0);
 
   const newest = pane.getByTestId('conversation-card').first();
-  await newest.getByRole('button', { name: 'Pin this message' }).click();
+  // The row menu pins and flags (365's reading pane menu has neither Pin nor Mark complete).
+  await row(page, 'Card thread').click({ button: 'right' });
+  await page.getByTestId('message-menu').getByRole('menuitem', { name: 'Pin', exact: true }).click();
   await expect(newest.getByLabel('Pinned')).toBeVisible();
-  await expect(newest.getByRole('button', { name: 'Unpin this message' })).toBeVisible();
-  await newest.getByRole('button', { name: 'Flag this message' }).click();
-  await expect(newest.getByLabel('Flagged')).toBeVisible();
-  await newest.getByRole('button', { name: 'More actions' }).click();
+  await newest.getByRole('button', { name: 'More message actions' }).click();
   await page.getByRole('menuitem', { name: 'Flag', exact: true }).click();
+  await expect(newest.getByLabel('Flagged')).toBeVisible();
+  await row(page, 'Card thread').click({ button: 'right' });
+  await page.getByTestId('message-menu').getByRole('menuitem', { name: 'Flag', exact: true }).click();
   await page.getByRole('menuitem', { name: 'Mark complete' }).click();
   await expect(newest.getByLabel('Complete')).toBeVisible();
   await expect(newest.getByLabel('Flagged')).toHaveCount(0);
@@ -78,7 +80,7 @@ test('conversation cards: read receipt bar, pin, flag and mark complete', async 
 test('a draft opened from Drafts gets its tab', async ({ page }) => {
   await signIn(page);
   await page.getByRole('tab', { name: 'Home' }).click();
-  await page.getByRole('region', { name: 'Ribbon' }).getByRole('button', { name: 'New mail' }).click();
+  await page.getByRole('region', { name: 'Ribbon' }).getByRole('button', { name: /^New( mail)?$/ }).click();
   const form = page.getByTestId('compose');
   await form.getByRole('textbox', { name: 'Subject' }).fill('Listed draft');
   await expect(form.getByRole('status')).toContainText(/Draft saved at/, { timeout: 10_000 });
@@ -140,7 +142,6 @@ test('Ignore acts on every selected row', async ({ page }) => {
   await row(page, 'Multi beta').click({ modifiers: ['Control'] });
   await expect(list(page).locator('[data-checked]')).toHaveCount(2);
   await row(page, 'Multi beta').click({ button: 'right' });
-  await page.getByTestId('message-menu').getByRole('menuitem', { name: 'Advanced actions' }).click();
   await page.getByRole('menuitem', { name: 'Ignore', exact: true }).click();
   const dialog = page.getByTestId('ignore-dialog');
   await expect(dialog).toContainText('Ignoring these conversations');
@@ -155,17 +156,18 @@ test('Ignore acts on every selected row', async ({ page }) => {
 test('Focused: the Other bar on new mail and Move to Other in the reading pane', async ({ page }) => {
   await deliver(server.smtpPort, USER, 'carol@example.net', mail('Focus candidate', 'Carol <carol@example.net>'));
   await signIn(page);
-  // Move to Other from the reading pane's More actions.
-  await row(page, 'Focus candidate').click();
-  const pane = page.getByRole('main', { name: 'Reading Pane' });
-  await pane.getByRole('button', { name: 'More actions' }).click();
-  await page.getByRole('menuitem', { name: 'Move to Other', exact: true }).click();
+  // Move to Other from the row menu (Move > Move to Other inbox).
+  await row(page, 'Focus candidate').click(); // opening it reads it
+  await row(page, 'Focus candidate').click({ button: 'right' });
+  await page.getByTestId('message-menu').getByRole('menuitem', { name: 'Move', exact: true }).click();
+  await page.getByRole('menuitem', { name: 'Move to Other inbox', exact: true }).click();
   await expect(row(page, 'Focus candidate')).toHaveCount(0);
   await page.getByRole('tab', { name: /^Other/ }).click();
   await expect(row(page, 'Focus candidate')).toBeVisible();
-  await row(page, 'Focus candidate').click();
-  await pane.getByRole('button', { name: 'More actions' }).click();
-  await page.getByRole('menuitem', { name: 'Move to Focused', exact: true }).click();
+  await row(page, 'Focus candidate').click(); // opening it reads it
+  await row(page, 'Focus candidate').click({ button: 'right' });
+  await page.getByTestId('message-menu').getByRole('menuitem', { name: 'Move', exact: true }).click();
+  await page.getByRole('menuitem', { name: 'Move to Focused inbox', exact: true }).click();
   await expect(row(page, 'Focus candidate')).toHaveCount(0);
   await page.getByRole('tab', { name: 'Focused' }).click();
   await expect(row(page, 'Focus candidate')).toBeVisible();
@@ -189,9 +191,8 @@ test('the Classic ribbon of Calendar and People', async ({ page }) => {
   await rail.getByRole('button', { name: 'Calendar' }).click();
   await expect.poll(async () => (await ribbon.boundingBox())?.height).toBe(76);
   await ribbon.getByRole('button', { name: 'Switch layouts' }).click();
-  await page.getByRole('menuitemradio', { name: 'Classic ribbon' }).click();
   await expect.poll(async () => (await ribbon.boundingBox())?.height).toBe(136);
-  for (const g of ['New', 'Arrange', 'Go to', 'Share']) await expect(ribbon.getByRole('group', { name: g, exact: true })).toBeVisible();
+  for (const g of ['New', 'Arrange', 'Filter', 'Share']) await expect(ribbon.getByRole('group', { name: g, exact: true })).toBeVisible();
   await expect(ribbon.getByRole('group', { name: 'New' }).getByRole('button', { name: 'New event', exact: true })).toBeVisible();
   await ribbon.getByRole('group', { name: 'Arrange' }).getByRole('button', { name: 'Month', exact: true }).click();
   await expect(ribbon.getByRole('button', { name: 'Month', exact: true })).toHaveAttribute('aria-pressed', 'true');
@@ -205,6 +206,5 @@ test('the Classic ribbon of Calendar and People', async ({ page }) => {
   // Back to Simplified from People's switch.
   await rail.getByRole('button', { name: 'People' }).click();
   await ribbon.getByRole('button', { name: 'Switch layouts' }).click();
-  await page.getByRole('menuitemradio', { name: 'Simplified ribbon' }).click();
   await expect.poll(async () => (await ribbon.boundingBox())?.height).toBe(76);
 });

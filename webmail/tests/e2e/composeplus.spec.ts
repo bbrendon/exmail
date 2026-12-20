@@ -33,12 +33,27 @@ function api<T>(page: Page, path: string): Promise<T> {
   return page.evaluate(async (p) => (await fetch(`/mail/api/v1${p}`)).json(), path) as Promise<T>;
 }
 
+test('the ribbon chevron toggles the layout in place, and large menu chevrons are 12px', async ({ page }) => {
+  await signIn(page);
+  const ribbon = page.getByRole('region', { name: 'Ribbon' });
+  const toggle = ribbon.getByRole('button', { name: 'Switch layouts' });
+  await toggle.click();
+  await expect(page.getByRole('menu')).toHaveCount(0);
+  await expect.poll(async () => (await ribbon.boundingBox())?.height).toBe(136);
+  await expect(toggle).toHaveAttribute('aria-expanded', 'true');
+  const chev = ribbon.getByRole('button', { name: 'Quick steps' }).locator('svg').last();
+  await expect(chev).toBeVisible();
+  expect((await chev.boundingBox())?.width).toBeLessThanOrEqual(12);
+  await toggle.click();
+  await expect(page.getByRole('menu')).toHaveCount(0);
+  await expect.poll(async () => (await ribbon.boundingBox())?.height).toBe(76);
+});
+
 test('the Classic ribbon groups the commands and the layout is remembered', async ({ page }) => {
   await signIn(page);
   const ribbon = page.getByRole('region', { name: 'Ribbon' });
   expect((await ribbon.boundingBox())?.height).toBe(76);
   await ribbon.getByRole('button', { name: 'Switch layouts' }).click();
-  await page.getByRole('menuitemradio', { name: 'Classic ribbon' }).click();
   await expect.poll(async () => (await ribbon.boundingBox())?.height).toBe(136);
   // Home: groups with their names; Reply is a large button; New is a group of its own.
   for (const g of ['New', 'Delete', 'Respond', 'Move', 'Tags']) await expect(ribbon.getByRole('group', { name: g, exact: true })).toBeVisible();
@@ -54,13 +69,14 @@ test('the Classic ribbon groups the commands and the layout is remembered', asyn
   await page.reload();
   await expect.poll(async () => (await ribbon.boundingBox())?.height).toBe(136);
   // Compose tabs in the Classic layout: Message, Insert, Format text, Options.
-  await ribbon.getByRole('button', { name: 'New mail' }).click();
+  await ribbon.getByRole('button', { name: /^New( mail)?$/ }).click();
   for (const t of ['Message', 'Insert', 'Format text', 'Options']) await expect(page.getByRole('tab', { name: t })).toBeVisible();
   await page.getByRole('tab', { name: 'Options' }).click();
-  await expect(ribbon.getByRole('group', { name: 'Tracking' })).toBeVisible();
+  // The receipts and Show From are in "More options" (as in 365); the group holds Save draft, Download...
+  await expect(ribbon.getByRole('button', { name: 'Save draft' })).toBeVisible();
+  await expect(ribbon.getByRole('button', { name: 'Request a delivery receipt' })).toHaveCount(0);
   // Back to Simplified.
   await ribbon.getByRole('button', { name: 'Switch layouts' }).click();
-  await page.getByRole('menuitemradio', { name: 'Simplified ribbon' }).click();
   await expect.poll(async () => (await ribbon.boundingBox())?.height).toBe(76);
 });
 
@@ -103,7 +119,7 @@ test('drafts stay as tabs: switch, close keeps the draft, pop out', async ({ pag
   const ribbon = page.getByRole('region', { name: 'Ribbon' });
   const write = async (subject: string) => {
     await page.getByRole('tab', { name: 'Home' }).click();
-    await ribbon.getByRole('button', { name: 'New mail' }).click();
+    await ribbon.getByRole('button', { name: /^New( mail)?$/ }).click();
     const form = page.getByTestId('compose');
     await form.getByRole('textbox', { name: 'Subject' }).fill(subject);
     await expect(form.getByRole('status')).toContainText(/Draft saved at/, { timeout: 10_000 });

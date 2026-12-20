@@ -3,7 +3,7 @@
 // The server (`/me/mailFolders/{id}/permissions`) keeps Exchange's permission table, so Outlook and /owa/ see it.
 
 import { Button, Checkbox, Dialog, DialogActions, DialogBody, DialogContent, DialogSurface, DialogTitle, Dropdown, Field, Input, Option, Radio, RadioGroup, Table, TableBody, TableCell, TableHeader, TableHeaderCell, TableRow, Text } from '@fluentui/react-components';
-import { Delete20Regular } from '@fluentui/react-icons';
+import { Delete20Regular, PersonAdd20Regular } from '@fluentui/react-icons';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { ApiError } from '../../api/client';
 import { useApi } from '../../api/context';
@@ -44,7 +44,7 @@ export function FolderPermissionsDialog({ folder, onClose }: { folder: MailFolde
   const [entries, setEntries] = useState<FolderPermission[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [address, setAddress] = useState('');
-  const [level, setLevel] = useState<PermissionLevel>('reviewer');
+  const [adding, setAdding] = useState(false);
   const [selected, setSelected] = useState<string | null>(null);
   // Edits wait for OK, as in 365 (OK / Cancel); adding and removing a person apply at once.
   const [draft, setDraft] = useState<Record<string, { role: PermissionLevel; rights: FolderRights }>>({});
@@ -64,6 +64,7 @@ export function FolderPermissionsDialog({ folder, onClose }: { folder: MailFolde
     setEntries([]);
     setError(null);
     setAddress('');
+    setAdding(false);
     setSelected(null);
     setDraft({});
     load();
@@ -86,7 +87,7 @@ export function FolderPermissionsDialog({ folder, onClose }: { folder: MailFolde
 
   return (
     <Dialog open={folder !== null} onOpenChange={(_, d) => !d.open && onClose()}>
-      <DialogSurface style={{ maxWidth: 680 }}>
+      <DialogSurface style={{ width: 470, maxWidth: 'calc(100vw - 32px)', minHeight: 'min(785px, calc(100vh - 32px))' }}>
         <DialogBody>
           <DialogTitle>{folder ? `Permissions for the ${folder.displayName} folder` : 'Sharing and permissions'}</DialogTitle>
           <DialogContent>
@@ -95,19 +96,27 @@ export function FolderPermissionsDialog({ folder, onClose }: { folder: MailFolde
                 {error}
               </Text>
             )}
-            <div style={{ display: 'flex', gap: 8, marginBottom: 12 }}>
-              <Input style={{ flex: 1 }} value={address} onChange={(_, d) => setAddress(d.value)} placeholder="Enter a name or email address" aria-label="Add people" />
-              <LevelPicker value={level} onChange={setLevel} label="Permission level for new person" omit={['custom']} />
-              <Button disabled={!address.trim()} onClick={() => folder && void run(permApi.add(folder.id, address.trim(), { role: level }).then(() => setAddress('')))}>
-                Add
-              </Button>
+            {/* 365: an "Add people" button (hmDxwe / c0$duc) opens a small prompt "Enter the name or email address of the person
+                you want to give permissions to this folder." (GpVJpb); the person gets the Reviewer level (as OWA's folder
+                permissions did) and can be changed in the list. */}
+            {/* Live 365 (capture dialog-permissions): two icon buttons, Add people and Remove (off until a removable person is chosen). */}
+            <div style={{ display: 'flex', columnGap: 4, marginBottom: 8 }}>
+              <Button appearance="subtle" style={{ width: 32, height: 32, minWidth: 32, padding: 0 }} icon={<PersonAdd20Regular />} aria-label="Add people" title="Add people" onClick={() => setAdding(true)} />
+              <Button
+                appearance="subtle"
+                style={{ width: 32, height: 32, minWidth: 32, padding: 0 }}
+                icon={<Delete20Regular />}
+                aria-label="Remove"
+                title="Remove"
+                disabled={!current?.isRemovable}
+                onClick={() => folder && current && void run(permApi.remove(folder.id, current.id))}
+              />
             </div>
             <Table size="small" role="grid" aria-label="Folder permissions list" data-testid="folder-permissions-list">
               <TableHeader>
                 <TableRow>
                   <TableHeaderCell>Name</TableHeaderCell>
                   <TableHeaderCell>Permission level</TableHeaderCell>
-                  <TableHeaderCell style={{ width: 40 }} />
                 </TableRow>
               </TableHeader>
               <TableBody>
@@ -115,30 +124,54 @@ export function FolderPermissionsDialog({ folder, onClose }: { folder: MailFolde
                   <TableRow key={p.id} aria-selected={p.id === selected} onClick={() => setSelected(p.id)} style={p.id === selected ? { background: 'var(--colorSubtleBackgroundSelected)' } : undefined}>
                     <TableCell>{entryName(p)}</TableCell>
                     <TableCell>{LEVEL_LABELS[view(p).role]}</TableCell>
-                    <TableCell>
-                      {p.isRemovable && <Button appearance="subtle" size="small" icon={<Delete20Regular />} aria-label={`Remove ${entryName(p)}`} onClick={() => folder && void run(permApi.remove(folder.id, p.id))} />}
-                    </TableCell>
                   </TableRow>
                 ))}
               </TableBody>
             </Table>
-            {current && <PermissionDetail entry={current} state={view(current)} onChange={(role, rights) => edit(current, role, rights)} />}
+            {current && <PermissionDetail state={view(current)} onChange={(role, rights) => edit(current, role, rights)} />}
           </DialogContent>
           <DialogActions>
-            <Button appearance="primary" onClick={() => void save()}>
+            <Button appearance="primary" disabled={Object.keys(draft).length === 0} onClick={() => void save()}>
               OK
             </Button>
             <Button onClick={onClose}>Cancel</Button>
           </DialogActions>
         </DialogBody>
+        <Dialog open={adding} onOpenChange={(_, d) => !d.open && setAdding(false)}>
+          <DialogSurface style={{ maxWidth: 420 }}>
+            <DialogBody>
+              <DialogTitle>Add people</DialogTitle>
+              <DialogContent>
+                <Field label="Enter the name or email address of the person you want to give permissions to this folder.">
+                  <Input value={address} onChange={(_, d) => setAddress(d.value)} placeholder="Name or email" aria-label="Name or email" />
+                </Field>
+              </DialogContent>
+              <DialogActions>
+                <Button
+                  appearance="primary"
+                  disabled={!address.trim()}
+                  onClick={() => {
+                    if (!folder) return;
+                    const who = address.trim();
+                    void run(permApi.add(folder.id, who, { role: 'reviewer' }).then(() => (setAddress(''), setAdding(false))));
+                  }}
+                >
+                  OK
+                </Button>
+                <Button onClick={() => setAdding(false)}>Cancel</Button>
+              </DialogActions>
+            </DialogBody>
+          </DialogSurface>
+        </Dialog>
       </DialogSurface>
     </Dialog>
   );
 }
 
-function LevelPicker({ value, onChange, label, omit = [] }: { value: PermissionLevel; onChange: (l: PermissionLevel) => void; label: string; omit?: PermissionLevel[] }) {
+function LevelPicker({ value, onChange, labelledBy, omit = [] }: { value: PermissionLevel; onChange: (l: PermissionLevel) => void; labelledBy: string; omit?: PermissionLevel[] }) {
   return (
-    <Dropdown aria-label={label} value={LEVEL_LABELS[value]} selectedOptions={[value]} onOptionSelect={(_, d) => d.optionValue && onChange(d.optionValue as PermissionLevel)} style={{ minWidth: 190 }}>
+    // 365's level box is named by its value ("None"; capture dialog-permissions), the heading above it is a plain heading.
+    <Dropdown aria-describedby={labelledBy} value={LEVEL_LABELS[value]} selectedOptions={[value]} onOptionSelect={(_, d) => d.optionValue && onChange(d.optionValue as PermissionLevel)} style={{ minWidth: 248, width: 248 }}>
       {LEVELS.filter((l) => !omit.includes(l)).map((l) => (
         <Option key={l} value={l}>
           {LEVEL_LABELS[l]}
@@ -148,15 +181,17 @@ function LevelPicker({ value, onChange, label, omit = [] }: { value: PermissionL
   );
 }
 
-function PermissionDetail({ entry, state, onChange }: { entry: FolderPermission; state: { role: PermissionLevel; rights: FolderRights }; onChange: (role: PermissionLevel, rights?: FolderRights) => void }) {
+function PermissionDetail({ state, onChange }: { state: { role: PermissionLevel; rights: FolderRights }; onChange: (role: PermissionLevel, rights?: FolderRights) => void }) {
   const r = state.rights;
   const set = (patch: Partial<FolderRights>) => onChange('custom', { ...r, ...patch });
   const group = { display: 'flex', flexDirection: 'column' as const, gap: 2 };
   return (
     <div style={{ marginTop: 12, display: 'flex', flexDirection: 'column', gap: 8 }}>
-      <Field label="Permission level">
-        <LevelPicker value={state.role} label={`Permission level for ${entryName(entry)}`} onChange={(l) => onChange(l, l === 'custom' ? r : undefined)} />
-      </Field>
+      {/* 365: a plain heading "Permissions" over the level of the chosen person. */}
+      <h3 id="folder-permissions-heading" style={{ margin: 0 }}>
+        Permissions
+      </h3>
+      <LevelPicker value={state.role} labelledBy="folder-permissions-heading" onChange={(l) => onChange(l, l === 'custom' ? r : undefined)} />
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 12 }}>
         <div style={group}>
           <Text weight="semibold">Read</Text>

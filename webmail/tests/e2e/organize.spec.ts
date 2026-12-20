@@ -125,7 +125,7 @@ test('search filters panel builds the query; Events and Files tabs exist', async
   await signIn(page);
   await expect(row(page, 'Filter other')).toBeVisible();
   await page.getByRole('button', { name: /^Search filters, All folders, 0 other filters applied/ }).click();
-  const panel = page.getByRole('dialog', { name: 'Search filters' });
+  const panel = page.getByRole('group', { name: 'Search filters panel' });
   await panel.getByLabel('From').fill('zed');
   await panel.getByRole('button', { name: 'Search' }).click();
   await expect(page).toHaveURL(/search=from%3Azed/);
@@ -158,7 +158,7 @@ test('context menu, multi-select delete, drag to a folder, folder create / renam
   // Rename it.
   await folder(page, 'Projects').click({ button: 'right' });
   const fmenu = page.getByTestId('folder-menu');
-  await expect(fmenu.getByRole('menuitem')).toHaveText(['Create new subfolder', 'Rename', 'Change folder count', 'Move', 'Delete folder', 'Empty folder', 'Mark all as read', 'Add to Favorites', 'Sharing and permissions', 'Open in new tab']);
+  await expect(fmenu.getByRole('menuitem')).toHaveText(['Create new subfolder', 'Rename', 'Change folder count', 'Move', 'Delete', 'Empty', 'Mark all as read', 'Add to Favorites', 'Move up', 'Move down', 'Sharing and permissions', 'Assign policy', 'Open in new tab']);
   await shot(page, 'folder-menu');
   await fmenu.getByRole('menuitem', { name: 'Rename' }).click();
   const rename = nav.getByRole('textbox', { name: 'Rename folder' });
@@ -169,7 +169,7 @@ test('context menu, multi-select delete, drag to a folder, folder create / renam
   // A well-known folder shows Rename, Move and Delete disabled (365).
   await folder(page, 'Inbox').click({ button: 'right' });
   await expect(fmenu.getByRole('menuitem', { name: 'Rename' })).toBeDisabled();
-  await expect(fmenu.getByRole('menuitem', { name: 'Delete folder' })).toBeDisabled();
+  await expect(fmenu.getByRole('menuitem', { name: 'Delete' })).toBeDisabled();
   await page.keyboard.press('Escape');
 
   // Drag a message onto the folder: it moves there.
@@ -180,10 +180,22 @@ test('context menu, multi-select delete, drag to a folder, folder create / renam
   // The rows' context menu, in Outlook's order; Flag, then Archive (the folder is made on first use).
   await row(page, 'Bravo two').click({ button: 'right' });
   const menu = page.getByTestId('message-menu');
-  await expect(menu.getByRole('menuitem')).toHaveText(['Reply', 'Reply all', 'Forward', 'Delete', 'Archive', 'Move', 'Copy', 'Mark as read', 'Pin', 'Categorize', 'Flag', 'Rules', 'Set quick actions', 'Report junk', 'Report phishing', 'Block', 'Download', 'Find related', 'View', 'Move to Other', 'Always move to Other', 'Advanced actions', 'Print']);
+  await expect(menu.getByRole('menuitem')).toHaveText(['Reply', 'Reply all', 'Forward', 'Delete', 'Archive', 'Move', 'Copy', 'Mark as read', 'Pin', 'Categorize', 'Flag', 'Rules', 'Set quick actions', 'Report junk', 'Report phishing', 'Block', 'Ignore', 'Download', 'Find related', 'View', 'Advanced actions']);
   await shot(page, 'context-menu');
+  await menu.getByRole('menuitem', { name: 'Advanced actions' }).click();
+  await expect(page.getByRole('menuitem', { name: 'Create task' })).toBeVisible();
+  await page.getByRole('menuitem', { name: 'Create task' }).click();
+  await expect(page.getByText('Task created', { exact: true })).toBeVisible();
+  // The task carries the message as an .eml attachment (Outlook's drag of a message onto Tasks).
+  const attached = await page.evaluate(async () => {
+    const t = (await (await fetch('/mail/api/v1/me/todo/tasks', { credentials: 'same-origin' })).json()).value.find((x: { title: string }) => x.title === 'Bravo two');
+    const a = (await (await fetch(`/mail/api/v1/me/todo/lists/${t.listId}/tasks/${t.id}/attachments`, { credentials: 'same-origin' })).json()).value;
+    return { has: t.hasAttachments, names: a.map((x: { name: string; contentType: string }) => `${x.name} ${x.contentType}`) };
+  });
+  expect(attached).toEqual({ has: true, names: ['Bravo two.eml message/rfc822'] });
+  await row(page, 'Bravo two').click({ button: 'right' });
   await menu.getByRole('menuitem', { name: 'Flag' }).click();
-  await page.getByRole('menuitem', { name: 'Today' }).click();
+  await page.getByRole('menuitemradio', { name: 'Today' }).click();
   await page.mouse.move(5, 5); // the icons give way to the hover actions under the pointer
   await expect(row(page, 'Bravo two').getByLabel('Flagged')).toBeVisible();
   await row(page, 'Bravo two').click({ button: 'right' });
@@ -210,7 +222,7 @@ test('context menu, multi-select delete, drag to a folder, folder create / renam
 
   // Delete the folder: asked first, then it moves into Deleted Items.
   await folder(page, 'Clients').click({ button: 'right' });
-  await fmenu.getByRole('menuitem', { name: 'Delete folder' }).click();
+  await fmenu.getByRole('menuitem', { name: 'Delete', exact: true }).click();
   const dialog = page.getByRole('dialog', { name: 'Delete folder' });
   await expect(dialog).toContainText('Do you want to delete folder "Clients" and its contents?');
   await dialog.getByRole('button', { name: 'Delete' }).click();
@@ -226,7 +238,7 @@ test('the quote header of a reply is in the local time zone', async ({ page }) =
   await signIn(page);
   await row(page, 'Evening update').click();
   const pane = page.getByRole('main', { name: 'Reading Pane' });
-  await pane.getByRole('toolbar', { name: 'Message actions' }).getByRole('button', { name: 'Reply', exact: true }).click();
+  await pane.getByRole('toolbar', { name: 'Message actions' }).getByRole('menuitem', { name: 'Reply', exact: true }).click();
   const body = page.getByTestId('compose').getByRole('textbox', { name: 'Message body' });
   await expect(body).toContainText('Sent: Sunday, December 13, 2026 7:18 PM');
   await page.keyboard.press('Escape');

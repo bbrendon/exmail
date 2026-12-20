@@ -77,6 +77,13 @@ pub async fn handle(state: &AppState, parts: Parts, body: Body, rest: &str) -> R
     } else {
         actor.clone()
     };
+    // The search folder root is `searchfolders` or the number of the Finder folder the folder list gives it.
+    if let ["v1", "me", "mailFolders", root, "childFolders", ..] = segs[..]
+        && root.bytes().all(|b| b.is_ascii_digit())
+        && crate::searchfolders::is_root(state, &account, root).await
+    {
+        segs[3] = "searchfolders";
+    }
     match (segs.as_slice(), &method) {
         (["v1", "session"], &Method::GET) => ok_json(session_json(&account, &s)),
         (["v1", "session"], &Method::DELETE) => {
@@ -93,6 +100,13 @@ pub async fn handle(state: &AppState, parts: Parts, body: Body, rest: &str) -> R
         (["v1", "session"], _) => method_not_allowed("GET, POST, DELETE"),
         (["v1", "me"], &Method::GET) => ok_json(user_json(&account)),
         (["v1", "me", "mailFolders"], &Method::GET) => folders(state, &account, None, query).await,
+        (["v1", "me", "mailFolders", "searchfolders", "childFolders"], &Method::GET) => crate::searchfolders::list(state, &account).await,
+        (["v1", "me", "mailFolders", "searchfolders", "childFolders"], &Method::POST) => crate::searchfolders::create(state, &account, body).await,
+        (["v1", "me", "mailFolders", "searchfolders", "childFolders"], _) => method_not_allowed("GET, POST"),
+        (["v1", "me", "mailFolders", "searchfolders", "childFolders", id], &Method::GET) => crate::searchfolders::get(state, &account, id).await,
+        (["v1", "me", "mailFolders", "searchfolders", "childFolders", id], &Method::PATCH) => crate::searchfolders::update(state, &account, id, body).await,
+        (["v1", "me", "mailFolders", "searchfolders", "childFolders", id], &Method::DELETE) => crate::searchfolders::delete(state, &account, id).await,
+        (["v1", "me", "mailFolders", "searchfolders", "childFolders", _], _) => method_not_allowed("GET, PATCH, DELETE"),
         (["v1", "me", "mailFolders", id], &Method::GET) => folder(state, &account, id).await,
         (["v1", "me", "mailFolders", id, "childFolders"], &Method::GET) => folders(state, &account, Some(id), query).await,
         (["v1", "me", "mailFolders", id, "messages"], &Method::GET) => messages::list(state, &account, id, query, &parts.headers).await,
@@ -128,7 +142,13 @@ pub async fn handle(state: &AppState, parts: Parts, body: Body, rest: &str) -> R
         (["v1", "me", "messages", _, "move"], _) => method_not_allowed("POST"),
         (["v1", "me", "messages", id, "copy"], &Method::POST) => messages::copy_to(state, &account, id, body).await,
         (["v1", "me", "messages", _, "copy"], _) => method_not_allowed("POST"),
-        (["v1", "me", "messages", id, "$value"], &Method::GET) => messages::mime_value(state, &account, id).await,
+        (["v1", "me", "messages", id, "retentionPolicy"], &Method::GET) => crate::retention::message(state, &account, id).await,
+        (["v1", "me", "messages", id, "retentionPolicy"], &Method::POST) => crate::retention::assign_message(state, &account, id, body).await,
+        (["v1", "me", "messages", _, "retentionPolicy"], _) => method_not_allowed("GET, POST"),
+        (["v1", "me", "mailFolders", id, "retentionPolicy"], &Method::GET) => crate::retention::folder(state, &account, id).await,
+        (["v1", "me", "mailFolders", id, "retentionPolicy"], &Method::POST) => crate::retention::assign_folder(state, &account, id, body).await,
+        (["v1", "me", "mailFolders", _, "retentionPolicy"], _) => method_not_allowed("GET, POST"),
+        (["v1", "me", "messages", id, "$value"], &Method::GET) => messages::mime_value(state, &account, id, query).await,
         (["v1", "me", "messages", _, "$value"], _) => method_not_allowed("GET"),
         (["v1", "me", "messages", id, which @ ("markAsJunk" | "markAsNotJunk")], &Method::POST) => junk::mark(state, &account, id, *which == "markAsJunk").await,
         (["v1", "me", "messages", _, "markAsJunk" | "markAsNotJunk"], _) => method_not_allowed("POST"),
@@ -435,6 +455,12 @@ async fn folders(state: &AppState, account: &Account, parent: Option<&str>, quer
             Err(r) => return r,
         }
     }
+    if parent.is_none() && skip == 0 {
+        // Graph lists `searchfolders` below the top of the information store (here only when the user has search folders).
+        if let Some(e) = crate::searchfolders::root_entry(state, account, parent_id).await {
+            value.push(e);
+        }
+    }
     let mut body = json!({ "value": value });
     if skip + top < children.len() {
         let base = match parent {
@@ -453,6 +479,9 @@ async fn folder(state: &AppState, account: &Account, id: &str) -> Response {
         Err(r) => return r,
     };
     let Some(f) = tree.find(id) else {
+        if crate::searchfolders::is_search_folder(state, account, id).await {
+            return crate::searchfolders::get(state, account, id).await;
+        }
         return error(StatusCode::NOT_FOUND, "ErrorItemNotFound", "The folder does not exist.");
     };
     match folder_json(state, account, &tree, f).await {

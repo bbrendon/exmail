@@ -42,8 +42,9 @@ test('Flag submenu sets the follow-up flag; Sweep deletes all messages of a send
   // Flag > Tomorrow.
   await row(page, 'Keep me').click({ button: 'right' });
   await page.getByRole('menuitem', { name: 'Flag', exact: true }).click();
-  await expect(page.getByRole('menuitem')).toContainText(['Today', 'Tomorrow', 'This week', 'Next week', 'No date', 'Custom', 'Add reminder']);
-  await page.getByRole('menuitem', { name: 'Tomorrow' }).click();
+  await expect(page.getByRole('menuitemradio')).toHaveText(['Today', 'Tomorrow', 'This week', 'Next week', 'No date', 'Custom']);
+  await expect(page.getByRole('menuitem', { name: 'Add reminder' })).toBeVisible();
+  await page.getByRole('menuitemradio', { name: 'Tomorrow' }).click();
   await expect(row(page, 'Keep me').getByLabel('Flagged')).toBeVisible();
 
   // Sweep: delete all messages from the sender.
@@ -60,8 +61,8 @@ test('Flag submenu sets the follow-up flag; Sweep deletes all messages of a send
 test('a quick step made in Settings runs from the ribbon; conditional formatting colours the row', async ({ page }) => {
   await deliver(server.smtpPort, USER, 'boss@example.net', mail('Quarterly plan', 'Boss <boss@example.net>', 'Mon, 14 Dec 2026 11:00:00 +0000'));
   await signIn(page);
-  await ribbon(page).getByRole('button', { name: 'Quick steps', exact: true }).click();
-  await page.getByRole('menuitem', { name: 'New quick step' }).click();
+  await ribbon(page).getByRole('button', { name: 'More quick steps', exact: true }).click();
+  await page.getByRole('menuitem', { name: 'Create new quick step' }).click();
   const dialog = page.getByRole('dialog', { name: 'Settings' });
   const editor = page.getByTestId('quickstep-editor');
   await expect(editor).toBeVisible();
@@ -72,7 +73,7 @@ test('a quick step made in Settings runs from the ribbon; conditional formatting
   // Conditional formatting: rows from the boss turn red.
   await dialog.getByRole('tablist', { name: 'Settings categories' }).getByRole('tab', { name: 'Mail' }).click();
   await dialog.getByRole('tab', { name: 'Conditional formatting', exact: true }).click();
-  await dialog.getByRole('button', { name: 'Add new rule' }).click();
+  await dialog.getByRole('button', { name: 'Add rule', exact: true }).click();
   const fmt = page.getByTestId('format-editor');
   await fmt.getByLabel('Name your rule').fill('Boss');
   await fmt.getByLabel('From contains').fill('boss@example.net');
@@ -84,7 +85,6 @@ test('a quick step made in Settings runs from the ribbon; conditional formatting
   // The quick step marks the message read.
   await expect(row(page, 'Quarterly plan')).toHaveAttribute('data-unread', /.*/);
   await row(page, 'Quarterly plan').click({ modifiers: ['Control'] });
-  await ribbon(page).getByRole('button', { name: 'Quick steps', exact: true }).click();
-  await page.getByRole('menuitem', { name: 'Read it' }).click();
+  await ribbon(page).getByRole('radio', { name: 'Read it' }).click();
   await expect(row(page, 'Quarterly plan')).not.toHaveAttribute('data-unread', /.*/);
 });

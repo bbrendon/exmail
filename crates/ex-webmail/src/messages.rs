@@ -439,7 +439,7 @@ fn inline_cid_images(html: &str, msg: &Message<'_>) -> String {
 }
 
 /// The full message: the list fields, the other recipients, the body and the attachment list.
-pub(crate) fn full_json(item: &Item, msg: Option<&Message<'_>>) -> Value {
+pub(crate) fn full_json(item: &Item, msg: Option<&Message<'_>>, block_external: bool) -> Value {
     let fields = msg.map(|m| list_fields(m, true));
     let mut v = summary_json(item, fields.as_ref());
     let (body, blocked) = match msg {
@@ -447,7 +447,7 @@ pub(crate) fn full_json(item: &Item, msg: Option<&Message<'_>>) -> Value {
             let html = m.body_html(0).unwrap_or_default();
             // A draft is the user's own text (and the original they answer): its images are not blocked, so the
             // editor shows what will be sent.
-            let block = !item.flags.contains(Flags::DRAFT);
+            let block = block_external && !item.flags.contains(Flags::DRAFT);
             let (clean, outcome) = ex_owa::htmlfilter::filter(&inline_cid_images(&html, m), block);
             (json!({ "contentType": "html", "content": clean }), outcome.blocked_images)
         }
@@ -533,6 +533,9 @@ pub async fn list(state: &AppState, account: &Account, folder: &str, query: &str
     if crate::search::search_param(query).is_some() {
         return crate::search::search(state, account, Some(folder), query, headers).await;
     }
+    if let Some(r) = crate::searchfolders::messages(state, account, folder, query).await {
+        return r;
+    }
     let (top, skip) = tri!(api::paging_with(query, DEFAULT_TOP, MAX_TOP));
     let tree = tri!(api::tree(state, account).await);
     let Some(f) = tree.find(folder).filter(|f| tree.listed.iter().any(|l| l.id == f.id)) else {
@@ -589,7 +592,7 @@ pub async fn get(state: &AppState, account: &Account, id: &str) -> Response {
     let item = tri!(find(state, account, &tree, id).await);
     let raw = tri!(mime_of(state, &item).await);
     let msg = raw.as_deref().and_then(|r| MessageParser::default().parse(r));
-    ok_json(full_json(&item, msg.as_ref()))
+    ok_json(full_json(&item, msg.as_ref(), crate::settings::block_external_content(state, account).await))
 }
 
 pub(crate) async fn json_body(body: Body) -> Result<serde_json::Map<String, Value>, Response> {
@@ -839,18 +842,49 @@ pub async fn copy_to(state: &AppState, account: &Account, id: &str, body: Body) 
 
 /// `GET /me/messages/{id}/$value` (Graph's MIME content): the message as an .eml download (Download > Download
 /// message) and the source of View > View message source. Never rendered in the page's origin.
-pub async fn mime_value(state: &AppState, account: &Account, id: &str) -> Response {
+///
+/// `?format=msg`: the message as an Outlook `.msg` file (Download > Download as MSG), built from the MAPI properties of the message
+/// (`ex_mapi::msgfile`, a port of Exchange's `MsgStorageWriter`).
+pub async fn mime_value(state: &AppState, account: &Account, id: &str, query: &str) -> Response {
     let tree = tri!(api::tree(state, account).await);
     let item = tri!(find(state, account, &tree, id).await);
-    let Some(raw) = tri!(mime_of(state, &item).await) else { return not_found() };
-    let mut name: String = item.subject.chars().filter(|c| !c.is_control() && !"\\/:*?\"<>|".contains(*c)).take(80).collect();
-    if name.trim().is_empty() {
-        name = "message".into();
+    let msg = query.split('&').any(|p| p == "format=msg");
+    if msg {
+        return msg_value(state, account, item).await;
     }
+    let Some(raw) = tri!(mime_of(state, &item).await) else { return not_found() };
+    let name = file_stem(&item.subject);
     let mut r = Response::new(Body::from(raw));
     let h = r.headers_mut();
     h.insert(header::CONTENT_TYPE, HeaderValue::from_static("message/rfc822"));
     if let Ok(v) = HeaderValue::from_str(&content_disposition(&format!("{}.eml", name.trim()))) {
+        h.insert(header::CONTENT_DISPOSITION, v);
+    }
+    h.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static("sandbox; default-src 'none'"));
+    r
+}
+
+/// The file name a downloaded message gets: its subject without the characters a file name cannot hold.
+fn file_stem(subject: &str) -> String {
+    let name: String = subject.chars().filter(|c| !c.is_control() && !"\\/:*?\"<>|".contains(*c)).take(80).collect();
+    if name.trim().is_empty() { "message".into() } else { name.trim().to_owned() }
+}
+
+async fn msg_value(state: &AppState, account: &Account, item: Item) -> Response {
+    // The most a message may hold in this server (the SMTP limit); the file is bounded by it.
+    let limit = ex_smtp::Limits::default().max_message_size.saturating_mul(2);
+    let name = file_stem(&item.subject);
+    let bytes = match ex_mapi::msgfile::export_item(state, account, item, limit).await {
+        Ok(b) => b,
+        Err(e) => {
+            tracing::warn!(error = %e, "message export as .msg failed");
+            return crate::api::error(StatusCode::INTERNAL_SERVER_ERROR, "ErrorInternalServerError", "The message couldn't be exported.");
+        }
+    };
+    let mut r = Response::new(Body::from(bytes));
+    let h = r.headers_mut();
+    h.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/vnd.ms-outlook"));
+    if let Ok(v) = HeaderValue::from_str(&content_disposition(&format!("{name}.msg"))) {
         h.insert(header::CONTENT_DISPOSITION, v);
     }
     h.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static("sandbox; default-src 'none'"));
@@ -888,7 +922,7 @@ pub async fn attachment_value(state: &AppState, account: &Account, id: &str, aid
 }
 
 /// `attachment; filename="<ASCII fallback>"; filename*=UTF-8''<percent-encoded>` (RFC 6266), safe for any name.
-fn content_disposition(name: &str) -> String {
+pub(crate) fn content_disposition(name: &str) -> String {
     let fallback: String = name.chars().map(|c| if (c.is_ascii_graphic() && c != '"' && c != '\\' && c != '%') || c == ' ' { c } else { '_' }).collect();
     let encoded = percent_encoding::utf8_percent_encode(name, percent_encoding::NON_ALPHANUMERIC).to_string();
     format!("attachment; filename=\"{fallback}\"; filename*=UTF-8''{encoded}")

@@ -8,7 +8,7 @@
 use crate::env::Env;
 use crate::ids::StoreId;
 use crate::objects::Obj;
-use crate::props::ec;
+use crate::props::{PropTag, PropValue, ec, pt};
 use crate::restrict::{MapSource, Restriction};
 use crate::rights::sd;
 use crate::rop::{EC_NOT_FOUND, EC_NULL_OBJECT, EmsmdbSession, fail, ok};
@@ -93,6 +93,54 @@ fn new_state(flags: u32, existing: u32, changed: bool) -> u32 {
 fn restriction_of(c: &SearchCriteria) -> Option<Restriction> {
     let bytes = c.restriction.as_deref().filter(|b| *b != RESTRICTION_TRUE)?;
     Restriction::read(&mut Reader::new(bytes)).ok()
+}
+
+fn has_sub(r: &Restriction) -> bool {
+    match r {
+        Restriction::Sub { .. } => true,
+        Restriction::And(v) | Restriction::Or(v) => v.iter().any(has_sub),
+        Restriction::Not(i) | Restriction::Count { inner: i, .. } => has_sub(i),
+        Restriction::Comment { inner } => inner.as_deref().is_some_and(has_sub),
+        _ => false,
+    }
+}
+
+/// A message's values with its recipient rows as the `PidTagMessageRecipients` sub-objects.
+struct RowSource<'a> {
+    vals: &'a [(PropTag, PropValue)],
+    recips: &'a [Vec<(PropTag, PropValue)>],
+}
+
+struct Row(Vec<(PropTag, PropValue)>);
+
+impl ex_rules::restrict::PropSource for Row {
+    fn get(&self, tag: PropTag) -> Option<PropValue> {
+        MapSource(&self.0).get(tag)
+    }
+}
+
+impl ex_rules::restrict::PropSource for RowSource<'_> {
+    fn get(&self, tag: PropTag) -> Option<PropValue> {
+        MapSource(self.vals).get(tag)
+    }
+    fn sub_objects(&self, object: u32) -> Vec<Box<dyn ex_rules::restrict::PropSource>> {
+        if object != 0x0E12 {
+            return Vec::new();
+        }
+        self.recips.iter().map(|r| Box::new(Row(r.clone())) as Box<dyn ex_rules::restrict::PropSource>).collect()
+    }
+}
+
+/// The recipient rows a recipient restriction can compare: type, name and SMTP address.
+async fn recipient_rows(env: &Env, iv: &mut ItemView) -> Vec<Vec<(PropTag, PropValue)>> {
+    let Some(doc) = iv.doc(env).await else { return Vec::new() };
+    crate::view::recipients_of(&doc)
+        .iter()
+        .map(|r| [0x3001u16, 0x3003, 0x39FE, 0x0C15].iter().filter_map(|id| {
+            let tag = PropTag::new(*id, if matches!(*id, 0x0C15) { pt::LONG } else { pt::UNICODE });
+            crate::view::recip_prop(r, tag, env.cpid).map(|v| (tag, v))
+        }).collect())
+        .collect()
 }
 
 fn has_content_restriction(r: &Restriction) -> bool {
@@ -197,7 +245,9 @@ fn results_of<'a>(env: &'a Env, c: &'a SearchCriteria, depth: u32) -> std::pin::
                             vals.push((*t, v));
                         }
                     }
-                    if !r.matches(&MapSource(&vals)) {
+                    // A recipient sub-restriction (Outlook's "sent to ..." criteria) reads the message's recipient rows.
+                    let recips = if has_sub(r) { recipient_rows(env, &mut iv).await } else { Vec::new() };
+                    if !r.matches(&RowSource { vals: &vals, recips: &recips }) {
                         continue;
                     }
                 }
@@ -432,3 +482,35 @@ impl EmsmdbSession {
 
 #[allow(unused_imports)]
 use Obj as _;
+
+/// The most messages [`folder_items`] returns.
+pub const MAX_FOLDER_ITEMS: usize = 20_000;
+
+/// The messages of a search folder, newest first, evaluated by the engine RopGetContentsTable uses (`results`): the stored
+/// restriction over the scope (and its subfolders for a recursive search) with the same property source, so a search folder
+/// shows the same messages to Outlook (MAPI), to OWA and to the /mail/ client. For protocol crates that run no MAPI session
+/// `Ok(None)`: the folder is not a search folder of the account.
+pub async fn folder_items(state: &ex_http::AppState, account: &ex_store::Account, folder: i64) -> Result<Option<Vec<ex_store::Item>>, ex_store::Error> {
+    let identity = std::sync::Arc::new(crate::ids::MailboxIdentity::new(account.id, &account.primary_address, &account.display_name, &state.config.hostname));
+    let named = crate::named::NamedMap::default();
+    named.load(&state.store, account.id).await;
+    let folders = std::sync::Arc::new(crate::env::Folders::load(&state.store, account.id).await?);
+    if folders.search(folder).is_none() {
+        return Ok(None);
+    }
+    let access = std::sync::Arc::new(crate::rights::Access::owner(account.id, account.display_name.clone(), identity.address_book_entry_id()));
+    let env = Env { state: state.clone(), identity, named: std::sync::Arc::new(named), folders, cpid: 1252, access, public: false };
+    let mut items: Vec<ex_store::Item> = results(&env, folder).await.into_iter().map(|v| v.item).collect();
+    items.sort_by(|a, b| b.received_at.cmp(&a.received_at).then(b.id.cmp(&a.id)));
+    items.truncate(MAX_FOLDER_ITEMS);
+    Ok(Some(items))
+}
+
+/// The property tag of the category list (`PidNameKeywords`) in a mailbox, registering the name when the mailbox has not used it
+/// yet.
+pub async fn keywords_tag(store: &ex_store::Store, account_id: i64) -> Option<crate::props::PropTag> {
+    let def = crate::view::keywords_def();
+    let map = crate::named::NamedMap::default();
+    let id = map.ids_for(store, account_id, &[def.key()], true).await.first().copied().flatten()?;
+    Some(crate::props::PropTag::new(id, def.ptype))
+}

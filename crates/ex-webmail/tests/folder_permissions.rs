@@ -30,6 +30,8 @@ async fn mail_folder_permissions_use_exchange_levels_and_the_shared_table() {
     assert_eq!(list["value"][0]["role"], "none");
     assert_eq!(list["value"][1]["id"], "anonymous");
     assert_eq!(list["value"][1]["role"], "none");
+    // Exchange `FolderPermissionContext`: no entry is `MemberRights.None`, so "Folder visible" is off for Default.
+    assert_eq!(list["value"][0]["rights"]["folderVisible"], false);
     assert_eq!(list["allowedRoles"][0], "owner");
 
     // A level: the stored rights are Exchange's role mask, as EWS and MAPI read them.
@@ -56,6 +58,8 @@ async fn mail_folder_permissions_use_exchange_levels_and_the_shared_table() {
     let list = call(&e, &alice, Method::GET, url, None).await.json();
     assert_eq!(list["value"][0]["id"], "default");
     assert_eq!(list["value"][0]["role"], "none");
+    // A stored Folder visible (0x400) is shown as stored: level None, box ticked.
+    assert_eq!(list["value"][0]["rights"]["folderVisible"], true);
     assert_eq!(call(&e, &alice, Method::DELETE, &format!("{url}/default"), None).await.status, StatusCode::BAD_REQUEST);
     assert_eq!(call(&e, &alice, Method::PATCH, &format!("{url}/default"), Some(json!({"role": "reviewer"}))).await.status, StatusCode::OK);
     // Bad input.

@@ -726,7 +726,7 @@ async fn save_new(state: &AppState, account: &Account, raw: &[u8], d: &Draft) ->
 async fn full_of(state: &AppState, item: &Item) -> Result<Value, Response> {
     let raw = messages::mime_of(state, item).await?;
     let msg = raw.as_deref().and_then(|r| MessageParser::default().parse(r));
-    let mut v = messages::full_json(item, msg.as_ref());
+    let mut v = messages::full_json(item, msg.as_ref(), true);
     if item.flags.contains(Flags::DRAFT) {
         let overlay = state.store.item_overlay(item.account_id, item.id).await.unwrap_or_default();
         v["deferredSendTime"] = json!(ex_smtp::deferred::time_of(&overlay).map(|t| t.format("%Y-%m-%dT%H:%M:%SZ").to_string()));

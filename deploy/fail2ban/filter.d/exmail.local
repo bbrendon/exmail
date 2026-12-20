@@ -1,0 +1,33 @@
+# Fail2Ban filter: failed logons to exmail, read from the journal (unit exmail.service).
+#
+# Lines matched (INFO level, logged whatever the debug setting):
+#   ex_http         authentication failed user=... client=IP error=...         (HTTP Basic: EWS, EAS, MAPI, Autodiscover, ...)
+#   ex_http::ntlm   NTLM authentication failed user=... client=IP error=...    (Outlook / NTLM)
+#   ex_owa::logon   OWA forms logon failed user=... client=IP error=...        (/owa/auth.owa)
+#   ex_webmail::api web mail sign-in failed user=... client=Some(IP) error=... (/mail/)
+#   ex_imap / ex_pop / ex_smtp  ... authentication failed peer=IP:port ...
+#
+# The user name is client input and comes before client=, so every regex is anchored on the log prefix and on
+# the end of the line (greedy user=.*, then client=<ADDR> error=[^=]*$): a user name holding " client=1.2.3.4"
+# cannot pick the IP. exmail escapes CR/LF in log events (crates/ex-server/src/logline.rs), so a user name
+# cannot start a forged journal line either: do not use this filter with an exmail build older than that.
+#
+# Not counted: Kerberos failures (bad or expired tickets from domain PCs, not password guessing) and the
+# DEBUG request lines (only present while debug logging is on).
+
+[Definition]
+# host, identifier[pid]: and exmail's own timestamp come before the level (fail2ban strips the syslog date; no {n,m}:
+# fail2ban reads braces as its own tags)
+_pre = ^\s*(?:\S+\s+)?(?:\S+\s+)?(?:\S+\s+)?INFO\s+
+
+failregex = %(_pre)sex_http(?:::ntlm)?: (?:NTLM )?authentication failed user=.* client=<ADDR> error=[^=]*$
+            %(_pre)sex_owa::logon: OWA forms logon failed user=.* client=<ADDR> error=[^=]*$
+            %(_pre)sex_webmail::api: web mail sign-in failed user=.* client=Some\(<ADDR>\) error=[^=]*$
+            %(_pre)sex_imap::session: imap authentication failed peer=\[?<ADDR>\]?:\d+ 
+            %(_pre)sex_pop: pop authentication failed peer=\[?<ADDR>\]?:\d+ 
+            %(_pre)sex_smtp::session: SMTP authentication failed peer=\[?<ADDR>\]?:\d+ 
+
+ignoreregex =
+
+[Init]
+journalmatch = _SYSTEMD_UNIT=exmail.service

@@ -76,6 +76,10 @@ export interface ComposeSettings {
   fontName: string;
   fontSize: number;
   fontColor: string;
+  /** Exchange's `FontFlags`: Bold 1, Italic 2, Underline 4. */
+  fontFlags: number;
+  /** `MailFormat`: the format of a new message (`DefaultFormat`). */
+  format: 'html' | 'plainText';
 }
 
 export interface MessageHandlingSettings {
@@ -83,6 +87,8 @@ export interface MessageHandlingSettings {
   markAsReadDelaySeconds: number;
   /** What to do when the sender asked for a read receipt (Exchange: ReadReceiptResponse). */
   readReceipts: 'ask' | 'always' | 'never';
+  /** What shows after a message is moved or deleted (Exchange: `AfterMoveOrDeleteBehavior`). */
+  afterMoveOrDelete: 'previous' | 'next' | 'returnToView';
 }
 
 export interface JunkEmailSettings {
@@ -91,6 +97,8 @@ export interface JunkEmailSettings {
   trustedListsOnly: boolean;
   trustedSendersAndDomains: string[];
   blockedSendersAndDomains: string[];
+  /** OWA's `blockexternalcontent`: pictures from the web are not downloaded (default on). */
+  blockExternalContent: boolean;
 }
 
 export interface LayoutSettings {
@@ -113,6 +121,8 @@ export interface CalendarSettings {
 
 export interface AccessibilitySettings {
   keyboardShortcuts: 'outlook' | 'off' | 'hotmail' | 'yahoo' | 'gmail';
+  /** "Ask senders to write accessible content" (Exchange: `PreferAccessibleContent`). */
+  preferAccessibleContent: boolean;
 }
 
 export interface Recipient {
@@ -262,6 +272,13 @@ export interface PageTypes {
   messageList: MessageListSettings;
 }
 
+export interface MailService {
+  name: 'POP' | 'IMAP' | 'SMTP';
+  server: string;
+  port: number;
+  encryption: string;
+}
+
 const RULES = '/me/mailFolders/inbox/messageRules';
 
 function blobQuery(removeOutlookRuleBlob: boolean): string {
@@ -308,6 +325,11 @@ export class SettingsApi {
   /** The tags of the mailbox's retention policy (Exchange's GetUserRetentionPolicyTags), read-only. */
   async retentionPolicies(): Promise<RetentionTag[]> {
     return (await this.client.request<{ value: RetentionTag[] }>('/me/settings/retentionPolicies')).value;
+  }
+
+  /** POP, IMAP and SMTP as a mail app is set up (Sync email). */
+  async syncEmail(): Promise<MailService[]> {
+    return (await this.client.request<{ value: MailService[] }>('/me/settings/syncEmail')).value;
   }
 
   accountInfo(): Promise<AccountInfo> {

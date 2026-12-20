@@ -17,6 +17,7 @@ import {
   selectionAfterRemoval,
   senderName,
   shownMessages,
+  stepStop,
   visibleRange,
 } from './messageList';
 
@@ -193,5 +194,30 @@ describe('text size', () => {
     expect(rowMetrics('roomy', 'large').height).toBeGreaterThan(72);
     expect(rowMetrics('roomy', 'small').height).toBeLessThan(72);
     expect(rowMetrics('compact', 'large').showPreview).toBe(false);
+  });
+});
+
+describe('stepStop (group headers take part in keyboard navigation)', () => {
+  const list = [msg('1', at(2025, 11, 17)), msg('2', at(2025, 11, 17, 8)), msg('3', at(2025, 11, 16))];
+  const name = (s: ReturnType<typeof stepStop>) => (s ? ('header' in s ? `#${s.header}` : s.message) : undefined);
+  it('walks header, messages, next header, messages', () => {
+    const rows = buildRows(list, NOW, 'en-US');
+    let cur = stepStop(rows, undefined, 1);
+    expect(name(cur)).toBe('1');
+    const seen = [name(cur)];
+    for (let i = 0; i < 6; i++) {
+      cur = stepStop(rows, cur, 1);
+      seen.push(name(cur));
+    }
+    expect(seen).toEqual(['1', '2', '#Yesterday', '3', '3', '3', '3']);
+    expect(name(stepStop(rows, { message: '1' }, -1))).toBe('#Today');
+    expect(name(stepStop(rows, { header: 'Today' }, -1))).toBe('#Today');
+    expect(name(stepStop(rows, { header: 'Yesterday' }, -1))).toBe('2');
+    expect(name(stepStop(rows, { header: 'Today' }, 1))).toBe('1');
+  });
+  it('a collapsed header is one stop', () => {
+    const rows = buildRows(list, NOW, 'en-US', new Set(['Today']));
+    expect(name(stepStop(rows, { header: 'Today' }, 1))).toBe('#Yesterday');
+    expect(name(stepStop(rows, { header: 'Yesterday' }, -1))).toBe('#Today');
   });
 });

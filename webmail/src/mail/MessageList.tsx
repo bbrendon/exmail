@@ -4,8 +4,9 @@
 // ticked; Ctrl+click and Shift+click (selection.ts). Rows can be dragged onto folders, open a context menu, show
 // attachment chips (a 108px row) and highlight the words of a search.
 
+import { SwipeReveal, useSwipe } from './swipe';
 import { useRowFormat } from './automation/useRowFormat';
-import { useLocalPrefs } from '../settings/local';
+import { useLocalPrefs, type SwipeAction } from '../settings/local';
 import { Avatar, Button, Spinner, Text, Tooltip, makeStyles, mergeClasses, tokens } from '@fluentui/react-components';
 import {
   Attach16Regular,
@@ -15,7 +16,9 @@ import {
   Document16Regular,
   DocumentPdf16Regular,
   Image16Regular,
+  ChevronRight12Regular,
   ChevronRight16Regular,
+  ChevronDown12Regular,
   Delete20Regular,
   Checkmark16Regular,
   Flag16Filled,
@@ -28,7 +31,7 @@ import {
   MailRead20Regular,
   MailUnread20Regular,
 } from '@fluentui/react-icons';
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type DragEvent, type KeyboardEvent, type MouseEvent } from 'react';
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type DragEvent, type KeyboardEvent, type MouseEvent, type ReactNode } from 'react';
 import type { AttachmentPreview, MasterCategory, MessagePatch, MessageSummary } from '../api/types';
 import { owa } from '../theme';
 import { CategoryPills } from './categories/CategoryPills';
@@ -43,7 +46,8 @@ import {
   type RowMetrics,
   buildRows,
   formatListTime,
-  moveSelection,
+  stepStop,
+  type ListStop,
   rowOffsets,
   scrollToShow,
   senderName,
@@ -59,29 +63,35 @@ import {
 const useStyles = makeStyles({
   viewport: { flex: 1, minHeight: 0, overflowY: 'auto', position: 'relative', outlineStyle: 'none', scrollbarGutter: 'stable' },
   canvas: { position: 'relative', width: '100%' },
+  // 365 (owa.AppBoot MailListGroupHeader, live capture 2026-12-19): a div[role=button], 29px, 1px bottom border; a 12px
+  // chevron at x 40, y 8; the label (12/600) at x 72, y 6; no item count; the 24px "Header action menu" button at the
+  // right (width-48, y 2) shows on hover, focus and while its menu is open.
   header: {
     position: 'absolute',
     left: 0,
     right: 0,
     height: `${HEADER_HEIGHT}px`,
-    display: 'flex',
-    alignItems: 'center',
-    columnGap: '6px',
-    padding: '0 24px 0 50px',
     boxSizing: 'border-box',
-    border: 'none',
+    borderBottom: `1px solid ${tokens.colorNeutralStroke2}`,
     backgroundColor: 'transparent',
     color: tokens.colorNeutralForeground1,
     fontFamily: 'inherit',
     fontSize: tokens.fontSizeBase200,
     lineHeight: tokens.lineHeightBase200,
     fontWeight: tokens.fontWeightSemibold,
-    textAlign: 'start',
     cursor: 'pointer',
-    ':hover': { backgroundColor: tokens.colorSubtleBackgroundHover },
+    ':hover': { backgroundColor: owa('rowHover') },
+    // 365 .HJne5: `outline-offset: -1px` (the focus ring of a header reached with the keyboard stays inside it).
+    ':focus-visible': { outlineOffset: '-1px', outlineWidth: '1px', outlineStyle: 'solid', outlineColor: tokens.colorStrokeFocus2 },
+    // Hidden until the header is hovered or focused, or its menu is open (365 shows it on one header at a time).
+    '& .wm-hdr-btn': { visibility: 'hidden' },
+    ':hover .wm-hdr-btn': { visibility: 'visible' },
+    ':focus-within .wm-hdr-btn': { visibility: 'visible' },
+    '& .wm-hdr-btn[aria-expanded=true]': { visibility: 'visible' },
   },
-  chevron: { color: tokens.colorNeutralForeground3, width: '16px', height: '16px', flexShrink: 0 },
-  headerCount: { fontWeight: tokens.fontWeightRegular, color: tokens.colorNeutralForeground3 },
+  chevron: { position: 'absolute', left: '40px', top: '8px', width: '12px', height: '12px', flexShrink: 0 },
+  headerLabel: { position: 'absolute', left: '72px', top: '6px', height: '16px', right: '56px', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' },
+  headerMenuAt: { position: 'absolute', right: '24px', top: '2px', width: '24px', height: '24px' },
   row: {
     position: 'absolute',
     left: 0,
@@ -209,6 +219,12 @@ export interface Mods {
   shift: boolean;
 }
 
+/** Where a group header's menu opens when it was asked for with the pointer (right-click) or the keyboard. */
+export interface HeaderMenuAt {
+  x: number;
+  y: number;
+}
+
 export interface MessageListProps {
   messages: ListMessage[];
   selectedId?: string;
@@ -234,6 +250,10 @@ export interface MessageListProps {
   dragIds?: (id: string) => string[];
   onUpdate: (id: string, patch: MessagePatch) => void;
   onDelete: (id: string) => void;
+  /** The Archive swipe action. */
+  onArchive?: (id: string) => void;
+  /** The "Header action menu" button of a group header (the menu acts on every message of the group). */
+  headerMenu?: (label: string, at: HeaderMenuAt | undefined, onAtClose: () => void) => ReactNode;
   /** What the group headers are (default: the date). Keep the object between renders. */
   grouping?: Grouping;
   /** Today, for the date groups (re-rendered by the parent from time to time). */
@@ -277,6 +297,10 @@ interface RowProps {
   dragIds?: (id: string) => string[];
   onUpdate: (id: string, patch: MessagePatch) => void;
   onDelete: (id: string) => void;
+  /** Settings > Mail > Customize actions > Swipe. */
+  swipeRight: SwipeAction;
+  swipeLeft: SwipeAction;
+  onArchive?: (id: string) => void;
 }
 
 const stop = (e: MouseEvent) => e.stopPropagation();
@@ -310,7 +334,7 @@ const MAX_CHIPS = 3;
 
 const NO_CATEGORIES: readonly MasterCategory[] = [];
 
-const MessageRow = memo(function MessageRow({ message: m, metrics, expanded, onToggleExpand, categories, top, selected, checked, checkMode, menuOpen, now, highlight, onClickRow, onToggleCheck, onContextMenu, dragIds, onUpdate, onDelete }: RowProps) {
+const MessageRow = memo(function MessageRow({ message: m, metrics, expanded, onToggleExpand, categories, top, selected, checked, checkMode, menuOpen, now, highlight, onClickRow, onToggleCheck, onContextMenu, dragIds, onUpdate, onDelete, swipeRight, swipeLeft, onArchive }: RowProps) {
   const styles = useStyles();
   const conv = m.conversation;
   // A conversation names its senders (newest first), as Outlook's conversation rows do.
@@ -325,7 +349,22 @@ const MessageRow = memo(function MessageRow({ message: m, metrics, expanded, onT
   const chips = m.attachmentPreviews ?? [];
   const fmt = useRowFormat(m);
   const previewOn = useLocalPrefs().messagePreview;
+  // The swipe actions run the same commands as the row's hover actions (365: `Ln(action)` = the table's triage command).
+  const swipe = useSwipe(
+    (dx) => (dx > 0 ? swipeRight : swipeLeft),
+    (action) => {
+      if (action === 'delete') onDelete(m.id);
+      else if (action === 'archive') onArchive?.(m.id);
+      else if (action === 'read') onUpdate(m.id, { isRead: unread });
+      else if (action === 'flag') onUpdate(m.id, { flag: { flagStatus: flagged ? 'notFlagged' : 'flagged' } });
+      else if (action === 'pin') onUpdate(m.id, { isPinned: !pinned });
+    },
+  );
+  const sw = swipe.state;
+  const rowHeight = messageRowHeight(m, metrics);
   return (
+    <>
+      {sw && sw.dx !== 0 && <SwipeReveal right={sw.dx > 0} action={sw.dx > 0 ? swipeRight : swipeLeft} passed={sw.commit || Math.abs(sw.dx) > 56} unread={unread} top={top} height={rowHeight} big={metrics.height >= 72} />}
     <div
       id={`msg-${m.id}`}
       role="option"
@@ -336,7 +375,17 @@ const MessageRow = memo(function MessageRow({ message: m, metrics, expanded, onT
       data-conversation={conv ? conv.id : undefined}
       data-count={conv ? count : undefined}
       className={mergeClasses('wm-row', styles.row, (selected || checked) && styles.selected, menuOpen && styles.menuOpen, unread && styles.unread, checkMode && styles.checkMode)}
-      style={{ top: top / metrics.zoom, height: messageRowHeight(m, metrics) / metrics.zoom, paddingTop: metrics.padTop / metrics.zoom, zoom: metrics.zoom === 1 ? undefined : metrics.zoom, ...fmt }}
+      style={{
+        top: top / metrics.zoom,
+        height: rowHeight / metrics.zoom,
+        paddingTop: metrics.padTop / metrics.zoom,
+        zoom: metrics.zoom === 1 ? undefined : metrics.zoom,
+        // Horizontal drags are the swipe; the browser keeps the vertical scroll.
+        touchAction: 'pan-y',
+        ...fmt,
+        ...(sw && sw.dx !== 0 ? { transform: `translate3d(${sw.dx / metrics.zoom}px, 0, 0)`, transition: sw.commit ? 'transform 200ms' : 'none', willChange: 'transform', zIndex: 1, backgroundColor: tokens.colorNeutralBackground1 } : null),
+      }}
+      {...swipe.handlers}
       data-wm-fmt={fmt ? '' : undefined}
       draggable
       onDragStart={(e: DragEvent<HTMLDivElement>) => {
@@ -349,7 +398,7 @@ const MessageRow = memo(function MessageRow({ message: m, metrics, expanded, onT
         // Shift+click selects a range, not text.
         if (e.shiftKey) e.preventDefault();
       }}
-      onClick={(e) => onClickRow(m.id, { ctrl: e.ctrlKey || e.metaKey, shift: e.shiftKey })}
+      onClick={(e) => !swipe.consumeClick() && onClickRow(m.id, { ctrl: e.ctrlKey || e.metaKey, shift: e.shiftKey })}
       onContextMenu={
         onContextMenu
           ? (e) => {
@@ -475,6 +524,7 @@ const MessageRow = memo(function MessageRow({ message: m, metrics, expanded, onT
         </Tooltip>
       </div>
     </div>
+    </>
   );
 });
 
@@ -524,8 +574,10 @@ export function MessageList({
   dragIds,
   onUpdate,
   onDelete,
+  onArchive,
   now,
   grouping,
+  headerMenu,
   emptyText,
   emptyDetail,
   highlight,
@@ -541,6 +593,7 @@ export function MessageList({
   const clickRow = useCallback((id: string, mods: Mods) => (onClickRow ? onClickRow(id, mods) : onSelect(id)), [onClickRow, onSelect]);
   const toggleCheck = useCallback((id: string) => (onToggleCheck ? onToggleCheck(id) : onSelect(id)), [onToggleCheck, onSelect]);
   const checkMode = checked.size > 0;
+  const { swipeRight, swipeLeft } = useLocalPrefs();
   const viewport = useRef<HTMLDivElement>(null);
   const [scroll, setScroll] = useState({ top: 0, height: 800 });
   const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(() => new Set());
@@ -553,11 +606,32 @@ export function MessageList({
       return n;
     });
   const rows = useMemo(() => buildRows(messages, now, undefined, collapsed, expanded, grouping), [messages, now, collapsed, expanded, grouping]);
+  // The group header the keyboard is on (365: tableView.headerToFocus), and the header menu opened at a point.
+  const [focusHdr, setFocusHdr] = useState<string | null>(null);
+  // Where the arrow keys last put the keyboard. Selecting goes through the route and focusing a header through state, both
+  // of which land a render later, so two quick presses must not read the position the first one left (they would
+  // step from the old row). Valid while the list still shows the selection it was set against, or the one it chose.
+  const kbPos = useRef<{ stop: ListStop; was: string | undefined } | null>(null);
+  const [hdrMenu, setHdrMenu] = useState<{ label: string; at: HeaderMenuAt } | null>(null);
   // The keyboard moves through what is shown (not through collapsed groups).
   const shown = useMemo(() => shownMessages(rows), [rows]);
   const offsets = useMemo(() => rowOffsets(rows, metrics), [rows, metrics]);
   const total = offsets[rows.length] ?? 0;
   const [start, end] = visibleRange(offsets, scroll.top, scroll.height);
+
+  // Keyboard to a header: scroll it into view, then give it focus once it is drawn.
+  // A layout effect: the header can be remounted by the render that toggles its group (the window of drawn rows moves),
+  // and the key pressed next must not find the focus on the page body.
+  useLayoutEffect(() => {
+    const el = viewport.current;
+    if (!el || focusHdr === null) return;
+    const i = rows.findIndex((r) => r.kind === 'header' && r.label === focusHdr);
+    if (i < 0) return;
+    const to = scrollToShow(offsets, i, el.scrollTop, el.clientHeight);
+    if (to !== null) el.scrollTop = to;
+    const h = [...el.querySelectorAll<HTMLElement>('[data-group-header]')].find((x) => x.dataset.groupHeader === focusHdr);
+    if (h && document.activeElement !== h) h.focus({ preventScroll: true });
+  }, [focusHdr, rows, offsets, start, end]);
 
   const measure = useCallback(() => {
     const el = viewport.current;
@@ -593,8 +667,20 @@ export function MessageList({
     const current = shown.find((m) => m.id === selectedId) ?? shown.find((m) => rowMessageIds(m).includes(selectedId ?? ''));
     if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
       e.preventDefault();
-      const next = moveSelection(shown, current?.id ?? selectedId, e.key === 'ArrowDown' ? 1 : -1);
-      if (next) onSelect(next);
+      // 365 (the mail list selection navigator): the group headers are stops of the arrow keys.
+      const kb = kbPos.current;
+      const kbValid = kb && (selectedId === kb.was || ('message' in kb.stop && selectedId === kb.stop.message));
+      const from: ListStop | undefined = kbValid ? kb.stop : focusHdr !== null ? { header: focusHdr } : current || selectedId ? { message: current?.id ?? selectedId! } : undefined;
+      const next = stepStop(rows, from, e.key === 'ArrowDown' ? 1 : -1);
+      if (next) kbPos.current = { stop: next, was: selectedId };
+      if (next && 'header' in next) setFocusHdr(next.header);
+      else if (next) {
+        setFocusHdr(null);
+        viewport.current?.focus({ preventScroll: true });
+        onSelect(next.message);
+      }
+    } else if (focusHdr !== null) {
+      // The other list shortcuts act on a message, not on a header.
     } else if (e.key === 'Home' || e.key === 'End') {
       e.preventDefault();
       const m = e.key === 'Home' ? shown[0] : shown[shown.length - 1];
@@ -643,19 +729,58 @@ export function MessageList({
     const r = rows[i];
     if (r.kind === 'header') {
       drawn.push(
-        <button
+        <div
           key={r.key}
-          type="button"
+          role="button"
           tabIndex={-1}
+          aria-label={r.label}
+          title={r.label}
+          data-group-header={r.label}
           className={styles.header}
           style={{ top: offsets[i] }}
           aria-expanded={!r.collapsed}
           onClick={() => toggleGroup(r.label)}
+          onFocus={() => (setFocusHdr(r.label), (kbPos.current = { stop: { header: r.label }, was: selectedId }))}
+          onBlur={() => setFocusHdr((h) => (h === r.label ? null : h))}
+          // 365 MailListGroupHeader: onContextMenu opens the Header action menu at the pointer.
+          onContextMenu={
+            headerMenu
+              ? (e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setHdrMenu({ label: r.label, at: { x: e.clientX, y: e.clientY } });
+                }
+              : undefined
+          }
+          onKeyDown={(e) => {
+            // 365: Enter toggles, Right expands a collapsed group, Left collapses an expanded one; the menu key and
+            // Shift+F10 open the menu (the generic keyboard context menu of the list).
+            if (e.target !== e.currentTarget) return;
+            // The menu opened from here has not taken the focus yet: Escape still closes it.
+            if (e.key === 'Escape' && hdrMenu?.label === r.label) {
+              e.stopPropagation();
+              setHdrMenu(null);
+              return;
+            }
+            if (e.key === 'Enter' || e.key === ' ' || (e.key === 'ArrowRight' && r.collapsed) || (e.key === 'ArrowLeft' && !r.collapsed)) {
+              e.preventDefault();
+              toggleGroup(r.label);
+            } else if (headerMenu && (e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10'))) {
+              e.preventDefault();
+              e.stopPropagation();
+              const b = e.currentTarget.getBoundingClientRect();
+              setHdrMenu({ label: r.label, at: { x: b.right - 36, y: b.top + 14 } });
+            }
+          }}
         >
-          {r.collapsed ? <ChevronRight16Regular className={styles.chevron} /> : <ChevronDown16Regular className={styles.chevron} />}
-          <span>{r.label}</span>
-          {r.collapsed && <span className={styles.headerCount}>{r.count}</span>}
-        </button>,
+          {r.collapsed ? <ChevronRight12Regular className={styles.chevron} /> : <ChevronDown12Regular className={styles.chevron} />}
+          <div className={styles.headerLabel}>{r.label}</div>
+          {headerMenu && (
+            <span className={styles.headerMenuAt} onClick={(e) => e.stopPropagation()} onKeyDown={(e) => e.stopPropagation()}>
+              {headerMenu(r.label, hdrMenu?.label === r.label ? hdrMenu.at : undefined, () => setHdrMenu(null))}
+            </span>
+          )}
+        </div>,
       );
     } else if (r.kind === 'child') {
       const row = messages.find((m) => m.id === r.parent);
@@ -683,7 +808,7 @@ export function MessageList({
           onToggleExpand={onToggleExpand}
           categories={categories}
           top={offsets[i]}
-          selected={!checkMode && (r.message.id === selectedId || (own && !r.expanded))}
+          selected={!checkMode && focusHdr === null && (r.message.id === selectedId || (own && !r.expanded))}
           checked={checked.has(r.message.id)}
           checkMode={checkMode}
           menuOpen={r.message.id === menuFor}
@@ -695,6 +820,9 @@ export function MessageList({
           dragIds={dragIds}
           onUpdate={onUpdate}
           onDelete={onDelete}
+          swipeRight={swipeRight}
+          swipeLeft={swipeLeft}
+          onArchive={onArchive}
         />,
       );
     }
@@ -708,6 +836,7 @@ export function MessageList({
       aria-label="Message list"
       aria-multiselectable
       tabIndex={0}
+      onPointerDownCapture={() => (kbPos.current = null)}
       aria-activedescendant={selectedId ? `msg-${selectedId}` : undefined}
       onScroll={measure}
       onKeyDown={onKeyDown}

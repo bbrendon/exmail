@@ -91,6 +91,14 @@ export class TodoApi {
     return this.api.request<TodoTask>(`/me/todo/lists/${enc(listId)}/tasks`, { method: 'POST', body: input });
   }
 
+  /** Graph `taskFileAttachment` on a task (the message "Create task" attaches; the server holds 8 MiB per attachment). */
+  addAttachment(t: Pick<TodoTask, 'id' | 'listId'>, a: { name: string; contentType: string; contentBytes: string }): Promise<{ id: string; name: string }> {
+    return this.api.request<{ id: string; name: string }>(`/me/todo/lists/${enc(t.listId)}/tasks/${enc(t.id)}/attachments`, {
+      method: 'POST',
+      body: { '@odata.type': '#microsoft.graph.taskFileAttachment', ...a },
+    });
+  }
+
   update(t: TodoTask, patch: TaskInput): Promise<TodoTask> {
     return this.api.request<TodoTask>(`/me/todo/lists/${enc(t.listId)}/tasks/${enc(t.id)}`, { method: 'PATCH', body: patch });
   }

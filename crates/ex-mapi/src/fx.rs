@@ -71,6 +71,16 @@ pub struct FxWriter {
     pub cpid: u32,
     /// Use `0x8000 | cpid` property types for 8-bit strings (SendOptions UseCpid).
     pub use_cpid: bool,
+    /// When set, markers and properties are recorded here instead of being encoded (the `.msg` export reads a message's
+    /// content through the same code that writes a transfer, so both offer the same properties).
+    pub capture: Option<Vec<Captured>>,
+}
+
+/// A marker or a property as the writer was given it.
+#[derive(Debug, Clone)]
+pub enum Captured {
+    Marker(u32),
+    Prop(PropTag, PropValue, Option<NamedPropKey>),
 }
 
 /// Names of the named properties the writer has to spell out.
@@ -86,7 +96,7 @@ impl NameLookup for crate::named::NamedMap {
 
 impl FxWriter {
     pub fn new(unicode: bool, cpid: u32, use_cpid: bool) -> Self {
-        Self { atoms: Vec::new(), unicode, cpid, use_cpid }
+        Self { atoms: Vec::new(), unicode, cpid, use_cpid, capture: None }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -98,6 +108,10 @@ impl FxWriter {
     }
 
     pub fn marker(&mut self, tag: u32) {
+        if let Some(c) = self.capture.as_mut() {
+            c.push(Captured::Marker(tag));
+            return;
+        }
         self.atoms.push(Atom { data: tag.to_le_bytes().to_vec(), fixed: 4 });
     }
 
@@ -135,6 +149,14 @@ impl FxWriter {
 
     /// Writes one property: definition (spelling out the name of a named property), then its value.
     pub fn prop(&mut self, tag: PropTag, v: &PropValue, names: &dyn NameLookup) {
+        if self.capture.is_some() {
+            let name = if tag.id() >= 0x8000 { names.name_of(tag.id()) } else { None };
+            // An id nobody can name is not recorded either.
+            if tag.id() < 0x8000 || name.is_some() {
+                self.capture.get_or_insert_with(Vec::new).push(Captured::Prop(tag, v.clone(), name));
+            }
+            return;
+        }
         let mut t = tag;
         // String8 values travel as code-page strings when asked to; Unicode ones are demoted to String8 when
         // the client does not take Unicode.

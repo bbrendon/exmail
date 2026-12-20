@@ -527,6 +527,13 @@ const READ_RECEIPTS: [&str; 3] = ["ask", "always", "never"];
 /// `ReadingPanePosition`.
 const READING_PANE: [&str; 3] = ["off", "right", "bottom"];
 /// `KeyboardShortcutsMode`; "Owa" is the Outlook scheme.
+/// `MailFormat`, the compose format (`DefaultFormat`).
+const COMPOSE_FORMAT: [&str; 2] = ["html", "plainText"];
+/// `AfterMoveOrDeleteBehavior`, what the reading pane shows after a message is moved or deleted.
+const AFTER_MOVE: [&str; 3] = ["previous", "next", "returnToView"];
+/// OWA's `blockexternalcontent` user option.
+const BLOCK_EXTERNAL_KEY: &str = "blockexternalcontent";
+const MAX_FONT_FLAGS: i64 = 7;
 const SHORTCUTS: [&str; 5] = ["hotmail", "off", "yahoo", "gmail", "outlook"];
 
 fn message_option(m: &Map<String, Value>, defaults: &Value, k: &str) -> Value {
@@ -537,6 +544,12 @@ fn message_option(m: &Map<String, Value>, defaults: &Value, k: &str) -> Value {
 /// entry (`FocusedInboxConfiguration`); exmail's web mail has it on until it is switched off.
 const FOCUSED_CONFIG: &str = "Inference.FocusedInbox";
 const FOCUSED_KEY: &str = "Inference.IsFocusedInboxDefaultOn";
+
+/// OWA's `blockexternalcontent`: pictures from the web in messages of
+/// senders the user does not trust are not downloaded.
+pub(crate) async fn block_external_content(state: &AppState, account: &Account) -> bool {
+    ex_ews::mailbox_option(&state.store, account.id, BLOCK_EXTERNAL_KEY).await.map(|v| !v.trim().eq_ignore_ascii_case("false")).unwrap_or(true)
+}
 
 pub(crate) async fn focused_inbox(state: &AppState, account: &Account) -> bool {
     ex_ews::inbox_dictionary_bool(&state.store, account.id, FOCUSED_CONFIG, FOCUSED_KEY).await.unwrap_or(true)
@@ -558,11 +571,14 @@ async fn get_page(state: &AppState, account: &Account, page: &str) -> Response {
                     "fontName": g("DefaultFontName"),
                     "fontSize": g("DefaultFontSize"),
                     "fontColor": g("DefaultFontColor"),
+                    "fontFlags": g("DefaultFontFlags"),
+                    "format": COMPOSE_FORMAT.get(g("DefaultFormat").as_u64().unwrap_or(0) as usize).copied().unwrap_or("html"),
                 }),
                 _ => json!({
                     "markAsRead": MARK_AS_READ.get(g("PreviewMarkAsReadBehavior").as_u64().unwrap_or(1) as usize).copied().unwrap_or("onSelectionChange"),
                     "markAsReadDelaySeconds": g("PreviewMarkAsReadDelaytime"),
                     "readReceipts": READ_RECEIPTS.get(g("ReadReceiptResponse").as_u64().unwrap_or(0) as usize).copied().unwrap_or("ask"),
+                    "afterMoveOrDelete": AFTER_MOVE.get(g("AfterMoveOrDeleteBehavior").as_u64().unwrap_or(1) as usize).copied().unwrap_or("next"),
                 }),
             }
         }
@@ -583,6 +599,7 @@ async fn get_page(state: &AppState, account: &Account, page: &str) -> Response {
                 "trustedListsOnly": flag("TrustedListsOnly", false),
                 "trustedSendersAndDomains": trusted,
                 "blockedSendersAndDomains": list("BlockedSendersAndDomains"),
+                "blockExternalContent": block_external_content(state, account).await,
             })
         }
         "layout" => {
@@ -608,7 +625,8 @@ async fn get_page(state: &AppState, account: &Account, page: &str) -> Response {
         }
         _ => {
             let mode = ex_ews::mailbox_option(&state.store, account.id, "KeyboardShortcutsMode").await.and_then(|v| v.parse::<usize>().ok()).unwrap_or(4);
-            json!({ "keyboardShortcuts": SHORTCUTS.get(mode).copied().unwrap_or("outlook") })
+            let m = so::message_options(state, account).await;
+            json!({ "keyboardShortcuts": SHORTCUTS.get(mode).copied().unwrap_or("outlook"), "preferAccessibleContent": m.get("PreferAccessibleContent").and_then(Value::as_bool).unwrap_or(false) })
         }
     };
     ok_json(v)
@@ -663,7 +681,9 @@ async fn patch_page(state: &AppState, account: &Account, page: &str, o: &Map<Str
             so::set_message_options(state, account, &m).await.map_err(store_error)
         }
         "compose" => {
-            only(o, &["fontName", "fontSize", "fontColor"])?;
+            only(o, &["fontName", "fontSize", "fontColor", "fontFlags", "format"])?;
+            let flags = opt_int(o, "fontFlags", 0, MAX_FONT_FLAGS)?;
+            let format = enum_member(o, "format", &COMPOSE_FORMAT)?;
             let name = opt_str(o, "fontName", MAX_FONT_NAME)?;
             let size = opt_int(o, "fontSize", 1, 72)?;
             let color = opt_str(o, "fontColor", 7)?;
@@ -682,10 +702,17 @@ async fn patch_page(state: &AppState, account: &Account, page: &str, o: &Map<Str
             if let Some(c) = color {
                 m.push(("DefaultFontColor".into(), json!(c.to_ascii_uppercase())));
             }
+            if let Some(f) = flags {
+                m.push(("DefaultFontFlags".into(), json!(f)));
+            }
+            if let Some(f) = format {
+                m.push(("DefaultFormat".into(), json!(f)));
+            }
             so::set_message_options(state, account, &m).await.map_err(store_error)
         }
         "messageHandling" => {
-            only(o, &["markAsRead", "markAsReadDelaySeconds", "readReceipts"])?;
+            only(o, &["markAsRead", "markAsReadDelaySeconds", "readReceipts", "afterMoveOrDelete"])?;
+            let after = enum_member(o, "afterMoveOrDelete", &AFTER_MOVE)?;
             let behavior = enum_member(o, "markAsRead", &MARK_AS_READ)?;
             let receipts = enum_member(o, "readReceipts", &READ_RECEIPTS)?;
             let delay = opt_int(o, "markAsReadDelaySeconds", 0, 30)?;
@@ -699,10 +726,14 @@ async fn patch_page(state: &AppState, account: &Account, page: &str, o: &Map<Str
             if let Some(r) = receipts {
                 m.push(("ReadReceiptResponse".into(), json!(r)));
             }
+            if let Some(a) = after {
+                m.push(("AfterMoveOrDeleteBehavior".into(), json!(a)));
+            }
             so::set_message_options(state, account, &m).await.map_err(store_error)
         }
         "junkEmail" => {
-            only(o, &["enabled", "contactsTrusted", "trustedListsOnly", "trustedSendersAndDomains", "blockedSendersAndDomains"])?;
+            only(o, &["enabled", "contactsTrusted", "trustedListsOnly", "trustedSendersAndDomains", "blockedSendersAndDomains", "blockExternalContent"])?;
+            let block_external = opt_bool(o, "blockExternalContent")?;
             let blocked = junk_list(o, "blockedSendersAndDomains", "Blocked Senders", so::MAX_BLOCKED)?;
             let trusted = junk_list(o, "trustedSendersAndDomains", "Safe Senders", so::MAX_TRUSTED)?;
             let flags = [("Enabled", opt_bool(o, "enabled")?), ("ContactsTrusted", opt_bool(o, "contactsTrusted")?), ("TrustedListsOnly", opt_bool(o, "trustedListsOnly")?)];
@@ -719,7 +750,11 @@ async fn patch_page(state: &AppState, account: &Account, page: &str, o: &Map<Str
                     c.insert(k.into(), json!(b));
                 }
             }
-            save(state, account, so::JUNK_KEY, c).await
+            save(state, account, so::JUNK_KEY, c).await?;
+            if let Some(b) = block_external {
+                ex_ews::set_mailbox_options(&state.store, account.id, &[(BLOCK_EXTERNAL_KEY, "Boolean", if b { "true" } else { "false" })]).await.map_err(store_error)?;
+            }
+            Ok(())
         }
         "layout" => {
             only(o, &["readingPanePosition", "focusedInbox"])?;
@@ -769,7 +804,10 @@ async fn patch_page(state: &AppState, account: &Account, page: &str, o: &Map<Str
             so::set_calendar_options(state, account, &c).await.map_err(store_error)
         }
         _ => {
-            only(o, &["keyboardShortcuts"])?;
+            only(o, &["keyboardShortcuts", "preferAccessibleContent"])?;
+            if let Some(b) = opt_bool(o, "preferAccessibleContent")? {
+                so::set_message_options(state, account, &[("PreferAccessibleContent".into(), json!(b))]).await.map_err(store_error)?;
+            }
             if let Some(i) = enum_member(o, "keyboardShortcuts", &SHORTCUTS)? {
                 // The client has the Outlook scheme and none.
                 if !matches!(SHORTCUTS[i], "outlook" | "off") {

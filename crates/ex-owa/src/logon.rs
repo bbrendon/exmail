@@ -240,7 +240,11 @@ pub async fn post(r: &Req, body: &[u8], federated_only_oidc: bool) -> Response {
             tracing::error!(error = %e, "store error during OWA logon");
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
         }
-        Err(_) => redirect_to_logon(r, &dest, Reason::InvalidCredentials),
+        Err(e) => {
+            let client = ex_http::proxy::current_client().map_or_else(|| "-".to_owned(), |c| c.to_string());
+            tracing::info!(user = %user, client = %client, error = %e, "OWA forms logon failed");
+            redirect_to_logon(r, &dest, Reason::InvalidCredentials)
+        }
     }
 }
 

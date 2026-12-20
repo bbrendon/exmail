@@ -326,3 +326,73 @@ export function sanitizePastedHtml(html: string): string {
 export function textToEditorHtml(text: string): string {
   return escapeHtml(text.replace(/\r\n?/g, '\n')).replace(/\n/g, '<br>');
 }
+
+// ----------------------------------------------------------------------------------------------- paragraphs
+
+/** The blocks 365's Styles / Quote / Spacing / text direction commands act on. */
+export type BlockStyle = 'normal' | 'h1' | 'h2' | 'h3' | 'quote';
+
+export const BLOCK_STYLES: { id: BlockStyle; label: string; tag: string }[] = [
+  { id: 'normal', label: 'Normal', tag: 'div' },
+  { id: 'h1', label: 'Heading 1', tag: 'h1' },
+  { id: 'h2', label: 'Heading 2', tag: 'h2' },
+  { id: 'h3', label: 'Heading 3', tag: 'h3' },
+];
+
+const BLOCK_SELECTOR = 'p,div,li,h1,h2,h3,h4,h5,h6,blockquote';
+
+/** The innermost blocks the range touches in `root` (the paragraphs the paragraph commands act on). */
+export function selectedBlocks(root: HTMLElement, range: Range): HTMLElement[] {
+  return Array.from(root.querySelectorAll<HTMLElement>(BLOCK_SELECTOR)).filter((el) => range.intersectsNode(el) && el.querySelector(BLOCK_SELECTOR) === null);
+}
+
+/** The style of the block at the selection (queryCommandValue('formatBlock') says `h1`, `blockquote`, `div`...). */
+export function blockStyleOf(value: string): BlockStyle {
+  const v = value.toLowerCase().replace(/[<>]/g, '');
+  return v === 'h1' || v === 'h2' || v === 'h3' ? v : v === 'blockquote' ? 'quote' : 'normal';
+}
+
+/** Applies a style to the selection's paragraphs (execCommand formatBlock). */
+export function setBlockStyle(doc: ExecDoc, style: BlockStyle): boolean {
+  if (style === 'quote') return doc.execCommand('formatBlock', false, 'blockquote');
+  return doc.execCommand('formatBlock', false, BLOCK_STYLES.find((s) => s.id === style)?.tag ?? 'div');
+}
+
+/** The space Outlook's "Add space before/after paragraph" puts: one line of 12pt text. */
+export const PARAGRAPH_SPACE = '12pt';
+
+export interface Spacing {
+  line: 'single' | 'double';
+  before: boolean;
+  after: boolean;
+}
+
+/** The spacing of the first block. */
+export function spacingOf(blocks: HTMLElement[]): Spacing {
+  const b = blocks[0];
+  return { line: b && b.style.lineHeight === '2' ? 'double' : 'single', before: !!b && b.style.marginTop === PARAGRAPH_SPACE, after: !!b && b.style.marginBottom === PARAGRAPH_SPACE };
+}
+
+/** Sets the line spacing of the blocks (single clears it). */
+export function setLineSpacing(blocks: HTMLElement[], line: Spacing['line']): void {
+  for (const b of blocks) b.style.lineHeight = line === 'double' ? '2' : '';
+}
+
+/** Adds or removes the space before/after the blocks. */
+export function setParagraphSpace(blocks: HTMLElement[], where: 'before' | 'after', on: boolean): void {
+  for (const b of blocks) {
+    if (where === 'before') b.style.marginTop = on ? PARAGRAPH_SPACE : '';
+    else b.style.marginBottom = on ? PARAGRAPH_SPACE : '';
+  }
+}
+
+/** Text direction of the blocks (Left-to-right / Right-to-left). */
+export function setDirection(blocks: HTMLElement[], dir: 'ltr' | 'rtl'): void {
+  for (const b of blocks) b.setAttribute('dir', dir);
+}
+
+/** The direction of the first block (the nearest `dir`). */
+export function directionOf(blocks: HTMLElement[]): 'ltr' | 'rtl' {
+  const d = blocks[0]?.closest('[dir]')?.getAttribute('dir');
+  return d === 'rtl' ? 'rtl' : 'ltr';
+}

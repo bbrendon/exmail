@@ -2,13 +2,13 @@
 // "Your sweep rules for:" `qV3W_`; "keep the latest message and move the rest to {0}." `CE5VHd`, "move all email older
 // than {0} days to {1}." `YcDY9c`). Rules are made by Sweep > "Always ...", kept by crates/ex-webmail/src/sweep.rs.
 
-import { Button, Input, Text, makeStyles, tokens } from '@fluentui/react-components';
+import { Button, Text, makeStyles, tokens } from '@fluentui/react-components';
 import { Delete20Regular } from '@fluentui/react-icons';
 import { useEffect, useMemo, useState } from 'react';
 import { useApi } from '../../api/context';
 import { AutomationApi } from '../../mail/automation/api';
 import type { SweepRule } from '../../mail/automation/types';
-import { Hint, Page, errorText } from '../parts';
+import { Hint, ListToolbar, Page, errorText } from '../parts';
 
 const useStyles = makeStyles({
   list: { listStyleType: 'none', margin: '12px 0 0', padding: 0 },
@@ -43,7 +43,7 @@ export function SweepPage() {
       <Hint>Use Sweep to quickly delete, archive, or move unwanted email in your Inbox from a particular sender. Open it from the ribbon to create rules.</Hint>
       {error && <Text style={{ color: tokens.colorPaletteRedForeground1, display: 'block', marginTop: 8 }}>{error}</Text>}
       {/* 365: the search box is always there ("Search sweep rules by sender", `e_M3Sb`). */}
-      <Input style={{ marginTop: 12, width: '100%', maxWidth: 360 }} aria-label="Search sweep rules by sender" placeholder="Search sweep rules by sender" value={q} onChange={(_, d) => setQ(d.value)} />
+      <ListToolbar label="Search sweep rules by sender" value={q} onChange={setQ} />
       {rules && rules.length === 0 && (
         <div style={{ marginTop: 12 }}>
           <Hint>You don't have any sweep rules yet.</Hint>

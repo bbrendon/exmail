@@ -117,6 +117,11 @@ export interface Grouping {
 
 const BY_DATE: Grouping = { column: 'date', pinned: false };
 
+/** The group (header label) a message belongs to. */
+export function groupOf(m: ListMessage, now: Date, by: Grouping = BY_DATE, locale?: string): string {
+  return by.column !== 'date' ? columnGroup(m, by.column) : by.pinned && m.isPinned ? 'Pinned' : groupLabel(new Date(m.receivedDateTime), now, locale);
+}
+
 /** The rows of the list: a header before each group, then its messages (in the list's order) unless the group is
  * collapsed. */
 export function buildRows(
@@ -132,7 +137,7 @@ export function buildRows(
   const seen = new Map<string, number>();
   let header = null as Extract<Row, { kind: 'header' }> | null;
   for (const m of messages) {
-    const label = by.column !== 'date' ? columnGroup(m, by.column) : by.pinned && m.isPinned ? 'Pinned' : groupLabel(new Date(m.receivedDateTime), now, locale);
+    const label = groupOf(m, now, by, locale);
     // Names that differ in case only sort as equals: one group.
     if (label.toLowerCase() !== header?.label.toLowerCase()) {
       const n = seen.get(label) ?? 0;
@@ -152,6 +157,30 @@ export function buildRows(
 /** The messages the rows show (collapsed groups left out), in list order: what the arrow keys move through. */
 export function shownMessages(rows: readonly Row[]): ListMessage[] {
   return rows.flatMap((r) => (r.kind === 'message' ? [r.message] : []));
+}
+
+/** Where the keyboard is in the list: on a group header (by label) or on a message. */
+export type ListStop = { header: string } | { message: string };
+
+/**
+ * One arrow-key step through the list with the group headers as stops of their own (365: owa.AppBoot, the mail list
+ * selection navigator, cases Next and Previous). Down on a message goes to the next message; the stop after the last
+ * message of a group is the next group's header. Down on an expanded header goes to the group's first message; Up on
+ * the first message of a group goes to its header; Up on a header goes to the last message of the previous group, or
+ * to that group's header when it is collapsed. At either end the keyboard stays where it is. `rows` leaves the
+ * messages of collapsed groups out, which makes a collapsed header the single stop of its group.
+ */
+export function stepStop(rows: readonly Row[], from: ListStop | undefined, delta: 1 | -1): ListStop | undefined {
+  const stops: ListStop[] = [];
+  for (const r of rows) {
+    if (r.kind === 'header') stops.push({ header: r.label });
+    else if (r.kind === 'message') stops.push({ message: r.message.id });
+  }
+  const same = (a: ListStop, b: ListStop) => ('header' in a ? 'header' in b && a.header === b.header : 'message' in b && a.message === b.message);
+  const i = from ? stops.findIndex((t) => same(t, from)) : -1;
+  // Nothing (or something no longer shown) is current: the first message.
+  if (i < 0) return stops.find((t) => 'message' in t);
+  return stops[Math.max(0, Math.min(stops.length - 1, i + delta))];
 }
 
 /** Top offset of every row, plus the total height as the last entry. */
@@ -205,11 +234,14 @@ export function moveSelection(messages: readonly MessageSummary[], selectedId: s
   return messages[Math.max(0, Math.min(messages.length - 1, i + delta))].id;
 }
 
-/** The message to select after `id` leaves the list: the next one, else the previous one. */
-export function selectionAfterRemoval(messages: readonly MessageSummary[], id: string): string | undefined {
+/**
+ * The message to select after `id` leaves the list: the next one, else the previous one (Settings > Mail > Message handling >
+ * Message options; Exchange: `AfterMoveOrDeleteBehavior`: the previous one first, or none when it returns to the list).
+ */
+export function selectionAfterRemoval(messages: readonly MessageSummary[], id: string, behavior: 'previous' | 'next' | 'returnToView' = 'next'): string | undefined {
   const i = messages.findIndex((m) => m.id === id);
-  if (i < 0) return undefined;
-  return (messages[i + 1] ?? messages[i - 1])?.id;
+  if (i < 0 || behavior === 'returnToView') return undefined;
+  return (behavior === 'previous' ? (messages[i - 1] ?? messages[i + 1]) : (messages[i + 1] ?? messages[i - 1]))?.id;
 }
 
 /** The list with a local change applied to one message (a new array; the same one when nothing changed). */

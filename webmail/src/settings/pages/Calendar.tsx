@@ -1,12 +1,13 @@
 // Settings > Calendar: View, Events and invitations, Shared calendars, Work hours and location (365's pages that Exchange
 // backs: owa.consolidated.mail.runtime "Events and invitations", "Default reminder", "Share this calendar"). Each page loads
-// only what it shows and draws its form at once, so there is no spinner page (it used to wait for the work hours too).
+// only what it shows; while it reads, the page shows the "Loading..." spinner at once (§7.28).
 
-import { Button, Checkbox, Dropdown, Field, Option, Skeleton, SkeletonItem, Switch, Text, makeStyles, tokens } from '@fluentui/react-components';
+import { Button, Checkbox, Dropdown, Field, Option, Spinner, Switch, Text, makeStyles, tokens } from '@fluentui/react-components';
 import { Delete20Regular } from '@fluentui/react-icons';
 import { useEffect, useMemo, useState } from 'react';
 import { useApi } from '../../api/context';
 import { CalendarApi } from '../../calendar/api';
+import { TIME_SCALES, setTimeScaleOverride, timeScaleLabel, timeScaleOverride } from '../../calendar/dates';
 import { ROLE_LABEL } from '../../calendar/CalendarDialogs';
 import type { Calendar, CalendarPermission, SharedCalendar, SharingRole } from '../../calendar/types';
 import { DAY_NAMES, type DayName, type SettingsApi } from '../api';
@@ -19,7 +20,6 @@ const useStyles = makeStyles({
   person: { display: 'flex', alignItems: 'center', gap: '8px', minHeight: '36px' },
   who: { flex: 1, minWidth: 0 },
   sub: { color: tokens.colorNeutralForeground3 },
-  skeleton: { display: 'flex', flexDirection: 'column', gap: '12px', maxWidth: '420px' },
 });
 
 const LABEL: Record<DayName, string> = {
@@ -40,25 +40,9 @@ function timeLabel(hhmm: string): string {
   return `${h % 12 || 12}:${String(m).padStart(2, '0')} ${h < 12 ? 'AM' : 'PM'}`;
 }
 
-/** The grey placeholder shows only when the read is slow (over 400 ms): on a normal connection the form comes at once. */
+/** Shown at once while a Calendar page reads its settings, like the other pages (parts.tsx Page: Spinner "Loading..."). */
 function FormSkeleton() {
-  const styles = useStyles();
-  const [late, setLate] = useState(false);
-  useEffect(() => {
-    const t = setTimeout(() => setLate(true), 400);
-    return () => clearTimeout(t);
-  }, []);
-  if (!late) return null;
-  return (
-    <Skeleton aria-label="Loading" className={styles.skeleton}>
-      <SkeletonItem size={16} />
-      <SkeletonItem size={32} />
-      <SkeletonItem size={16} />
-      <SkeletonItem size={32} />
-      <SkeletonItem size={16} />
-      <SkeletonItem size={32} />
-    </Skeleton>
-  );
+  return <Spinner size="small" label="Loading..." />;
 }
 
 /** View: first day of the week and the time scale (`MailboxCalendarConfiguration.WeekStartDay`, `HourIncrement`). */
@@ -73,6 +57,7 @@ export function CalendarViewPage({ api, onSaved }: { api: SettingsApi; onSaved: 
     },
   );
   const v = state.value;
+  const [scale, setScale] = useState(timeScaleOverride());
   return (
     <Page title="View" state={state} skeleton={<FormSkeleton />}>
       {v && (
@@ -89,9 +74,29 @@ export function CalendarViewPage({ api, onSaved }: { api: SettingsApi; onSaved: 
               </Dropdown>
             </Field>
             <Field label="Time scale">
-              <Dropdown value={`${v.timeScale} minutes`} selectedOptions={[String(v.timeScale)]} onOptionSelect={(_, d) => d.optionValue && state.set({ timeScale: d.optionValue === '15' ? 15 : 30 })}>
-                <Option value="15">15 minutes</Option>
-                <Option value="30">30 minutes</Option>
+              {/* The same choices as the ribbon's View > Time scale; 5, 6, 10 and 60 minutes are kept in the browser (calendar/dates.ts). */}
+              <Dropdown
+                value={timeScaleLabel(scale ?? v.timeScale)}
+                selectedOptions={[String(scale ?? v.timeScale)]}
+                onOptionSelect={(_, d) => {
+                  const n = Number(d.optionValue);
+                  if (!TIME_SCALES.includes(n as (typeof TIME_SCALES)[number])) return;
+                  if (n === 15 || n === 30) {
+                    setTimeScaleOverride(null);
+                    setScale(undefined);
+                    state.set({ timeScale: n });
+                  } else {
+                    setTimeScaleOverride(n);
+                    setScale(n);
+                    onSaved();
+                  }
+                }}
+              >
+                {TIME_SCALES.map((n) => (
+                  <Option key={n} value={String(n)}>
+                    {timeScaleLabel(n)}
+                  </Option>
+                ))}
               </Dropdown>
             </Field>
           </div>

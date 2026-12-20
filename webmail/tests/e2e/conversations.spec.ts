@@ -77,7 +77,7 @@ test('conversation view, categories, layout, junk and print', async ({ page }) =
   // Bob answers; the answer goes to Sent Items.
   await rows(page, 'Project kickoff').click();
   const pane = page.getByRole('main', { name: 'Reading Pane' });
-  await pane.getByRole('toolbar', { name: 'Message actions' }).getByRole('button', { name: 'Reply', exact: true }).click();
+  await pane.getByRole('toolbar', { name: 'Message actions' }).getByRole('menuitem', { name: 'Reply', exact: true }).click();
   const form = page.getByTestId('compose');
   await expect(form.getByRole('textbox', { name: 'Subject' })).toHaveValue('RE: Project kickoff');
   await page.keyboard.type('Sounds good, see you there.');
@@ -202,8 +202,9 @@ test('conversation view, categories, layout, junk and print', async ({ page }) =
   await expect(spam).toHaveCount(1);
 
   // Print: a print-friendly copy of the message, printed from a hidden frame.
-  await spam.click({ button: 'right' });
-  await page.getByTestId('message-menu').getByRole('menuitem', { name: 'Print' }).click();
+  await spam.click();
+  await page.getByRole('main', { name: 'Reading Pane' }).getByRole('button', { name: 'More message actions' }).click();
+  await page.getByRole('menuitem', { name: 'Print', exact: true }).click();
   const frame = page.getByTestId('print-frame');
   await expect(frame).toHaveAttribute('data-printed', 'true');
   await expect(page.frameLocator('[data-testid="print-frame"]').locator('h1', { hasText: 'Cheap watches' })).toHaveCount(1);
@@ -211,7 +212,7 @@ test('conversation view, categories, layout, junk and print', async ({ page }) =
   // More actions > Delete of the open card: the conversation stays open with the other cards.
   await rows(page, 'Project kickoff').click();
   await expect(cards).toHaveCount(3);
-  await cards.first().getByRole('button', { name: 'More actions' }).click();
+  await cards.first().getByRole('button', { name: 'More message actions' }).click();
   await page.getByRole('menuitem', { name: 'Delete' }).click();
   await expect(cards).toHaveCount(2);
   await expect(rows(page, 'Project kickoff')).toHaveCount(1);
@@ -231,7 +232,7 @@ test('conversation view, categories, layout, junk and print', async ({ page }) =
   // A conversation of one message: More actions > Delete takes its row out and closes it.
   await spam.click();
   await expect(pane.getByRole('heading', { name: 'Cheap watches' })).toBeVisible();
-  await pane.getByRole('button', { name: 'More actions' }).click();
+  await pane.getByRole('button', { name: 'More message actions' }).click();
   await page.getByRole('menuitem', { name: 'Delete' }).click();
   await expect(spam).toHaveCount(0);
   await expect(pane.getByRole('heading', { name: 'Cheap watches' })).toHaveCount(0);

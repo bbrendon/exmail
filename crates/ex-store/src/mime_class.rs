@@ -486,3 +486,68 @@ mod tests {
         assert_eq!(remove_comments("\"a (b)\" c"), "\"a (b)\" c");
     }
 }
+
+const INLINE_IMAGE_TYPES: [&str; 7] = ["image/jpeg", "image/jpg", "image/pjpeg", "image/gif", "image/bmp", "image/png", "image/x-png"];
+
+/// Does this attachment part of a stored message carry `ATT_MHTML_REF` (PidTagAttachFlags 0x3714 bit 4, `Attachment.IsInline`)?
+///
+/// Whether the HTML refers to the image does not matter.
+/// Not ported: the generated Content-ID of parts of a mixed-content body (`mixedBodyPart`).
+pub fn is_inline_attachment(msg: &Message<'_>, part: &MessagePart<'_>) -> bool {
+    if !msg.html_body().any(|p| matches!(p.kind(), mail_parser::PartKind::Html)) {
+        return false;
+    }
+    let disposition = part.content_disposition().map(|d| d.ctype().to_ascii_lowercase());
+    if disposition.as_deref() == Some("attachment") {
+        return false;
+    }
+    let ct = part.content_type().map(|c| format!("{}/{}", c.ctype(), c.subtype().unwrap_or("")).to_ascii_lowercase()).unwrap_or_default();
+    if !INLINE_IMAGE_TYPES.contains(&ct.as_str()) {
+        return false;
+    }
+    let ext_ok = part
+        .attachment_name()
+        .and_then(|n| n.rsplit_once('.'))
+        .is_some_and(|(_, e)| matches!(e.to_ascii_lowercase().as_str(), "jpg" | "jpeg" | "jpe" | "gif" | "bmp" | "png"));
+    if ct == "image/jpg" && !ext_ok {
+        return false; // DefaultHtmlCallbacks.IsInlineImage knows image/jpeg, not image/jpg: only the extension can qualify it
+    }
+    let cid = part.content_id().is_some_and(|c| !c.trim_matches(['<', '>', ' ']).is_empty());
+    let loc = part.content_location().is_some_and(|l| !l.trim().is_empty());
+    let related = part.parent().and_then(|p| p.content_type().map(|c| c.ctype().eq_ignore_ascii_case("multipart") && c.subtype().is_some_and(|s| s.eq_ignore_ascii_case("related")))).unwrap_or(false);
+    let mhtml = related || (disposition.as_deref() == Some("inline") && (cid || loc));
+    mhtml && (cid || loc)
+}
+
+#[cfg(test)]
+mod inline_tests {
+    use super::*;
+
+    fn inline_of(raw: &str) -> Vec<(String, bool)> {
+        let msg = MessageParser::default().parse(raw.as_bytes()).unwrap();
+        msg.parts().filter(|p| p.content_type().is_some_and(|c| c.ctype() == "image" || c.ctype() == "application")).map(|p| (p.attachment_name().unwrap_or_default().to_owned(), is_inline_attachment(&msg, &p))).collect()
+    }
+
+    const HEAD: &str = "From: a@example.net\r\nTo: b@example.net\r\nSubject: s\r\nMIME-Version: 1.0\r\n";
+
+    #[test]
+    fn cid_image_in_multipart_related_is_inline() {
+        let raw = format!("{HEAD}Content-Type: multipart/related; boundary=R\r\n\r\n--R\r\nContent-Type: text/html\r\n\r\n<img src=\"cid:img1\">\r\n--R\r\nContent-Type: image/png; name=\"pic.png\"\r\nContent-ID: <img1>\r\nContent-Transfer-Encoding: base64\r\n\r\niVBORw0K\r\n--R--\r\n");
+        assert_eq!(inline_of(&raw), vec![("pic.png".into(), true)]);
+    }
+
+    #[test]
+    fn inline_disposition_with_a_content_id_is_inline_without_a_reference_in_the_html() {
+        let raw = format!("{HEAD}Content-Type: multipart/mixed; boundary=M\r\n\r\n--M\r\nContent-Type: text/html\r\n\r\n<p>no image here</p>\r\n--M\r\nContent-Type: image/gif; name=\"a.gif\"\r\nContent-Disposition: inline; filename=\"a.gif\"\r\nContent-ID: <x@y>\r\nContent-Transfer-Encoding: base64\r\n\r\nR0lGODlh\r\n--M\r\nContent-Type: image/png; name=\"b.png\"\r\nContent-Disposition: inline; filename=\"b.png\"\r\nContent-Transfer-Encoding: base64\r\n\r\niVBORw0K\r\n--M--\r\n");
+        // b.png is inline by disposition but has neither Content-ID nor Content-Location: a regular attachment.
+        assert_eq!(inline_of(&raw), vec![("a.gif".into(), true), ("b.png".into(), false)]);
+    }
+
+    #[test]
+    fn a_normal_attachment_and_non_images_and_plain_bodies_are_not_inline() {
+        let raw = format!("{HEAD}Content-Type: multipart/mixed; boundary=M\r\n\r\n--M\r\nContent-Type: text/html\r\n\r\n<p>x</p>\r\n--M\r\nContent-Type: image/png; name=\"p.png\"\r\nContent-Disposition: attachment; filename=\"p.png\"\r\nContent-ID: <p1>\r\nContent-Transfer-Encoding: base64\r\n\r\niVBORw0K\r\n--M\r\nContent-Type: application/pdf; name=\"d.pdf\"\r\nContent-Disposition: inline; filename=\"d.pdf\"\r\nContent-ID: <d1>\r\nContent-Transfer-Encoding: base64\r\n\r\nJVBERi0x\r\n--M--\r\n");
+        assert_eq!(inline_of(&raw), vec![("p.png".into(), false), ("d.pdf".into(), false)]);
+        let plain = format!("{HEAD}Content-Type: multipart/related; boundary=R\r\n\r\n--R\r\nContent-Type: text/plain\r\n\r\nhi\r\n--R\r\nContent-Type: image/png; name=\"pic.png\"\r\nContent-ID: <img1>\r\nContent-Transfer-Encoding: base64\r\n\r\niVBORw0K\r\n--R--\r\n");
+        assert_eq!(inline_of(&plain), vec![("pic.png".into(), false)], "a text body: no MHTML flag");
+    }
+}

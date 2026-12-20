@@ -51,13 +51,13 @@ test('calendar: add a calendar, split view, filter, share and the new event opti
 
   // Filter: the button says so while a filter is on; Clear brings everything back.
   await ribbon.getByRole('button', { name: 'Filter', exact: true }).click();
+  await page.getByRole('menuitem', { name: 'Filter options' }).click();
   const filter = page.getByRole('dialog', { name: 'Filter' });
   await filter.getByRole('radio', { name: 'Meetings' }).check();
   await filter.getByRole('button', { name: 'Apply' }).click();
   await expect(ribbon.getByRole('button', { name: 'Filter applied' })).toBeVisible();
   await ribbon.getByRole('button', { name: 'Filter applied' }).click();
-  await page.getByRole('dialog', { name: 'Filter' }).getByRole('button', { name: 'Clear filter' }).click();
-  await page.getByRole('dialog', { name: 'Filter' }).getByRole('button', { name: 'Apply' }).click();
+  await page.getByRole('menuitem', { name: 'Clear filter' }).click();
   await expect(ribbon.getByRole('button', { name: 'Filter', exact: true })).toBeVisible();
 
   // Share calendar: nobody yet; Show all is there.

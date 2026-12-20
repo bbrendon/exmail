@@ -42,24 +42,25 @@ test('Insert: table, table options and emoji', async ({ page }) => {
   const body = await newMail(page);
   const ribbon = page.getByRole('region', { name: 'Ribbon' });
   await ribbon.getByRole('button', { name: 'Switch layouts' }).click();
-  await page.getByRole('menuitemradio', { name: 'Classic ribbon' }).click();
   await page.getByRole('tab', { name: 'Insert' }).click();
   await expect(ribbon.getByRole('group', { name: 'Include', exact: true })).toBeVisible();
   await ribbon.getByRole('button', { name: 'Table', exact: true }).click();
+  await page.getByRole('menuitem', { name: 'Insert table' }).click();
   await page.getByRole('button', { name: '3 columns, 2 rows' }).click();
   await expect(body.locator('table tr')).toHaveCount(2);
   await expect(body.locator('table td')).toHaveCount(6);
   // The cursor in a cell enables Table options.
+  // 365 has no Table options button on the Classic Insert tab: its commands are in the Table menu.
   await body.locator('td').first().click();
-  await ribbon.getByRole('button', { name: 'Table options' }).click();
+  await ribbon.getByRole('button', { name: 'Table', exact: true }).click();
   await page.getByRole('menuitem', { name: 'Insert below' }).click();
   await expect(body.locator('table tr')).toHaveCount(3);
   await body.locator('td').first().click();
-  await ribbon.getByRole('button', { name: 'Table options' }).click();
+  await ribbon.getByRole('button', { name: 'Table', exact: true }).click();
   await page.getByRole('menuitem', { name: 'Delete table' }).click();
   await expect(body.locator('table')).toHaveCount(0);
-  // Emoji (365: with the text formatting, not on Insert).
-  await page.getByRole('tab', { name: 'Format text' }).click();
+  // Emoji (365: on the Message tab, not on Insert).
+  await page.getByRole('tab', { name: 'Message' }).click();
   await ribbon.getByRole('button', { name: 'Emoji' }).click();
   await page.getByRole('button', { name: '😀' }).click();
   await expect(body).toContainText('😀');

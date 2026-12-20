@@ -22,7 +22,7 @@ pub fn pinned_value() -> DateTime<Utc> {
     Utc.with_ymd_and_hms(4500, 9, 1, 0, 0, 0).single().expect("valid date")
 }
 
-fn pinned_filetime() -> u64 {
+pub fn pinned_filetime() -> u64 {
     (pinned_value().timestamp() * 10_000_000 + FILETIME_UNIX_EPOCH) as u64
 }
 

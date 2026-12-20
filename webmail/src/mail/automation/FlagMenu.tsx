@@ -70,10 +70,10 @@ export function flagEntries(messages: MessageSummary[], { automation, onComplete
   const anyNotComplete = messages.some((m) => m.flag.flagStatus !== 'complete');
   const anyFlag = messages.some((m) => m.flag.flagStatus !== 'notFlagged');
   return [
-    ...FLAG_CHOICES.map((c) => ({ id: `flag-${c.when}`, label: c.label, onClick: () => automation.flagWhen(messages, c.when) })),
-    { id: 'flag-custom', label: 'Custom', onClick: () => automation.flagCustom(messages) },
-    { id: 'flag-reminder', label: 'Add reminder', onClick: () => automation.addReminder(messages) },
-    { id: 'flag-complete', label: 'Mark complete', icon: <Checkmark20Regular />, disabled: !anyNotComplete, onClick: () => onComplete(messages, true) },
-    { id: 'flag-clear', label: 'Clear flag', icon: <FlagOff20Regular />, disabled: !anyFlag, onClick: () => onComplete(messages, false) },
+    ...FLAG_CHOICES.map((c) => ({ id: `flag-${c.when}`, label: c.label, radio: true, onClick: () => automation.flagWhen(messages, c.when) })),
+    { id: 'flag-custom', label: 'Custom', radio: true, onClick: () => automation.flagCustom(messages) },
+    { id: 'flag-reminder', label: 'Add reminder', radio: true, dividerBefore: true, onClick: () => automation.addReminder(messages) },
+    { id: 'flag-complete', label: 'Mark complete', radio: true, disabled: !anyNotComplete, onClick: () => onComplete(messages, true) },
+    { id: 'flag-clear', label: 'Clear flag', disabled: !anyFlag, onClick: () => onComplete(messages, false) },
   ];
 }

@@ -23,10 +23,12 @@ export interface MailViewPrefs {
   keyboardShortcuts: AccessibilitySettings['keyboardShortcuts'];
   /** Settings > Mail > Message list > Conversation order (OWA's `ConversationSortOrder`). */
   conversationSortOrder: MessageListSettings['conversationSortOrder'];
+  /** Settings > Mail > Message handling > Message options: what opens after a message is moved or deleted. */
+  afterMoveOrDelete: MessageHandlingSettings['afterMoveOrDelete'];
 }
 
 /** Exchange's defaults: the pane on the right, read when the selection moves on (`OnSelectionChange`). */
-export const DEFAULT_VIEW_PREFS: MailViewPrefs = { readingPane: 'right', focusedInbox: true, markAsRead: 'onSelectionChange', markAsReadDelaySeconds: 5, readReceipts: 'ask', keyboardShortcuts: 'outlook', conversationSortOrder: 'newestOnTop' };
+export const DEFAULT_VIEW_PREFS: MailViewPrefs = { readingPane: 'right', focusedInbox: true, markAsRead: 'onSelectionChange', markAsReadDelaySeconds: 5, readReceipts: 'ask', keyboardShortcuts: 'outlook', conversationSortOrder: 'newestOnTop', afterMoveOrDelete: 'next' };
 
 let cache: { client: ApiClient; prefs: Promise<MailViewPrefs> } | null = null;
 const listeners = new Set<() => void>();
@@ -43,6 +45,7 @@ export function loadMailViewPrefs(client: ApiClient): Promise<MailViewPrefs> {
       readReceipts: handling?.readReceipts ?? DEFAULT_VIEW_PREFS.readReceipts,
       keyboardShortcuts: access?.keyboardShortcuts ?? DEFAULT_VIEW_PREFS.keyboardShortcuts,
       conversationSortOrder: list?.conversationSortOrder ?? DEFAULT_VIEW_PREFS.conversationSortOrder,
+      afterMoveOrDelete: handling?.afterMoveOrDelete ?? DEFAULT_VIEW_PREFS.afterMoveOrDelete,
     }));
     cache = { client, prefs };
   }

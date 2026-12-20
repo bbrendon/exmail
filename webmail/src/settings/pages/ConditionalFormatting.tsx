@@ -8,7 +8,7 @@ import { Add20Regular, ArrowDown20Regular, ArrowUp20Regular, Delete20Regular, Ed
 import { useState } from 'react';
 import { newId, useFormattingDoc } from '../../mail/automation/docs';
 import type { FormatRule } from '../../mail/automation/types';
-import { Hint, Page, errorText } from '../parts';
+import { Hint, ListToolbar, Page, errorText } from '../parts';
 
 const MAX_RULES = 100;
 const COLORS = ['#c50f1f', '#d83b01', '#986f0b', '#107c10', '#0f6cbd', '#5c2e91', '#8e562e', '#505050'];
@@ -54,13 +54,12 @@ export function ConditionalFormattingPage() {
     <Page title="Conditional formatting" noFooter>
       <Hint>Create conditional formatting rules to personalize colors of your incoming messages. The first rule that matches a message colors it.</Hint>
       {error && <Text style={{ color: tokens.colorPaletteRedForeground1, display: 'block', marginTop: 8 }}>{error}</Text>}
-      <div style={{ marginTop: 12 }}>
-        <Button appearance="primary" icon={<Add20Regular />} disabled={rules.length >= MAX_RULES} onClick={() => setEditing({ rule: blank(), isNew: true })}>
-          Add new rule
+      {/* 365: the search box ("Search rules by name or description", `Tgtsjc`) and Add rule on one row. */}
+      <ListToolbar label="Search rules by name or description" value={q} onChange={setQ}>
+        <Button style={{ paddingInline: 22 }} icon={<Add20Regular />} disabled={rules.length >= MAX_RULES} onClick={() => setEditing({ rule: blank(), isNew: true })}>
+          Add rule
         </Button>
-      </div>
-      {/* 365: a search box above the list ("Search rules by name or description", `Tgtsjc`). */}
-      <Input style={{ marginTop: 12, width: '100%', maxWidth: 360 }} aria-label="Search rules by name or description" placeholder="Search rules by name or description" value={q} onChange={(_, d) => setQ(d.value)} />
+      </ListToolbar>
       {loaded && rules.length === 0 && (
         <div style={{ marginTop: 12 }}>
           <Hint>You don't have any conditional formatting rules yet.</Hint>

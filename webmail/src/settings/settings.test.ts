@@ -6,7 +6,7 @@ import { SettingsApi } from './api';
 import { answerBody, fontStyle, newMessageBody, type ComposePrefs } from './compose';
 import { calendarPrefsOf, clockMinutes } from './context';
 import { CONDITIONS, fromRows, rowComplete, splitList, toRows, formatPattern } from './format';
-import { DEFAULT_LOCAL_PREFS, LOCAL_PREFS_KEY, orderedName, readLocalPrefs } from './local';
+import { DEFAULT_LOCAL_PREFS, LOCAL_PREFS_KEY, noticeDuration, orderedName, readLocalPrefs } from './local';
 import { resolvePage, searchPages } from './SettingsDialog';
 import { accessText, storageSummary } from './pages/Account';
 import { groupRole } from './pages/GeneralExtra';
@@ -38,6 +38,7 @@ describe('local prefs', () => {
   it('keeps only known values', () => {
     expect(readLocalPrefs(memory())).toEqual(DEFAULT_LOCAL_PREFS);
     expect(readLocalPrefs(memory({ [LOCAL_PREFS_KEY]: '{"density":"compact","peopleOrder":"lastFirst","focusedInbox":false,"conversationView":false}' }))).toEqual({
+      ...DEFAULT_LOCAL_PREFS,
       density: 'compact',
       textSize: 'medium',
       peopleOrder: 'lastFirst',
@@ -46,6 +47,8 @@ describe('local prefs', () => {
       folderPaneOpen: true,
       messagePreview: true,
       showDeletedItems: false,
+      searchScope: 'all',
+      recentSearches: true,
     });
     expect(readLocalPrefs(memory({ [LOCAL_PREFS_KEY]: '{"ribbon":"classic"}' })).ribbon).toBe('classic');
     expect(readLocalPrefs(memory({ [LOCAL_PREFS_KEY]: '{"ribbon":"wide"}' })).ribbon).toBe('simplified');
@@ -65,7 +68,7 @@ describe('local prefs', () => {
 
 const prefs = (over: Partial<ComposePrefs['signature']> = {}, font: Partial<ComposePrefs['font']> = {}): ComposePrefs => ({
   signature: { html: '<p>Bob <b>B</b></p>', autoAddOnNew: true, autoAddOnReply: true, ...over },
-  font: { fontName: 'Calibri', fontSize: 3, fontColor: '#000000', ...font },
+  font: { fontName: 'Calibri', fontSize: 3, fontColor: '#000000', fontFlags: 0, format: 'html', ...font },
 });
 
 describe('signature', () => {
@@ -84,6 +87,24 @@ describe('signature', () => {
     expect(fontStyle(prefs().font)).toBeNull();
     expect(fontStyle(prefs({}, { fontName: 'Arial', fontSize: 5, fontColor: '#FF0000' }).font)).toBe('font-family: "Arial"; font-size: 18pt; color: #FF0000;');
     expect(fontStyle(prefs({}, { fontName: 'x";}<y', fontSize: 2 }).font)).toBe('font-family: "xy"; font-size: 10pt;');
+  });
+  it('carries bold, italic and underline of the default font', () => {
+    expect(fontStyle(prefs({}, { fontFlags: 1 }).font)).toBe('font-family: "Calibri"; font-size: 12pt; font-weight: bold;');
+    expect(fontStyle(prefs({}, { fontFlags: 7 }).font)).toBe('font-family: "Calibri"; font-size: 12pt; font-weight: bold; font-style: italic; text-decoration: underline;');
+  });
+});
+
+describe('notices and the other Settings kept in the browser', () => {
+  it('shows a success only with action confirmations on, an error always, and keeps them when asked', () => {
+    const on = { actionConfirmations: true, noticesStay: false };
+    expect(noticeDuration('Message copied', on)).toBe(4000);
+    expect(noticeDuration('Message copied', { ...on, actionConfirmations: false })).toBeNull();
+    expect(noticeDuration("Couldn't copy to the folder", { ...on, actionConfirmations: false })).toBe(4000);
+    expect(noticeDuration('Message copied', { ...on, noticesStay: true })).toBe(0);
+  });
+  it('reads the new choices and falls back on bad values', () => {
+    const r = readLocalPrefs(memory({ [LOCAL_PREFS_KEY]: '{"pasteFromApps":"text","folderSort":"custom","swipeLeft":"archive","swipeRight":"zap","keytips":true}' }));
+    expect([r.pasteFromApps, r.folderSort, r.swipeLeft, r.swipeRight, r.keytips]).toEqual(['text', 'custom', 'archive', DEFAULT_LOCAL_PREFS.swipeRight, true]);
   });
 });
 

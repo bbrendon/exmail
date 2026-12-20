@@ -882,7 +882,7 @@ pub async fn find_item(ctx: &Ctx, req: &Node) -> R<String> {
                     && !associated
                     && view_filter == "All"
                     && fractional.is_none()
-                    && !render::is_todo_search(&folder)
+                    && !folder.is_search()
                     && indexed.is_none_or(|v| v.attr("BasePoint") != Some("End"))
             });
             let mut fast_total: Option<usize> = None;
@@ -892,6 +892,10 @@ pub async fn find_item(ctx: &Ctx, req: &Node) -> R<String> {
                 Vec::new()
             } else if render::is_todo_search(&folder) {
                 render::todo_search_items(&ctx).await?
+            } else if folder.is_search() {
+                // A search folder lists the messages its criteria select (`SearchFolder` population); the MAPI engine
+                // that answers RopGetContentsTable evaluates them (`ex_mapi::search::folder_items`).
+                ex_mapi::search::folder_items(&ctx.state, &ctx.acct, folder.id).await?.unwrap_or_default()
             } else if let Some((desc, id_desc)) = fast_order {
                 let offset = indexed.and_then(|v| v.attr("Offset")).and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
                 let count = max_attr(indexed).unwrap_or(FIND_LIMIT).min(FIND_LIMIT);

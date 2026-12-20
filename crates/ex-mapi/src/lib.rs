@@ -21,6 +21,7 @@ pub mod junk_rule;
 pub mod logon;
 pub mod lz;
 pub mod meetmsg;
+pub mod msgfile;
 pub mod mimeview;
 pub mod named;
 #[allow(dead_code)]
@@ -57,6 +58,8 @@ pub mod view;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod msgfile_tests;
 #[cfg(test)]
 mod scenario_tests;
 #[cfg(test)]

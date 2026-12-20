@@ -194,3 +194,49 @@ async fn lists_tasks_and_flagged_email() {
     assert_eq!(alice.call(&env, Method::DELETE, &format!("/me/todo/lists/{lid}"), None, &[]).await.status, StatusCode::NO_CONTENT);
     assert_eq!(alice.ok(&env, Method::GET, "/me/todo/tasks", None).await["@odata.count"], 0);
 }
+
+/// "Create task" from a message: the message travels with the task as a `message/rfc822` attachment (Outlook's drag of a
+/// message onto Tasks); the attachments are listed, read back byte for byte and bounded.
+#[tokio::test]
+async fn task_attachments_carry_a_message() {
+    use base64::Engine as _;
+    let env = env().await;
+    let alice = login(&env, "alice@example.com", "alice-pw").await;
+    let lists = alice.ok(&env, Method::GET, "/me/todo/lists", None).await;
+    let default = lists["value"][0]["id"].as_str().unwrap().to_owned();
+    let t = alice.ok(&env, Method::POST, &format!("/me/todo/lists/{default}/tasks"), Some(json!({"title": "Reply to Carol"}))).await;
+    let tid = t["id"].as_str().unwrap().to_owned();
+    assert_eq!(t["hasAttachments"], false);
+    let base = format!("/me/todo/lists/{default}/tasks/{tid}/attachments");
+    assert_eq!(alice.ok(&env, Method::GET, &base, None).await["value"].as_array().unwrap().len(), 0);
+
+    let eml = b"From: Carol <carol@example.net>\r\nTo: alice@example.com\r\nSubject: Lunch?\r\n\r\nNoon?\r\n";
+    let made = alice
+        .ok(&env, Method::POST, &base, Some(json!({"@odata.type": "#microsoft.graph.taskFileAttachment", "name": "Lunch?.eml", "contentType": "message/rfc822", "contentBytes": base64::engine::general_purpose::STANDARD.encode(eml)})))
+        .await;
+    assert_eq!(made["name"], "Lunch?.eml");
+    assert_eq!(made["contentType"], "message/rfc822");
+    assert_eq!(made["size"], eml.len());
+    let aid = made["id"].as_str().unwrap().to_owned();
+    let list = alice.ok(&env, Method::GET, &base, None).await;
+    assert_eq!(list["value"][0]["id"], aid.as_str());
+    assert!(list["value"][0].get("contentBytes").is_none());
+    assert_eq!(alice.ok(&env, Method::GET, &format!("/me/todo/lists/{default}/tasks/{tid}"), None).await["hasAttachments"], true);
+    let one = alice.ok(&env, Method::GET, &format!("{base}/{aid}"), None).await;
+    assert_eq!(base64::engine::general_purpose::STANDARD.decode(one["contentBytes"].as_str().unwrap()).unwrap(), eml);
+    let raw = alice.call(&env, Method::GET, &format!("{base}/{aid}/$value"), None, &[]).await;
+    assert_eq!(raw.status, StatusCode::OK);
+    assert_eq!(raw.body, eml);
+    assert_eq!(raw.headers["content-type"], "message/rfc822");
+    assert!(raw.headers["content-disposition"].to_str().unwrap().starts_with("attachment;"));
+
+    // Bounds and errors.
+    assert_eq!(alice.call(&env, Method::POST, &base, Some(json!({"name": "x", "contentBytes": "!!!"})), &[]).await.status, StatusCode::BAD_REQUEST);
+    assert_eq!(alice.call(&env, Method::POST, &base, Some(json!({"name": "x"})), &[]).await.status, StatusCode::BAD_REQUEST);
+    let big = base64::engine::general_purpose::STANDARD.encode(vec![0u8; 9 << 20]);
+    assert_eq!(alice.call(&env, Method::POST, &base, Some(json!({"name": "big", "contentBytes": big})), &[]).await.status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(alice.call(&env, Method::GET, &format!("{base}/999"), None, &[]).await.status, StatusCode::NOT_FOUND);
+    // Another user cannot reach it.
+    let bob = login(&env, "bob@example.com", "bob-pw").await;
+    assert_eq!(bob.call(&env, Method::GET, &base, None, &[]).await.status, StatusCode::NOT_FOUND);
+}

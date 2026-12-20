@@ -60,6 +60,7 @@ import { FolderPane } from './FolderPane';
 import { MailRibbon } from './MailRibbon';
 import { FilterButton, SortControls } from './ListViewMenus';
 import { FILTERS, columnsFor, effectiveSort, isPlain, loadSort, needsMessages, saveSort, showsPinned, viewQuery, type ListFilter, type Sort } from './listView';
+import { GroupHeaderMenu } from './GroupHeaderMenu';
 import { MessageList, type Mods } from './MessageList';
 import { MailApi } from './organize/api';
 import { MessageMenu } from './organize/MessageMenu';
@@ -76,8 +77,9 @@ import { useUndo } from './undo';
 import { useSettings } from '../settings/context';
 import { FocusedBar } from './FocusedBar';
 import { ReadingPane } from './ReadingPane';
+import { isSearchFolder } from './searchFolders';
 import { matchesRoute, sortFolders } from './folders';
-import { applyPatch, moveSelection, rowMetrics, selectionAfterRemoval, type Grouping } from './messageList';
+import { applyPatch, groupOf, moveSelection, rowMetrics, selectionAfterRemoval, type Grouping } from './messageList';
 
 /** Messages per page of the list (the server allows at most 200). */
 const PAGE = 100;
@@ -252,7 +254,8 @@ export function MailView({ user, theme }: { user: User; theme: ThemeName }) {
   const wellKnown = (current?.wellKnownName ?? route.wellKnown ?? '').toLowerCase();
   const sortKey = `${user.mail}/${wellKnown || folderKey}`;
   const [sorts, setSorts] = useState<Record<string, Sort>>({});
-  const convView = local.conversationView && !search && wellKnown !== 'drafts';
+  // A search folder lists messages (its results are not threaded by the server).
+  const convView = local.conversationView && !search && wellKnown !== 'drafts' && !(current && isSearchFolder(current));
   const sort = useMemo(() => effectiveSort(sorts[sortKey] ?? loadSort(sortKey), wellKnown, convView), [sorts, sortKey, wellKnown, convView]);
   const changeSort = useCallback(
     (s: Sort) => {
@@ -571,13 +574,13 @@ export function MailView({ user, theme }: { user: User; theme: ThemeName }) {
       const gone = new Set(ids);
       if (selectedId !== undefined && gone.has(selectedId)) {
         const rest = listRef.current.items.filter((m) => !gone.has(m.id) || m.id === selectedId);
-        select(ids.length === 1 ? selectionAfterRemoval(rest, selectedId) : undefined);
+        select(ids.length === 1 ? selectionAfterRemoval(rest, selectedId, prefs.afterMoveOrDelete) : undefined);
       }
       setList((l) => ({ ...l, items: l.items.filter((m) => !gone.has(m.id)) }));
       setSel(EMPTY);
       void forEachLimited(all, BULK_CONCURRENCY, call).then((failed) => failed.length > 0 && refresh());
     },
-    [refresh, select, selectedId, targets, childId, summary, dropFromThreads, reloadThreads],
+    [refresh, select, selectedId, targets, childId, summary, dropFromThreads, reloadThreads, prefs.afterMoveOrDelete],
   );
   const removeMany = useCallback((ids: string[]) => takeOut(ids, (id) => api.deleteMessage(id)), [api, takeOut]);
   const moveMany = useCallback(
@@ -1044,6 +1047,41 @@ export function MailView({ user, theme }: { user: User; theme: ThemeName }) {
     },
     [undoStack.push, api, toggleRead],
   );
+  // The header action menu of a group (GroupHeaderMenu): the group's messages are all of its rows, so the pages that
+  // still hold some of them are loaded first (the list is sorted by the grouping column: a group is contiguous).
+  const GROUP_MAX = 5000;
+  const loadGroup = useCallback(
+    async (label: string): Promise<ListMessage[]> => {
+      const gen = generation.current;
+      const same = (m: ListMessage) => groupOf(m, now, grouping).toLowerCase() === label.toLowerCase();
+      let rows = listRef.current.items;
+      let next = listRef.current.next;
+      while (next && rows.length < GROUP_MAX && rows.length > 0 && same(rows[rows.length - 1])) {
+        const p = followingPage(next);
+        if (!p) break;
+        const page = await p;
+        if (gen !== generation.current) break;
+        next = page['@odata.nextLink'];
+        const seen = new Set(rows.map((m) => m.id));
+        rows = [...rows, ...page.value.filter((m) => !seen.has(m.id))];
+        setList((l) => ({ ...l, items: rows, next }));
+      }
+      return rows.filter(same);
+    },
+    [followingPage, now, grouping],
+  );
+  const markGroupRead = useCallback(
+    (ids: string[], read: boolean) => {
+      const all = listRef.current.items;
+      const old = ids.flatMap((id) => {
+        const m = all.find((x) => x.id === id);
+        return m ? [{ id, read: m.isRead }] : [];
+      });
+      undoStack.push({ label: read ? 'mark as read' : 'mark as unread', run: () => Promise.all(old.map((o) => api.updateMessage(o.id, { isRead: o.read }))) });
+      updateMany(ids, { isRead: read });
+    },
+    [undoStack.push, api, updateMany],
+  );
   const markAllRead = useCallback(() => {
     if (!current) return;
     if (!window.confirm(`Are you sure you want to mark all the items in ${current.displayName} as read?`)) return;
@@ -1074,6 +1112,16 @@ export function MailView({ user, theme }: { user: User; theme: ThemeName }) {
         message={many ? undefined : (childMsg ?? summary)}
         selection={selMessages}
         moveTargets={moveTargets}
+        onCreateFolder={async (name) => {
+          try {
+            const f = await mailApi.createFolder(name);
+            remember([f]);
+            return f;
+          } catch {
+            return undefined;
+          }
+        }}
+        onClassify={focusedTabs ? classifyMany : undefined}
         onDelete={removeUndoable}
         onMove={moveUndoable}
         onArchive={archiveUndoable}
@@ -1084,6 +1132,10 @@ export function MailView({ user, theme }: { user: User; theme: ThemeName }) {
         onComplete={completeMany}
         onTogglePin={togglePin}
         onNewMail={newMail}
+        onNewEvent={() => {
+          leaveMeetingPrefill({ subject: '', attendees: [] });
+          navigate('/calendar');
+        }}
         onAnswer={(m, kind) => answer(m.id, kind)}
         compose={writing ? controller : null}
         onJunk={junkUndoable}
@@ -1223,8 +1275,27 @@ export function MailView({ user, theme }: { user: User; theme: ThemeName }) {
               dragIds={dragOf}
               onUpdate={update}
               onDelete={remove}
+              onArchive={(id) => archiveUndoable([id])}
               now={now}
               grouping={grouping}
+              headerMenu={(label, openAt, onOpenAtClose) => (
+                <GroupHeaderMenu
+                  label={label}
+                  openAt={openAt}
+                  onOpenAtClose={onOpenAtClose}
+                  loadGroup={loadGroup}
+                  moveTargets={moveTargets}
+                  theme={theme}
+                  onDelete={removeUndoable}
+                  onMove={moveUndoable}
+                  onCopy={(ids, f) => extras.onCopy(ids, f)}
+                  onRead={markGroupRead}
+                  onCategorize={categorizeMany}
+                  onNewCategory={(ids) => setCatDialog({ kind: 'new', ids, rows: true })}
+                  onManageCategories={() => setCatDialog({ kind: 'manage' })}
+                  onCreateFolder={(name) => mailApi.createFolder(name)}
+                />
+              )}
               highlight={highlight}
               menuFor={menu?.id}
               emptyText={search ? 'No results found' : filter !== 'all' ? FILTERS[filter].empty : cls === 'other' ? 'Nothing in Other' : undefined}
@@ -1262,7 +1333,7 @@ export function MailView({ user, theme }: { user: User; theme: ThemeName }) {
               onManageCategories={() => setCatDialog({ kind: 'manage' })}
               onJunk={junkUndoable}
               onClassify={focusedTabs ? classifyMany : undefined}
-              onPrint={print}
+              onCreateFolder={(name) => mailApi.createFolder(name)}
             />
           </div>
         )}

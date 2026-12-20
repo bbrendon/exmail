@@ -11,13 +11,12 @@ import {
   Spinner,
   Text,
   Toolbar,
-  ToolbarButton,
   Tooltip,
   makeStyles,
   mergeClasses,
   tokens,
 } from '@fluentui/react-components';
-import { ArrowDown20Regular, ArrowForward20Regular, ArrowReply20Regular, ArrowReplyAll20Regular, ArrowUp20Regular, Checkmark16Filled, Dismiss20Regular, Document20Regular, Flag16Filled, Flag20Filled, Flag20Regular, Pin16Filled, Pin20Filled, Pin20Regular } from '@fluentui/react-icons';
+import { ArrowDown20Regular, ArrowUp20Regular, Checkmark16Filled, Dismiss20Regular, Document20Regular, Flag16Filled, Pin16Filled } from '@fluentui/react-icons';
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import { useApi } from '../api/context';
 import type { Message, MessageSummary, Recipient } from '../api/types';
@@ -28,7 +27,7 @@ import { useMasterCategories } from './categories/store';
 import { initialExpanded, topicOf } from './conversations';
 import { SharingInviteBar } from '../calendar/SharingInviteBar';
 import { ReadReceiptBar } from './ReadReceiptBar';
-import { MoreActionsMenu, type MessageActions } from './MessageActions';
+import { AnswerButtons, MoreActionsMenu, markAnswerButtons, type MessageActions } from './MessageActions';
 import { formatFullDate, formatListTime, formatSize, senderName } from './messageList';
 import { useMailViewPrefs } from './viewPrefs';
 
@@ -246,35 +245,8 @@ function Card({ summary, open, onToggle, folderName, inJunk, theme, actions, now
             </span>
         </div>
       </div>
-      <Toolbar aria-label="Message actions" size="small" className={styles.toolbar}>
-        {!summary.isDraft && (
-          <>
-            <Tooltip content="Reply" relationship="label">
-              <ToolbarButton icon={<ArrowReply20Regular />} onClick={() => actions.onAnswer(summary.id, 'reply')} />
-            </Tooltip>
-            <Tooltip content="Reply all" relationship="label">
-              <ToolbarButton icon={<ArrowReplyAll20Regular />} onClick={() => actions.onAnswer(summary.id, 'replyAll')} />
-            </Tooltip>
-            <Tooltip content="Forward" relationship="label">
-              <ToolbarButton icon={<ArrowForward20Regular />} onClick={() => actions.onAnswer(summary.id, 'forward')} />
-            </Tooltip>
-          </>
-        )}
-        <Tooltip content={flagged ? 'Unflag this message' : 'Flag this message'} relationship="label">
-          <ToolbarButton
-            className={flagged ? styles.flag : undefined}
-            icon={flagged ? <Flag20Filled /> : <Flag20Regular />}
-            aria-label={flagged ? 'Unflag this message' : 'Flag this message'}
-            onClick={() => actions.onUpdate(summary.id, { flag: { flagStatus: flagged ? 'notFlagged' : 'flagged' } })}
-          />
-        </Tooltip>
-        <Tooltip content={pinned ? 'Unpin this message' : 'Pin this message'} relationship="label">
-          <ToolbarButton
-            icon={pinned ? <Pin20Filled /> : <Pin20Regular />}
-            aria-label={pinned ? 'Unpin this message' : 'Pin this message'}
-            onClick={() => actions.onUpdate(summary.id, { isPinned: !pinned })}
-          />
-        </Tooltip>
+      <Toolbar ref={markAnswerButtons} aria-label="Message actions" size="small" className={styles.toolbar}>
+        {!summary.isDraft && <AnswerButtons onAnswer={(kind) => actions.onAnswer(summary.id, kind)} />}
         <MoreActionsMenu summary={summary} message={message} inJunk={inJunk} theme={theme} actions={actions} />
       </Toolbar>
       {(summary.categories ?? []).length > 0 && (

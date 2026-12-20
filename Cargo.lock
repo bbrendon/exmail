@@ -1110,6 +1110,7 @@ dependencies = [
  "ex-core",
  "ex-directory",
  "ex-http",
+ "ex-msg",
  "ex-pim",
  "ex-rules",
  "ex-smtp",
@@ -1173,6 +1174,10 @@ dependencies = [
  "tracing-subscriber",
  "uuid",
 ]
+
+[[package]]
+name = "ex-msg"
+version = "0.1.0"
 
 [[package]]
 name = "ex-owa"
@@ -1329,6 +1334,7 @@ dependencies = [
  "ex-eas",
  "ex-ews",
  "ex-http",
+ "ex-mapi",
  "ex-owa",
  "ex-pim",
  "ex-rules",

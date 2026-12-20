@@ -1,6 +1,7 @@
 // Folder order and tree helpers of the folder pane.
 
 import type { MailFolder } from '../api/types';
+import { localPrefs } from '../settings/local';
 
 /**
  * Outlook's relative order of the well-known folders (analysis/95-webmail.md §2.4: Inbox, Drafts, Sent Items, Deleted
@@ -19,8 +20,9 @@ function rank(f: MailFolder): number {
 
 const collator = new Intl.Collator(undefined, { sensitivity: 'base', numeric: true });
 
-/** Well-known folders first in Outlook's order, then the rest by display name (a new array). */
-export function sortFolders(folders: readonly MailFolder[]): MailFolder[] {
+/** Well-known folders first in Outlook's order, then the rest by display name (a new array). Settings > Mail > Folder pane > Sort folders "custom order": the rest stay in the order the server lists them. */
+export function sortFolders(folders: readonly MailFolder[], custom = localPrefs().folderSort === 'custom'): MailFolder[] {
+  if (custom) return [...folders].sort((a, b) => rank(a) - rank(b));
   return [...folders].sort((a, b) => rank(a) - rank(b) || collator.compare(a.displayName, b.displayName) || a.id.localeCompare(b.id));
 }
 
@@ -58,6 +60,13 @@ export function folderCount(f: MailFolder, mode?: CountMode): { text: string; la
   const n = total ? f.totalItemCount : f.unreadItemCount;
   if (!n) return null;
   return total ? { text: `[${n}]`, label: `[${n}] items` } : { text: String(n), label: `${n} unread` };
+}
+
+/** The item count that heads a folder's context menu (365 mail.runtime: `KhxKXb`, `ZSUSwd`, `bFliNd`, `S6sUbe`). */
+export function itemCountText(f: Pick<MailFolder, 'totalItemCount' | 'unreadItemCount'>): string {
+  const n = f.totalItemCount;
+  const base = `${n} ${n === 1 ? 'item' : 'items'}`;
+  return f.unreadItemCount > 0 ? `${base} (${f.unreadItemCount} unread)` : base;
 }
 
 export const COUNT_MODES_KEY = 'exmail.webmail.folderCountModes';

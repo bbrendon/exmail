@@ -110,22 +110,25 @@ test('settings open from the title bar; the theme switches', async ({ page }) =>
 
   // The other pages load (Language and time, Accessibility, Message list, Reading pane, Junk, Message handling, Calendar, People).
   await openSettings(page, 'General', 'Language and time');
+  await dialog.getByRole('button', { name: 'Change' }).click();
   await expect(dialog.getByRole('combobox', { name: 'Current time zone' })).toBeVisible();
   await shot(page, 'settings-language');
   await openSettings(page, 'General', 'Accessibility');
   await expect(dialog.getByRole('radio', { name: 'Outlook', exact: true })).toBeChecked();
   await openSettings(page, 'Mail', 'Message List');
-  await expect(dialog.getByRole('radio', { name: 'Newest on top' })).toBeChecked();
+  await expect(dialog.getByRole('radio', { name: 'Group into conversations' })).toBeChecked();
   await openSettings(page, 'Mail', 'Reading Pane');
   await expect(dialog.getByRole('radio', { name: 'Show on the right' })).toBeChecked();
-  await expect(dialog.getByRole('radio', { name: 'Mark as read when the selection changes' })).toBeChecked();
+  await expect(dialog.getByRole('radio', { name: 'Show newest messages on top' })).toBeChecked();
   await openSettings(page, 'Mail', 'Junk email');
+  await dialog.getByRole('button', { name: 'Add blocked sender' }).click();
   await dialog.getByRole('textbox', { name: 'Add to Blocked senders and domains' }).fill('spam.example.net');
-  await dialog.getByRole('button', { name: 'Add', exact: true }).first().click();
+  await dialog.getByRole('textbox', { name: 'Add to Blocked senders and domains' }).press('Enter');
   await dialog.getByRole('button', { name: 'Save' }).click();
   await expect(dialog.getByRole('list', { name: 'Blocked senders and domains' }).getByText('spam.example.net')).toBeVisible();
   await openSettings(page, 'Mail', 'Message handling');
   await expect(dialog.getByRole('radio', { name: 'Ask me before sending a response' })).toBeChecked();
+  await expect(dialog.getByRole('radio', { name: 'Mark as read when the selection changes' })).toBeChecked();
   await openSettings(page, 'Calendar', 'Work hours and location');
   await expect(dialog.getByRole('checkbox', { name: 'Monday' })).toBeChecked();
   await shot(page, 'settings-calendar');
@@ -179,7 +182,7 @@ test('a rule made here moves mail from a sender on delivery', async ({ page }) =
   const errors = watchErrors(page);
   await signIn(page);
   const dialog = await openSettings(page, 'Mail', 'Rules');
-  await dialog.getByRole('button', { name: 'Add new rule' }).click();
+  await dialog.getByRole('button', { name: 'Add rule', exact: true }).click();
   const editor = page.getByRole('dialog', { name: 'Add new rule' });
   await editor.getByRole('textbox', { name: 'Name your rule' }).fill('Newsletters to Junk');
   await editor.getByRole('combobox', { name: 'Condition' }).click();
@@ -285,19 +288,16 @@ test('account pages: storage, categories, shared with me, groups; forwarding is 
 
   // Forwarding: needs an address, then it is the mailbox's ForwardingSmtpAddress.
   await openSettings(page, 'Mail', 'Forwarding');
+  // (365's Forwarding page has no Save button: a change is stored as it is made.)
   await dialog.getByRole('switch', { name: 'Enable forwarding' }).check();
-  await dialog.getByRole('button', { name: 'Save' }).click();
   await expect(dialog.getByText('Enter the address to forward to.').first()).toBeVisible();
   await dialog.getByRole('textbox', { name: 'Forward my email to:' }).fill('carol@elsewhere.example');
   await dialog.getByRole('checkbox', { name: 'Keep a copy of forwarded messages' }).check();
-  await dialog.getByRole('button', { name: 'Save' }).click();
-  await expect(dialog.getByText('Your changes have been saved.')).toBeVisible();
-  const f = await (await page.request.get(`${server.url}/mail/api/v1/me/settings/forwarding`)).json();
-  expect(f).toEqual({ enabled: true, address: 'carol@elsewhere.example', keepCopy: true });
+  const stored = async () => (await (await page.request.get(`${server.url}/mail/api/v1/me/settings/forwarding`)).json()) as { enabled: boolean; address: string | null; keepCopy: boolean };
+  await expect.poll(stored).toEqual({ enabled: true, address: 'carol@elsewhere.example', keepCopy: true });
   await shot(page, 'settings-forwarding');
   await dialog.getByRole('switch', { name: 'Enable forwarding' }).uncheck();
-  await dialog.getByRole('button', { name: 'Save' }).click();
-  await expect(dialog.getByText('Your changes have been saved.')).toBeVisible();
+  await expect.poll(async () => (await stored()).enabled).toBe(false);
 
   // Notifications are kept with the mailbox.
   await openSettings(page, 'General', 'Notifications');
@@ -310,8 +310,8 @@ test('account pages: storage, categories, shared with me, groups; forwarding is 
   // Folder pane: closed by default after a reload.
   await openSettings(page, 'Mail', 'Folder pane');
   await dialog.getByRole('checkbox', { name: 'Keep the folder pane open by default' }).uncheck();
-  await dialog.getByRole('button', { name: 'Save' }).click();
-  await expect(dialog.getByText('Your changes have been saved.')).toBeVisible();
+  // (No Save button on 365's Folder pane page: the choice is stored as it is made.)
+  await expect.poll(() => page.evaluate(() => localStorage.getItem('exmail.webmail.prefs'))).toContain('"folderPaneOpen":false');
   await page.reload();
   await expect(page.getByRole('region', { name: 'Navigation pane' })).toBeHidden();
   expect(errors).toEqual([]);

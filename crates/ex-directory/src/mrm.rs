@@ -497,3 +497,103 @@ pub async fn run_due(store: &Store, now: DateTime<Utc>, force: bool) -> Vec<(i64
     }
     out
 }
+
+// ---- a user applies a personal tag ("Assign policy") ----
+
+/// Why a tag could not be assigned (the EWS `ErrorInvalidRetentionTag*` family of `RetentionTagPropertyBase.SetProperty`).
+#[derive(Debug)]
+pub enum AssignError {
+    /// The mailbox has no tag list, or the tag is not in it (`ErrorInvalidRetentionTagNone`).
+    UnknownTag,
+    /// The tag is not visible to users (`ErrorInvalidRetentionTagInvisible`).
+    Invisible,
+    /// An archive tag where a delete tag is meant (`ErrorInvalidRetentionTagTypeMismatch`).
+    TypeMismatch,
+    Store(ex_store::Error),
+}
+
+impl From<ex_store::Error> for AssignError {
+    fn from(e: ex_store::Error) -> Self {
+        Self::Store(e)
+    }
+}
+
+/// `RetentionTagPropertyBase.SetProperty`: the tag a user may apply for deletion is in the mailbox's tag list
+/// (`MailboxSession.GetPolicyTagList`), visible, and not an archive tag.
+async fn user_tag(store: &Store, account_id: i64, id: Uuid) -> Result<StoreTag, AssignError> {
+    let cfg = store.mrm_config(account_id).await?.ok_or(AssignError::UnknownTag)?;
+    let t = cfg.tags.into_iter().find(|t| t.retention_id == id).ok_or(AssignError::UnknownTag)?;
+    if t.is_archive {
+        return Err(AssignError::TypeMismatch);
+    }
+    if !t.is_visible {
+        return Err(AssignError::Invisible);
+    }
+    Ok(t)
+}
+
+/// `TimeSpanForRetention` of a tag: the age of its content setting, in whole days.
+fn tag_days(t: &StoreTag) -> i32 {
+    t.content.first().map_or(0, |c| c.age_days.clamp(0.0, f64::from(i32::MAX)) as i32)
+}
+
+/// `RetentionAndArchiveFlags.EventProcessed` (`FlagsMan.ClearEventProcessedFlag`).
+const EVENT_PROCESSED: i32 = 0x800;
+
+/// Applies the tag `tag` to an item, or `None` for "Use parent folder policy" (clears it).
+pub async fn assign_item_tag(store: &Store, account_id: i64, item_id: i64, tag: Option<Uuid>) -> Result<(), AssignError> {
+    let item = store.item(account_id, item_id).await?;
+    let cur = store.item_retention(account_id, item_id).await?;
+    let mut new = cur.clone();
+    match tag {
+        None => {
+            new.policy_tag = None;
+            new.period = None;
+            new.retention_date = None;
+            new.flags = cur.flags.map(|f| f & !EVENT_PROCESSED);
+        }
+        Some(id) => {
+            let t = user_tag(store, account_id, id).await?;
+            // `HasNoRetentionAction`: a tag that does nothing leaves the item as it is.
+            if t.content.is_empty() {
+                return Ok(());
+            }
+            let days = tag_days(&t);
+            new.policy_tag = Some(id);
+            // The start date and its default period stay when the item has them; else the received time and the tag's days.
+            let start = match new.start_date_etc {
+                Some((_, s)) => s,
+                None => {
+                    new.start_date_etc = Some((days, Some(item.received_at)));
+                    Some(item.received_at)
+                }
+            };
+            new.period = Some(days);
+            new.flags = cur.flags.map(|f| f & !EVENT_PROCESSED);
+            new.retention_date = start.map(|s| s + Duration::days(i64::from(days)));
+        }
+    }
+    store.set_item_retention(account_id, item_id, &new).await?;
+    Ok(())
+}
+
+/// Applies the tag `tag` to a folder, or `None` for "Use parent folder policy".
+pub async fn assign_folder_tag(store: &Store, account_id: i64, folder_id: i64, tag: Option<Uuid>) -> Result<(), AssignError> {
+    let cur = store.folder_retention(account_id, folder_id).await?;
+    let mut new = cur.clone();
+    match tag {
+        None => {
+            new.policy_tag = None;
+            new.period = None;
+            new.flags = cur.flags.map(|f| f & !(flags::EXPLICIT_TAG | flags::PERSONAL_TAG));
+        }
+        Some(id) => {
+            let t = user_tag(store, account_id, id).await?;
+            new.policy_tag = Some(id);
+            new.period = Some(tag_days(&t));
+            new.flags = Some(cur.flags.unwrap_or(0) | flags::EXPLICIT_TAG | flags::PERSONAL_TAG);
+        }
+    }
+    store.set_folder_retention(account_id, folder_id, &new).await?;
+    Ok(())
+}

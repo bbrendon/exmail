@@ -150,3 +150,17 @@ async fn distribution_groups_join_and_leave_follow_the_restrictions() {
     assert_eq!(write(&env, Method::POST, &bob, &join(closed.id), json!({})).await.status, StatusCode::FORBIDDEN);
     assert_eq!(write(&env, Method::POST, &alice, "distributionGroups/999/join", json!({})).await.status, StatusCode::NOT_FOUND);
 }
+
+// Live 365 settings-mail-sync-email / settings-mail-search-folders
+#[tokio::test]
+async fn sync_email_and_search_folders_pages_answer() {
+    let env = enabled().await;
+    let alice = login(&env, "alice@example.com", "alice-pw").await;
+    let s = get(&env, &alice, "syncEmail").await;
+    assert!(s["value"].is_array(), "{s}");
+    for e in s["value"].as_array().unwrap() {
+        assert!(e["server"].is_string() && e["port"].is_number() && e["encryption"].is_string(), "{e}");
+    }
+    let r = write(&env, Method::POST, &alice, "syncEmail", json!({})).await;
+    assert_eq!(r.status, StatusCode::METHOD_NOT_ALLOWED);
+}

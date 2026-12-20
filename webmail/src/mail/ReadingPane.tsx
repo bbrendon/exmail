@@ -9,7 +9,6 @@ import {
   Spinner,
   Text,
   Toolbar,
-  ToolbarButton,
   Tooltip,
   makeStyles,
   mergeClasses,
@@ -17,9 +16,6 @@ import {
 } from '@fluentui/react-components';
 import {
   ArrowDown20Regular,
-  ArrowForward20Regular,
-  ArrowReply20Regular,
-  ArrowReplyAll20Regular,
   ArrowUp20Regular,
   Dismiss20Regular,
   Document20Regular,
@@ -33,7 +29,7 @@ import { FONT_FAMILY } from '../theme';
 import { bodyDocument } from './body';
 import { CategoryPills } from './categories/CategoryPills';
 import { useMasterCategories } from './categories/store';
-import { MoreActionsMenu, type MessageActions } from './MessageActions';
+import { AnswerButtons, MoreActionsMenu, markAnswerButtons, type MessageActions } from './MessageActions';
 import { SharingInviteBar } from '../calendar/SharingInviteBar';
 import { ReadReceiptBar } from './ReadReceiptBar';
 import { useReadingView } from './readingView';
@@ -210,20 +206,8 @@ export function ReadingPane({ summary, selectedId, theme, onAnswer, nav, actions
               </span>
               {address && address !== sender && <span className={styles.address}>&lt;{address}&gt;</span>}
             </div>
-            <Toolbar aria-label="Message actions" size="small">
-              {onAnswer && (
-                <>
-                  <Tooltip content="Reply" relationship="label">
-                    <ToolbarButton icon={<ArrowReply20Regular />} onClick={() => onAnswer(head.id, 'reply')} />
-                  </Tooltip>
-                  <Tooltip content="Reply all" relationship="label">
-                    <ToolbarButton icon={<ArrowReplyAll20Regular />} onClick={() => onAnswer(head.id, 'replyAll')} />
-                  </Tooltip>
-                  <Tooltip content="Forward" relationship="label">
-                    <ToolbarButton icon={<ArrowForward20Regular />} onClick={() => onAnswer(head.id, 'forward')} />
-                  </Tooltip>
-                </>
-              )}
+            <Toolbar ref={markAnswerButtons} aria-label="Message actions" size="small">
+              {onAnswer && <AnswerButtons onAnswer={(kind) => onAnswer(head.id, kind)} />}
               {actions && <MoreActionsMenu summary={summary ?? head} message={message} inJunk={inJunk} theme={theme} actions={actions} />}
             </Toolbar>
           </div>

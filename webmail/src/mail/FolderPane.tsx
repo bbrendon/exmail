@@ -36,6 +36,7 @@ import {
   NumberSymbol20Regular,
   Delete20Regular,
   FolderAdd20Regular,
+  FolderSearch20Regular,
   MailRead20Regular,
   Rename20Regular,
   StarAdd20Regular,
@@ -55,6 +56,7 @@ import { useNavigate } from 'react-router-dom';
 import { ApiError } from '../api/client';
 import { useApi } from '../api/context';
 import { useDebouncedLiveEvents } from '../api/live';
+import { AssignPolicySubmenu } from './AssignPolicy';
 import type { MailFolder, SharedMailbox, User } from '../api/types';
 import { currentMailbox, mailboxUrl } from '../mailbox';
 import { favoriteFolders, favoriteRef } from './favorites';
@@ -62,9 +64,11 @@ import { FolderMoveDialog } from './organize/FolderMoveDialog';
 import { FolderPermissionsDialog } from './organize/FolderPermissions';
 import { DRAG_TYPE } from './MessageList';
 import { MailApi } from './organize/api';
+import { useEscapeToClose } from './organize/useEscape';
 import { ConfirmDialog, type Confirm } from './organize/ConfirmDialog';
-import { canEmpty, cleanFolderName, deleteQuestion, emptyQuestion, isUserFolder, parseDragIds } from './organize/folderOps';
-import { defaultCountMode, folderCount, folderPath, loadCountModes, matchesRoute, saveCountModes, sortFolders, type CountMode } from './folders';
+import { isSearchFolder, isSearchRoot } from './searchFolders';
+import { cleanFolderName, deleteQuestion, emptyQuestion, isUserFolder, parseDragIds } from './organize/folderOps';
+import { defaultCountMode, folderCount, itemCountText, folderPath, loadCountModes, matchesRoute, saveCountModes, sortFolders, type CountMode } from './folders';
 import { owa } from '../theme';
 
 const ACCOUNT = 'account';
@@ -86,6 +90,7 @@ const icons: Record<string, ReactElement> = {
   archive: <Archive20Regular />,
   notes: <Note20Regular />,
   conversationhistory: <History20Regular />,
+  searchfolders: <FolderSearch20Regular />,
 };
 
 // analysis/95-webmail.md §2.4: 214px pane; 188x28 items with an 8px inset, radius 4; selected
@@ -190,7 +195,7 @@ export function FolderPane({ user, route, onLoaded, onChildrenLoaded, favorites,
   const styles = useStyles();
   const api = useApi();
   const mailApi = useMemo(() => new MailApi(api), [api]);
-  const [menu, setMenu] = useState<{ folder: MailFolder | null; x: number; y: number } | null>(null);
+  const [menu, setMenu] = useState<{ folder: MailFolder | null; x: number; y: number; section?: Section } | null>(null);
   const [editing, setEditing] = useState<Editing | null>(null);
   const [confirm, setConfirm] = useState<Confirm | null>(null);
   const [opError, setOpError] = useState<string | null>(null);
@@ -344,7 +349,8 @@ export function FolderPane({ user, route, onLoaded, onChildrenLoaded, favorites,
   const askDelete = (f: MailFolder) =>
     setConfirm({
       title: 'Delete folder',
-      text: deleteQuestion(f, all),
+      // 365 `E1oZfd`: the messages of a search folder stay where they are.
+      text: isSearchFolder(f) ? 'Are you sure you want to delete this search folder? The items contained in this folder will not be deleted.' : deleteQuestion(f, all),
       action: 'Delete',
       onConfirm: () =>
         mailApi.deleteFolder(f.id).then(
@@ -396,6 +402,8 @@ export function FolderPane({ user, route, onLoaded, onChildrenLoaded, favorites,
     () => (menu ? { getBoundingClientRect: () => ({ x: menu.x, y: menu.y, top: menu.y, left: menu.x, bottom: menu.y, right: menu.x, width: 0, height: 0 }) as DOMRect } : undefined),
     [menu],
   );
+  const closeMenu = useCallback(() => setMenu(null), []);
+  useEscapeToClose(menu !== null, closeMenu);
   const menuFolder = menu?.folder ?? null;
   const menuFav = menuFolder ? favorites.includes(favoriteRef(menuFolder)) : false;
 
@@ -406,7 +414,7 @@ export function FolderPane({ user, route, onLoaded, onChildrenLoaded, favorites,
     const renaming = section === 'tree' && editing?.kind === 'rename' && editing.id === f.id;
     const branch = section === 'tree' && (f.childFolderCount > 0 || creatingHere);
     const kids = children[f.id];
-    const icon = (f.wellKnownName && icons[f.wellKnownName]) || <Folder20Regular />;
+    const icon = (f.wellKnownName && icons[f.wellKnownName]) || (isSearchFolder(f) ? <FolderSearch20Regular /> : <Folder20Regular />);
     const count = folderCount(f, countModes[favoriteRef(f)]);
     const label = [f.displayName, selected ? 'selected' : '', count?.label ?? ''].filter(Boolean).join(' ');
     return (
@@ -417,13 +425,22 @@ export function FolderPane({ user, route, onLoaded, onChildrenLoaded, favorites,
           aside={count && !renaming ? <span className={styles.count}>{count.text}</span> : undefined}
           onClick={() => {
             if (renaming) return;
+            // The Search Folders node only holds the search folders: a click opens or closes it.
+            if (isSearchRoot(f)) {
+              setOpen((o) => {
+                const n = new Set(o);
+                if (!n.delete(key(section, f))) n.add(key(section, f));
+                return n;
+              });
+              return;
+            }
             setSelectedIn(section);
             navigate(folderPath(f));
             onNavigate?.();
           }}
           onContextMenu={(e: MouseEvent) => {
             e.preventDefault();
-            setMenu({ folder: f, x: e.clientX, y: e.clientY });
+            if (!isSearchRoot(f)) setMenu({ folder: f, x: e.clientX, y: e.clientY, section });
           }}
           onDragOver={(e: DragEvent) => {
             if (!onDropMessages || !e.dataTransfer.types.includes(DRAG_TYPE)) return;
@@ -463,6 +480,51 @@ export function FolderPane({ user, route, onLoaded, onChildrenLoaded, favorites,
       </TreeItem>
     );
   };
+
+  const renameItem = menuFolder && (
+    <MenuItem icon={<Rename20Regular />} disabled={!isUserFolder(menuFolder)} onClick={() => setEditing({ kind: 'rename', id: menuFolder.id })}>
+      Rename
+    </MenuItem>
+  );
+  const countMenu = menuFolder && (
+    <Menu
+      checkedValues={{ folderCount: [countModes[favoriteRef(menuFolder)] ?? defaultCountMode(menuFolder.wellKnownName)] }}
+      onCheckedValueChange={(_, d) => {
+        const m = d.checkedItems[0];
+        if (m === 'unread' || m === 'total') setCountMode(menuFolder, m);
+      }}
+    >
+      <MenuTrigger disableButtonEnhancement>
+        <MenuItem icon={<NumberSymbol20Regular />}>Change folder count</MenuItem>
+      </MenuTrigger>
+      <MenuPopover>
+        <MenuList>
+          <MenuItemRadio name="folderCount" value="unread">
+            Show number of unread items
+          </MenuItemRadio>
+          <MenuItemRadio name="folderCount" value="total">
+            Show number of total items
+          </MenuItemRadio>
+        </MenuList>
+      </MenuPopover>
+    </Menu>
+  );
+  // 365 keeps Empty on every folder (enabled while the folder has items); the server moves them to Deleted Items.
+  const emptyItem = menuFolder && (
+    <MenuItem icon={<Broom20Regular />} disabled={menuFolder.totalItemCount <= 0} onClick={() => askEmpty(menuFolder)}>
+      Empty
+    </MenuItem>
+  );
+  const readItem = menuFolder && (
+    <MenuItem icon={<MailRead20Regular />} disabled={menuFolder.unreadItemCount <= 0} onClick={() => mailApi.markAllRead(menuFolder.id).then(done, () => setOpError("Couldn't mark all as read."))}>
+      Mark all as read
+    </MenuItem>
+  );
+  const openItem = menuFolder && (
+    <MenuItem icon={<Open20Regular />} onClick={() => window.open(`${currentMailbox.base}${folderPath(menuFolder)}`, '_blank', 'noopener')}>
+      Open in new tab
+    </MenuItem>
+  );
 
   return (
     <div className={styles.root}>
@@ -541,75 +603,71 @@ export function FolderPane({ user, route, onLoaded, onChildrenLoaded, favorites,
                 </MenuItem>
               ) : (
                 <>
-                  <MenuItem icon={<FolderAdd20Regular />} onClick={() => startNew(menuFolder)}>
-                    Create new subfolder
-                  </MenuItem>
-                  {/* 365 keeps Rename, Move, Delete and Empty on the menu of a default folder, disabled. */}
-                  {(
-                    <MenuItem icon={<Rename20Regular />} disabled={!isUserFolder(menuFolder)} onClick={() => setEditing({ kind: 'rename', id: menuFolder.id })}>
-                      Rename
-                    </MenuItem>
-                  )}
-                  <Menu
-                    checkedValues={{ folderCount: [countModes[favoriteRef(menuFolder)] ?? defaultCountMode(menuFolder.wellKnownName)] }}
-                    onCheckedValueChange={(_, d) => {
-                      const m = d.checkedItems[0];
-                      if (m === 'unread' || m === 'total') setCountMode(menuFolder, m);
-                    }}
-                  >
-                    <MenuTrigger disableButtonEnhancement>
-                      <MenuItem icon={<NumberSymbol20Regular />}>Change folder count</MenuItem>
-                    </MenuTrigger>
-                    <MenuPopover>
-                      <MenuList>
-                        <MenuItemRadio name="folderCount" value="unread">
-                          Show number of unread items
-                        </MenuItemRadio>
-                        <MenuItemRadio name="folderCount" value="total">
-                          Show number of total items
-                        </MenuItemRadio>
-                      </MenuList>
-                    </MenuPopover>
-                  </Menu>
-                  {(
-                    <MenuItem icon={<FolderArrowRight20Regular />} disabled={!isUserFolder(menuFolder)} onClick={() => void startMove(menuFolder)}>
-                      Move
-                    </MenuItem>
-                  )}
-                  {(
-                    <MenuItem icon={<Delete20Regular />} disabled={!isUserFolder(menuFolder)} onClick={() => askDelete(menuFolder)}>
-                      Delete folder
-                    </MenuItem>
-                  )}
-                  {(
-                    <MenuItem icon={<Broom20Regular />} disabled={!canEmpty(menuFolder)} onClick={() => askEmpty(menuFolder)}>
-                      Empty folder
-                    </MenuItem>
-                  )}
-                  <MenuItem icon={<MailRead20Regular />} onClick={() => mailApi.markAllRead(menuFolder.id).then(done, () => setOpError("Couldn't mark all as read."))}>
-                    Mark all as read
-                  </MenuItem>
-                  {onToggleFavorite && (
-                    <MenuItem icon={menuFav ? <StarOff20Regular /> : <StarAdd20Regular />} onClick={() => onToggleFavorite(favoriteRef(menuFolder))}>
-                      {menuFav ? 'Remove from Favorites' : 'Add to Favorites'}
-                    </MenuItem>
-                  )}
-                  {menuFav && onMoveFavorite && (
+                  {/* 365 (mail.runtime `KhxKXb` "{0} items ({1} unread)", `bFliNd` "{0} items", `S6sUbe` "{0} item"): an item count heads the menu. */}
+                  <div role="presentation" data-testid="folder-menu-header" style={{ padding: '4px 12px 8px', fontSize: 12, color: 'var(--colorNeutralForeground3)' }}>
+                    {itemCountText(menuFolder)}
+                  </div>
+                  {isSearchFolder(menuFolder) ? (
+                    // A search folder holds no folders and no messages of its own: rename, delete, open (365 deletes it with its question `E1oZfd`).
                     <>
-                      <MenuItem icon={<ArrowUp20Regular />} disabled={favorites.indexOf(favoriteRef(menuFolder)) <= 0} onClick={() => onMoveFavorite(favoriteRef(menuFolder), 'up')}>
+                      {renameItem}
+                      <MenuItem icon={<Delete20Regular />} onClick={() => askDelete(menuFolder)}>
+                        Delete
+                      </MenuItem>
+                      {openItem}
+                    </>
+                  ) : menu?.section === 'fav' ? (
+                    // 365 "Favorites <folder> menu": Remove from Favorites first, Move up / down the list, no Create / Move / Delete / Sharing.
+                    <>
+                      <MenuItem icon={<StarOff20Regular />} onClick={() => onToggleFavorite?.(favoriteRef(menuFolder))}>
+                        Remove from Favorites
+                      </MenuItem>
+                      {renameItem}
+                      {countMenu}
+                      {emptyItem}
+                      {readItem}
+                      <MenuItem icon={<ArrowUp20Regular />} disabled={favorites.indexOf(favoriteRef(menuFolder)) <= 0} onClick={() => onMoveFavorite?.(favoriteRef(menuFolder), 'up')}>
+                        Move up the list
+                      </MenuItem>
+                      <MenuItem icon={<ArrowDown20Regular />} disabled={favorites.indexOf(favoriteRef(menuFolder)) >= favorites.length - 1} onClick={() => onMoveFavorite?.(favoriteRef(menuFolder), 'down')}>
+                        Move down the list
+                      </MenuItem>
+                      {openItem}
+                    </>
+                  ) : (
+                    <>
+                      <MenuItem icon={<FolderAdd20Regular />} onClick={() => startNew(menuFolder)}>
+                        Create new subfolder
+                      </MenuItem>
+                      {renameItem}
+                      {countMenu}
+                      <MenuItem icon={<FolderArrowRight20Regular />} disabled={!isUserFolder(menuFolder)} onClick={() => void startMove(menuFolder)}>
+                        Move
+                      </MenuItem>
+                      <MenuItem icon={<Delete20Regular />} disabled={!isUserFolder(menuFolder)} onClick={() => askDelete(menuFolder)}>
+                        Delete
+                      </MenuItem>
+                      {emptyItem}
+                      {readItem}
+                      {onToggleFavorite && (
+                        <MenuItem icon={menuFav ? <StarOff20Regular /> : <StarAdd20Regular />} onClick={() => onToggleFavorite(favoriteRef(menuFolder))}>
+                          {menuFav ? 'Remove from Favorites' : 'Add to Favorites'}
+                        </MenuItem>
+                      )}
+                      {/* 365 lists Move up / Move down for every folder; the tree is sorted by name here, so only a favourite can move. */}
+                      <MenuItem icon={<ArrowUp20Regular />} disabled={!menuFav || !onMoveFavorite || favorites.indexOf(favoriteRef(menuFolder)) <= 0} onClick={() => onMoveFavorite?.(favoriteRef(menuFolder), 'up')}>
                         Move up
                       </MenuItem>
-                      <MenuItem icon={<ArrowDown20Regular />} disabled={favorites.indexOf(favoriteRef(menuFolder)) >= favorites.length - 1} onClick={() => onMoveFavorite(favoriteRef(menuFolder), 'down')}>
+                      <MenuItem icon={<ArrowDown20Regular />} disabled={!menuFav || !onMoveFavorite || favorites.indexOf(favoriteRef(menuFolder)) >= favorites.length - 1} onClick={() => onMoveFavorite?.(favoriteRef(menuFolder), 'down')}>
                         Move down
                       </MenuItem>
+                      <MenuItem icon={<Share20Regular />} onClick={() => setSharing(menuFolder)}>
+                        Sharing and permissions
+                      </MenuItem>
+                      <AssignPolicySubmenu kind="folder" id={menuFolder.id} onError={setOpError} />
+                      {openItem}
                     </>
                   )}
-                  <MenuItem icon={<Share20Regular />} onClick={() => setSharing(menuFolder)}>
-                    Sharing and permissions
-                  </MenuItem>
-                  <MenuItem icon={<Open20Regular />} onClick={() => window.open(`${currentMailbox.base}${folderPath(menuFolder)}`, '_blank', 'noopener')}>
-                    Open in new tab
-                  </MenuItem>
                 </>
               )}
             </MenuList>

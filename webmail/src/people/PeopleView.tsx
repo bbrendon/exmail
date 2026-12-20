@@ -14,7 +14,7 @@ import {
   mergeClasses,
   tokens,
 } from '@fluentui/react-components';
-import { ArrowDownload20Regular, ArrowUpload20Regular, Attach20Regular, Delete16Regular, Delete20Regular, Edit20Regular, Mail20Regular, People16Regular, PersonAdd20Regular, PersonRegular, Star16Regular, Star20Regular, StarOff20Regular, Tag16Regular, TagMultiple20Regular, Mail16Regular, Phone16Regular, Building16Regular, Location16Regular, Gift16Regular, Note16Regular } from '@fluentui/react-icons';
+import { ArrowDownload32Regular, ArrowUpload32Regular, ContactCard32Regular, Delete32Regular, Edit32Regular, Mail32Regular, PersonAdd32Regular, Star32Regular, Tag32Regular, ArrowDownload20Regular, ArrowUpload20Regular, Attach20Regular, Delete16Regular, Delete20Regular, Edit20Regular, Mail20Regular, People16Regular, PersonAdd20Regular, PersonRegular, Star16Regular, Star20Regular, StarOff20Regular, Tag16Regular, TagMultiple20Regular, Mail16Regular, Phone16Regular, Building16Regular, Location16Regular, Gift16Regular, Note16Regular } from '@fluentui/react-icons';
 import { useCallback, useEffect, useMemo, useState, type ReactElement } from 'react';
 import { useApi } from '../api/context';
 import { useDebouncedLiveEvents } from '../api/live';
@@ -22,7 +22,8 @@ import { useNavigate } from 'react-router-dom';
 import { useMasterCategories } from '../mail/categories/store';
 import type { User } from '../api/types';
 import { useNarrow } from '../shell/media';
-import { AppRibbon, type RibbonCommand } from '../shell/Ribbon';
+import { AppRibbon } from '../shell/Ribbon';
+import type { CGroup, CItem } from '../mail/ClassicRibbon';
 import { ChoiceDialog } from '../calendar/ChoiceDialog';
 import { PeopleApi, personAddress, type Contact, type ContactFolder, type ContactInput, type Person, type PhysicalAddress } from './api';
 import { ContactForm } from './ContactForm';
@@ -315,29 +316,96 @@ export function PeopleView({ user }: { user: User }) {
   };
 
   const readOnly = view?.kind === 'deleted';
-  const home: RibbonCommand[] = [
-    { id: 'edit', group: 'new', label: 'Edit', icon: <Edit20Regular />, disabled: !contact || readOnly, onClick: () => contact && setForm({ contact }) },
-    { id: 'delete', group: 'delete', label: 'Delete', icon: <Delete20Regular />, disabled: !contact || readOnly, onClick: () => contact && setConfirmDelete(contact) },
-    { id: 'email', group: 'collaborate', label: 'Email', icon: <Mail20Regular />, disabled: !contact?.emailAddresses.length, onClick: () => contact && void startMessage(contact, false) },
-    { id: 'share', group: 'collaborate', label: 'Share as vCard', icon: <Attach20Regular />, disabled: !contact, onClick: () => contact && void startMessage(contact, true) },
+  // 365's Home tab (capture people-ribbon-home): New contact (split), Edit, Delete, Email, Share as vCard, Add to favorites,
+  // Add category, Import contacts, Export contacts. (Chat and Call are Teams / Skype commands.)
+  const isFav = !!contact && favs.includes(contact.id);
+  const item = (c: CItem): CItem => c;
+  const home: CGroup[] = [
     {
-      id: 'favorite',
-      group: 'categorize',
-      label: contact && favs.includes(contact.id) ? 'Remove from favorites' : 'Add to favorites',
-      icon: contact && favs.includes(contact.id) ? <StarOff20Regular /> : <Star20Regular />,
-      disabled: !contact,
-      onClick: () => contact && toggleFavorite(contact),
+      id: 'new',
+      label: 'New',
+      cols: [
+        item({
+          id: 'new-contact',
+          name: 'New contact',
+          icon: <PersonAdd32Regular />,
+          iconSm: <PersonAdd20Regular />,
+          size: 'large',
+          lead: true,
+          width: 55,
+          blue: true,
+          onClick: () => setForm({ contact: null }),
+          split: {
+            name: 'Expand to see more New options',
+            menu: [
+              { id: 'contact', label: 'New contact', onClick: () => setForm({ contact: null }) },
+              // 365: "New contact list" (owamail locale BghEpe).
+              {
+                id: 'contactList',
+                label: 'New contact list',
+                onClick: () => {
+                  setView({ kind: 'lists' });
+                  setSelected(null);
+                  setNewListTick((n) => n + 1);
+                },
+              },
+            ],
+          },
+        }),
+      ],
     },
     {
-      id: 'category',
-      group: 'categorize',
-      label: 'Add category',
-      icon: <TagMultiple20Regular />,
-      disabled: !contact || readOnly || master.list.length === 0,
-      menu: master.list.map((m) => ({ id: m.id, label: contact?.categories.some((x) => x.toLowerCase() === m.displayName.toLowerCase()) ? `${m.displayName} \u2713` : m.displayName, onClick: () => contact && void setCategory(contact, m.displayName) })),
+      id: 'manage',
+      label: 'Manage',
+      cols: [item({ id: 'edit', name: 'Edit', icon: <Edit32Regular />, iconSm: <Edit20Regular />, size: 'large', disabled: !contact || readOnly, onClick: () => contact && setForm({ contact }) })],
     },
-    { id: 'import', group: 'transfer', label: 'Import', icon: <ArrowUpload20Regular />, onClick: () => setShowImport(true) },
-    { id: 'export', group: 'transfer', label: 'Export', icon: <ArrowDownload20Regular />, onClick: () => void openExport() },
+    {
+      id: 'delete',
+      label: 'Delete',
+      cols: [item({ id: 'delete', name: 'Delete', icon: <Delete32Regular />, iconSm: <Delete20Regular />, size: 'large', disabled: !contact || readOnly, onClick: () => contact && setConfirmDelete(contact) })],
+    },
+    {
+      id: 'collaborate',
+      label: 'Collaborate',
+      cols: [
+        item({ id: 'email', name: 'Email', icon: <Mail32Regular />, iconSm: <Mail20Regular />, size: 'large', disabled: !contact?.emailAddresses.length, onClick: () => contact && void startMessage(contact, false) }),
+        item({ id: 'share', name: 'Share as vCard', icon: <ContactCard32Regular />, iconSm: <Attach20Regular />, size: 'large', disabled: !contact, onClick: () => contact && void startMessage(contact, true) }),
+      ],
+    },
+    {
+      id: 'categorize',
+      label: 'Categorize',
+      cols: [
+        item({
+          id: 'favorite',
+          name: 'Add to favorites',
+          label: isFav ? 'Remove from favorites' : 'Add to favorites',
+          icon: <Star32Regular />,
+          iconSm: isFav ? <StarOff20Regular /> : <Star20Regular />,
+          size: 'large',
+          disabled: !contact,
+          onClick: () => contact && toggleFavorite(contact),
+        }),
+        item({
+          id: 'category',
+          name: 'Add category',
+          icon: <Tag32Regular />,
+          iconSm: <TagMultiple20Regular />,
+          size: 'large',
+          noChevron: true,
+          disabled: !contact || readOnly || master.list.length === 0,
+          menu: master.list.map((m) => ({ id: m.id, label: m.displayName, checked: !!contact?.categories.some((x) => x.toLowerCase() === m.displayName.toLowerCase()), onClick: () => contact && void setCategory(contact, m.displayName) })),
+        }),
+      ],
+    },
+    {
+      id: 'transfer',
+      label: 'Import and Export',
+      cols: [
+        item({ id: 'import', name: 'Import contacts', icon: <ArrowUpload32Regular />, iconSm: <ArrowUpload20Regular />, size: 'large', onClick: () => setShowImport(true) }),
+        item({ id: 'export', name: 'Export contacts', icon: <ArrowDownload32Regular />, iconSm: <ArrowDownload20Regular />, size: 'large', onClick: () => void openExport() }),
+      ],
+    },
   ];
 
   const showList = !narrow || !selected;
@@ -345,33 +413,7 @@ export function PeopleView({ user }: { user: User }) {
 
   return (
     <div className={styles.root}>
-      <AppRibbon
-        navOpen={navOpen}
-        onToggleNav={() => setNavOpen(!navOpen)}
-        lead={{
-          label: 'New contact',
-          icon: <PersonAdd20Regular />,
-          onClick: () => setForm({ contact: null }),
-          menuLabel: 'More new items',
-          menu: [
-            { id: 'contact', label: 'New contact', onClick: () => setForm({ contact: null }) },
-            // 365: "New contact list" (owamail locale BghEpe).
-            {
-              id: 'contactList',
-              label: 'New contact list',
-              onClick: () => {
-                setView({ kind: 'lists' });
-                setSelected(null);
-                setNewListTick((n) => n + 1);
-              },
-            },
-          ],
-        }}
-        home={home}
-        view={[]}
-        help={[]}
-        groupLabels={{ new: 'Manage', delete: 'Delete', collaborate: 'Collaborate', categorize: 'Categorize', transfer: 'Import and Export' }}
-      />
+      <AppRibbon navOpen={navOpen} onToggleNav={() => setNavOpen(!navOpen)} home={home} view={[]} />
       <div className={styles.panes}>
         {navOpen && (
           <nav className={styles.nav} aria-label="People navigation">

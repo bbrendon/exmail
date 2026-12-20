@@ -201,9 +201,9 @@ async fn signature_compose_and_mark_as_read_are_owa_message_options() {
     assert!(env.store.get_config(a.id, "owa.message_options").await.unwrap().is_none());
 
     let r = patch(&env, &alice, "/mail/api/v1/me/settings/compose", json!({"fontName": "Arial", "fontSize": 4, "fontColor": "#1f1f1f"})).await;
-    assert_eq!(r.json(), json!({"fontName": "Arial", "fontSize": 4, "fontColor": "#1F1F1F"}));
+    assert_eq!(r.json(), json!({"fontName": "Arial", "fontSize": 4, "fontColor": "#1F1F1F", "fontFlags": 0, "format": "html"}));
     let r = patch(&env, &alice, "/mail/api/v1/me/settings/messageHandling", json!({"markAsRead": "delayed", "markAsReadDelaySeconds": 10})).await;
-    assert_eq!(r.json(), json!({"markAsRead": "delayed", "markAsReadDelaySeconds": 10, "readReceipts": "ask"}));
+    assert_eq!(r.json(), json!({"markAsRead": "delayed", "markAsReadDelaySeconds": 10, "readReceipts": "ask", "afterMoveOrDelete": "next"}));
     assert_eq!(opt("composefontname").await, Some(json!({"type": "String", "values": ["Arial"]})));
     assert_eq!(opt("composefontsize").await, Some(json!({"type": "Integer32", "values": ["4"]})));
     assert_eq!(opt("previewmarkasread").await, Some(json!({"type": "Integer32", "values": ["0"]})));
@@ -261,10 +261,47 @@ async fn junk_layout_and_shortcuts_are_stored_where_owa_and_ews_read_them() {
     let l = env.store.get_config(a.id, "owa.layout_options").await.unwrap().unwrap();
     assert_eq!(l["GlobalReadingPanePosition"], 2);
 
-    assert_eq!(get(&env, &alice, "/mail/api/v1/me/settings/accessibility").await, json!({"keyboardShortcuts": "outlook"}));
+    assert_eq!(get(&env, &alice, "/mail/api/v1/me/settings/accessibility").await, json!({"keyboardShortcuts": "outlook", "preferAccessibleContent": false}));
     let r = patch(&env, &alice, "/mail/api/v1/me/settings/accessibility", json!({"keyboardShortcuts": "off"})).await;
-    assert_eq!(r.json(), json!({"keyboardShortcuts": "off"}));
+    assert_eq!(r.json(), json!({"keyboardShortcuts": "off", "preferAccessibleContent": false}));
     assert_eq!(ex_ews::mailbox_option(&env.store, a.id, "KeyboardShortcutsMode").await.as_deref(), Some("1"));
+}
+
+/// The Compose, Message handling, Junk email and Accessibility pages of round 6: stored as `OWA.UserOptions` entries.
+#[tokio::test]
+async fn compose_format_after_delete_external_content_and_accessible_content() {
+    let env = enabled().await;
+    let alice = login(&env, "alice@example.com", "alice-pw").await;
+    let a = env.store.account_by_address("alice@example.com").await.unwrap().unwrap();
+    let r = patch(&env, &alice, "/mail/api/v1/me/settings/compose", json!({"format": "plainText", "fontFlags": 5})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!((r.json()["format"].clone(), r.json()["fontFlags"].clone()), (json!("plainText"), json!(5)));
+    let r = patch(&env, &alice, "/mail/api/v1/me/settings/messageHandling", json!({"afterMoveOrDelete": "returnToView"})).await;
+    assert_eq!(r.json()["afterMoveOrDelete"], "returnToView");
+    let entry = |k: &'static str| {
+        let store = env.store.clone();
+        async move { ex_ews::mailbox_option_entries(&store, a.id).await.unwrap().into_iter().find(|(n, _)| n == k).map(|(_, v)| v) }
+    };
+    assert_eq!(entry("composemarkup").await, Some(json!({"type": "Integer32", "values": ["1"]})));
+    assert_eq!(entry("composefontflags").await, Some(json!({"type": "Integer32", "values": ["5"]})));
+    assert_eq!(entry("nextselection").await, Some(json!({"type": "Integer32", "values": ["2"]})));
+
+    assert_eq!(get(&env, &alice, "/mail/api/v1/me/settings/junkEmail").await["blockExternalContent"], true);
+    let r = patch(&env, &alice, "/mail/api/v1/me/settings/junkEmail", json!({"blockExternalContent": false})).await;
+    assert_eq!(r.json()["blockExternalContent"], false);
+    assert_eq!(entry("blockexternalcontent").await, Some(json!({"type": "Boolean", "values": ["false"]})));
+
+    let r = patch(&env, &alice, "/mail/api/v1/me/settings/accessibility", json!({"preferAccessibleContent": true})).await;
+    assert_eq!(r.json()["preferAccessibleContent"], true);
+    assert_eq!(entry("PreferAccessibleContent").await, Some(json!({"type": "Boolean", "values": ["true"]})));
+    for (path, body) in [
+        ("/mail/api/v1/me/settings/compose", json!({"fontFlags": 8})),
+        ("/mail/api/v1/me/settings/compose", json!({"format": "rtf"})),
+        ("/mail/api/v1/me/settings/messageHandling", json!({"afterMoveOrDelete": "up"})),
+        ("/mail/api/v1/me/settings/junkEmail", json!({"blockExternalContent": "no"})),
+    ] {
+        assert_eq!(patch(&env, &alice, path, body).await.status, StatusCode::BAD_REQUEST, "{path}");
+    }
 }
 
 #[tokio::test]

@@ -6,8 +6,8 @@
 // suggestion runs the search: it goes into the URL (`?search=...&scope=...`), which MailView reads.
 
 import { Avatar, Button, Checkbox, Field, Input, Select, Menu, MenuItem, MenuItemRadio, MenuList, MenuPopover, MenuTrigger, Tab, TabList, Tooltip, makeStyles, mergeClasses, tokens } from '@fluentui/react-components';
-import { ArrowLeft20Regular, Calendar20Regular, ChevronDown12Regular, Dismiss16Regular, DocumentRegular, Filter20Regular, History20Regular, Search20Regular } from '@fluentui/react-icons';
-import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
+import { ArrowLeft20Regular, Calendar20Regular, ChevronDown12Regular, Add16Regular, CalendarLtr20Regular, Dismiss16Regular, DocumentRegular, Filter20Regular, History20Regular, Search20Regular } from '@fluentui/react-icons';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { useApi } from '../../api/context';
 import { CalendarApi } from '../../calendar/api';
@@ -15,6 +15,7 @@ import type { CalendarEvent } from '../../calendar/types';
 import { useShellSearch } from '../../shell/search';
 import { PeopleApi, personAddress, type Person } from '../../people/api';
 import { owa } from '../../theme';
+import { useLocalPrefs } from '../../settings/local';
 import { addToHistory, loadHistory, matchingHistory, saveHistory } from './history';
 import { NO_FILTERS, filterCount, filtersToQuery, queryToFilters, type ReadStatus, type SearchFilters } from './filters';
 import { useMasterCategories } from '../categories/store';
@@ -27,7 +28,8 @@ const asScope = (v: string | undefined): SearchScope => (v === 'folder' || v ===
 const LABEL = 'Search for email, meetings, files and more.';
 
 const useStyles = makeStyles({
-  addFilters: { alignSelf: 'flex-start', minWidth: 'auto' },
+  // Live 365 (search-filters): 113px wide, icon at x 13, the label a span of its own at x 29, no aria-haspopup.
+  addFilters: { minWidth: '113px', width: '113px', padding: '0 0 0 12px', justifyContent: 'flex-start', gap: 0, whiteSpace: 'nowrap', fontWeight: tokens.fontWeightSemibold, '& .fui-Button__icon': { marginRight: 0 } },
   root: { position: 'relative', width: '100%', minWidth: 0, display: 'flex', alignItems: 'center' },
   box: {
     flex: 1,
@@ -92,26 +94,51 @@ const useStyles = makeStyles({
   panel: {
     position: 'absolute',
     top: '33px',
-    right: 0,
+    left: 0,
     zIndex: 11,
-    width: '600px',
+    width: '862px',
     maxWidth: 'calc(100vw - 32px)',
     boxSizing: 'border-box',
-    padding: '12px 16px',
+    padding: '24px 69px',
     display: 'flex',
     flexDirection: 'column',
-    rowGap: '8px',
+    rowGap: '12px',
     backgroundColor: tokens.colorNeutralBackground1,
     borderRadius: tokens.borderRadiusMedium,
     boxShadow: tokens.shadow16,
     color: tokens.colorNeutralForeground1,
   },
-  panelTitle: { fontWeight: tokens.fontWeightSemibold, fontSize: tokens.fontSizeBase400 },
+  panelWide: { width: '100%', '& select': { width: '100%', height: '32px' } },
+  panelInput: { width: '100%', height: '39px' },
+  panelDate: { flex: 1, height: '39px' },
   panelField: { gridTemplateColumns: '110px 1fr' },
   panelRow: { display: 'flex', columnGap: '8px', '& > *': { flex: 1, minWidth: 0 } },
-  panelButtons: { display: 'flex', justifyContent: 'flex-end', columnGap: '8px', paddingTop: '4px' },
+  panelButtons: { display: 'flex', columnGap: '8px', paddingTop: '4px' },
   empty: { padding: '8px 16px', color: tokens.colorNeutralForeground3, fontSize: tokens.fontSizeBase200 },
 });
+
+/** 365's date box: a combobox that opens a calendar ("Start date of search"); the calendar here is the browser's date picker. */
+function DateField({ label, value, onChange, className }: { label: string; value: string; onChange: (v: string) => void; className?: string }) {
+  const picker = useRef<HTMLInputElement>(null);
+  return (
+    <>
+      <Input
+        className={className}
+        role="combobox"
+        aria-haspopup="dialog"
+        aria-expanded="false"
+        aria-label={label}
+        placeholder="YYYY-MM-DD"
+        value={value}
+        onChange={(_, d) => onChange(d.value)}
+        contentAfter={
+          <Button appearance="transparent" size="small" style={{ minWidth: 20, width: 20, height: 20, padding: 0, fontSize: 14 }} aria-expanded="false" icon={<CalendarLtr20Regular />} onClick={() => picker.current?.showPicker?.()} />
+        }
+      />
+      <input ref={picker} type="date" tabIndex={-1} aria-hidden style={{ position: 'absolute', width: 1, height: 1, opacity: 0, pointerEvents: 'none' }} value={value} onChange={(e) => onChange(e.target.value)} />
+    </>
+  );
+}
 
 type Tab = 'all' | 'mail' | 'events' | 'people' | 'files';
 
@@ -155,8 +182,9 @@ export function MailSearchBox({ autoFocus, onBlur }: { autoFocus?: boolean; onBl
   const location = useLocation();
   const navigate = useNavigate();
   const active = searchFromUrl(location.search);
+  const prefs = useLocalPrefs();
   const [text, setText] = useState(active?.query ?? '');
-  const [scope, setScope] = useState<SearchScope>(active?.scope ?? 'all');
+  const [scope, setScope] = useState<SearchScope>(active?.scope ?? prefs.searchScope);
   const [open, setOpen] = useState(false);
   const [focused, setFocused] = useState(false);
   const [tab, setTab] = useState<Tab>('all');
@@ -166,10 +194,26 @@ export function MailSearchBox({ autoFocus, onBlur }: { autoFocus?: boolean; onBl
   const [events, setEvents] = useState<CalendarEvent[]>([]);
   const [files, setFiles] = useState<FoundFile[]>([]);
   const [panel, setPanel] = useState(false);
+  const panelEl = useRef<HTMLDivElement>(null);
+  const [addOpen, setAddOpen] = useState(false);
+  const addBtn = useRef<HTMLButtonElement>(null);
+  const addClosed = useRef(0); // the press that dismisses the menu must not reopen it through the button's click
   const [draft, setDraft] = useState<SearchFilters>(NO_FILTERS);
   const [draftScope, setDraftScope] = useState<SearchScope>('all');
   // 365's "Add filters": the rows the user added to the panel (Flagged, Mentions, Categories; a set filter always shows).
-  const [extra, setExtra] = useState({ flagged: false, mentions: false, categories: false });
+  const [extraAdded, setExtra] = useState({ cc: false, subject: false, keywords: false, attachments: false, flagged: false, mentions: false, categories: false });
+  // A set filter always shows.
+  const extra = {
+    cc: extraAdded.cc || !!draft.cc,
+    subject: extraAdded.subject || !!draft.subject,
+    keywords: extraAdded.keywords || !!draft.keywords,
+    attachments: extraAdded.attachments || draft.hasAttachments,
+    flagged: extraAdded.flagged || draft.flagged,
+    mentions: extraAdded.mentions || draft.mentioned,
+    categories: extraAdded.categories || draft.categories.length > 0,
+  };
+  // Search and Clear filters need something to search for (365: both disabled on an empty panel).
+  const panelSet = JSON.stringify(draft) !== JSON.stringify(NO_FILTERS);
   const master = useMasterCategories();
   const input = useRef<HTMLInputElement>(null);
   const root = useRef<HTMLDivElement>(null);
@@ -182,6 +226,12 @@ export function MailSearchBox({ autoFocus, onBlur }: { autoFocus?: boolean; onBl
     setText(active?.query ?? '');
     if (active) setScope(active.scope);
   }, [activeKey]);
+
+  // Settings > General > Search changes the scope the box starts with.
+  useEffect(() => {
+    if (!active) setScope(prefs.searchScope);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [prefs.searchScope]);
 
   // People suggestions as you type (debounced).
   useEffect(() => {
@@ -237,7 +287,7 @@ export function MailSearchBox({ autoFocus, onBlur }: { autoFocus?: boolean; onBl
 
   const limit = tab === 'all' ? SHOWN_ALL : SHOWN;
   const suggestions: Suggestion[] = [
-    ...(tab === 'all' || tab === 'mail' ? matchingHistory(history, text).map((h): Suggestion => ({ kind: 'history', text: h })) : []),
+    ...((tab === 'all' || tab === 'mail') && prefs.recentSearches ? matchingHistory(history, text).map((h): Suggestion => ({ kind: 'history', text: h })) : []),
     ...(tab === 'all' || tab === 'people' ? found.flatMap((p): Suggestion[] => (personAddress(p) ? [{ kind: 'person', person: p, address: personAddress(p) }] : [])) : []),
     ...(tab === 'all' || tab === 'events' ? events.slice(0, limit).map((event): Suggestion => ({ kind: 'event', event })) : []),
     ...(tab === 'all' || tab === 'files' ? files.slice(0, limit).map((file): Suggestion => ({ kind: 'file', file })) : []),
@@ -294,13 +344,29 @@ export function MailSearchBox({ autoFocus, onBlur }: { autoFocus?: boolean; onBl
     run(filtersToQuery(draft), draftScope);
   };
   const upd = (patch: Partial<SearchFilters>) => setDraft((d) => ({ ...d, ...patch }));
+  // 365 anchors the panel under the search box and keeps it inside the viewport: left edge at the box's, moved left only
+  // when the panel would run off the right edge, never past the viewport's left edge.
+  useLayoutEffect(() => {
+    const el = panelEl.current;
+    const r = root.current?.getBoundingClientRect();
+    if (!panel || !el || !r) return;
+    const w = el.offsetWidth;
+    const left = Math.max(8, Math.min(r.left, window.innerWidth - w - 8));
+    el.style.left = `${left - r.left}px`;
+  }, [panel]);
   useEffect(() => {
     if (!panel) return;
     const down = (e: MouseEvent) => {
       if (!root.current?.contains(e.target as Node)) setPanel(false);
     };
+    // 365 closes the panel on Escape wherever the focus is.
+    const key = (e: globalThis.KeyboardEvent) => e.key === 'Escape' && setPanel(false);
     document.addEventListener('mousedown', down);
-    return () => document.removeEventListener('mousedown', down);
+    document.addEventListener('keydown', key);
+    return () => {
+      document.removeEventListener('mousedown', down);
+      document.removeEventListener('keydown', key);
+    };
   }, [panel]);
 
   const onKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
@@ -430,49 +496,32 @@ export function MailSearchBox({ autoFocus, onBlur }: { autoFocus?: boolean; onBl
         </Tooltip>
       </div>
       {panel && (
-        <div className={styles.panel} role="dialog" aria-label="Search filters" onKeyDown={(e) => e.key === 'Escape' && setPanel(false)}>
-          <div className={styles.panelTitle}>Search filters</div>
-          <Field className={styles.panelField} orientation="horizontal" label="Search in">
-            <Select appearance="underline" value={draftScope} onChange={(_, d) => setDraftScope(asScope(d.value))}>
-              <option value="folder">Current folder</option>
-              <option value="subfolders">Subfolders</option>
-              <option value="all">All folders</option>
-            </Select>
-          </Field>
-          <Field className={styles.panelField} orientation="horizontal" label="From">
-            <Input appearance="underline" value={draft.from} maxLength={100} onChange={(_, d) => upd({ from: d.value })} />
-          </Field>
-          <Field className={styles.panelField} orientation="horizontal" label="To">
-            <Input appearance="underline" value={draft.to} maxLength={100} onChange={(_, d) => upd({ to: d.value })} />
-          </Field>
-          <Field className={styles.panelField} orientation="horizontal" label="Cc">
-            <Input appearance="underline" value={draft.cc} maxLength={100} onChange={(_, d) => upd({ cc: d.value })} />
-          </Field>
-          <Field className={styles.panelField} orientation="horizontal" label="Subject">
-            <Input appearance="underline" value={draft.subject} maxLength={100} onChange={(_, d) => upd({ subject: d.value })} />
-          </Field>
-          <Field className={styles.panelField} orientation="horizontal" label="Keywords">
-            <Input appearance="underline" value={draft.keywords} maxLength={MAX_QUERY} onChange={(_, d) => upd({ keywords: d.value })} />
-          </Field>
+        // 365: the panel is "Search filters panel": the scope, From, To, the two dates, Read status, then Add filters / Search /
+        // Clear filters (live capture search-filters). Search and Clear filters are disabled while no filter is set.
+        <div className={styles.panel} ref={panelEl} role="group" aria-label="Search filters panel">
+          <Select className={styles.panelWide} aria-label="Search Scope Selector." value={draftScope} onChange={(_, d) => setDraftScope(asScope(d.value))}>
+            <option value="folder">Current folder</option>
+            <option value="subfolders">Subfolders</option>
+            <option value="all">All folders</option>
+          </Select>
+          <Input className={styles.panelInput} placeholder="From" aria-label="From" value={draft.from} maxLength={100} onChange={(_, d) => upd({ from: d.value })} />
+          <Input className={styles.panelInput} placeholder="To" aria-label="To" value={draft.to} maxLength={100} onChange={(_, d) => upd({ to: d.value })} />
+          {extra.cc && <Input className={styles.panelInput} placeholder="Cc" aria-label="Cc" value={draft.cc} maxLength={100} onChange={(_, d) => upd({ cc: d.value })} />}
+          {extra.subject && <Input className={styles.panelInput} placeholder="Subject" aria-label="Subject" value={draft.subject} maxLength={100} onChange={(_, d) => upd({ subject: d.value })} />}
+          {extra.keywords && <Input className={styles.panelInput} placeholder="Keywords" aria-label="Keywords" value={draft.keywords} maxLength={MAX_QUERY} onChange={(_, d) => upd({ keywords: d.value })} />}
           <div className={styles.panelRow}>
-            <Field className={styles.panelField} orientation="horizontal" label="Start date">
-              <Input appearance="underline" type="date" aria-label="Start date" value={draft.start} onChange={(_, d) => upd({ start: d.value })} />
-            </Field>
-            <Field className={styles.panelField} orientation="horizontal" label="End date">
-              <Input appearance="underline" type="date" aria-label="End date" value={draft.end} onChange={(_, d) => upd({ end: d.value })} />
-            </Field>
+            <DateField label="Start date of search" value={draft.start} onChange={(v) => upd({ start: v })} className={styles.panelDate} />
+            <DateField label="End date of search" value={draft.end} onChange={(v) => upd({ end: v })} className={styles.panelDate} />
           </div>
-          <Field className={styles.panelField} orientation="horizontal" label="Read status">
-            <Select appearance="underline" value={draft.readStatus} onChange={(_, d) => upd({ readStatus: d.value as ReadStatus })}>
-              <option value="any">Any</option>
-              <option value="read">Read</option>
-              <option value="unread">Unread</option>
-            </Select>
-          </Field>
-          <Checkbox label="Attachments" checked={draft.hasAttachments} onChange={(_, d) => upd({ hasAttachments: !!d.checked })} />
-          {(extra.flagged || draft.flagged) && <Checkbox label="Flagged" checked={draft.flagged} onChange={(_, d) => upd({ flagged: !!d.checked })} />}
-          {(extra.mentions || draft.mentioned) && <Checkbox label="Mentions" checked={draft.mentioned} onChange={(_, d) => upd({ mentioned: !!d.checked })} />}
-          {(extra.categories || draft.categories.length > 0) && (
+          <Select className={styles.panelWide} aria-label="Read status" value={draft.readStatus} onChange={(_, d) => upd({ readStatus: d.value as ReadStatus })}>
+            <option value="any">Any</option>
+            <option value="read">Read</option>
+            <option value="unread">Unread</option>
+          </Select>
+          {extra.attachments && <Checkbox label="Attachments" checked={draft.hasAttachments} onChange={(_, d) => upd({ hasAttachments: !!d.checked })} />}
+          {extra.flagged && <Checkbox label="Flagged" checked={draft.flagged} onChange={(_, d) => upd({ flagged: !!d.checked })} />}
+          {extra.mentions && <Checkbox label="Mentions" checked={draft.mentioned} onChange={(_, d) => upd({ mentioned: !!d.checked })} />}
+          {extra.categories && (
             <Field className={styles.panelField} orientation="horizontal" label="Categories">
               <Select
                 value=""
@@ -496,24 +545,36 @@ export function MailSearchBox({ autoFocus, onBlur }: { autoFocus?: boolean; onBl
               )}
             </Field>
           )}
-          <Menu>
-            <MenuTrigger disableButtonEnhancement>
-              <Button appearance="transparent" size="small" className={styles.addFilters}>
-                Add filters
-              </Button>
-            </MenuTrigger>
-            <MenuPopover>
-              <MenuList>
-                <MenuItem onClick={() => setExtra((x) => ({ ...x, flagged: true }))}>Flagged</MenuItem>
-                <MenuItem onClick={() => setExtra((x) => ({ ...x, mentions: true }))}>Mentions</MenuItem>
-                <MenuItem onClick={() => setExtra((x) => ({ ...x, categories: true }))}>Categories</MenuItem>
-              </MenuList>
-            </MenuPopover>
-          </Menu>
           <div className={styles.panelButtons}>
-            <Button onClick={() => setDraft(NO_FILTERS)}>Clear filters</Button>
-            <Button appearance="primary" onClick={applyPanel}>
+            <Menu open={addOpen} onOpenChange={(_, d) => { if (!d.open) addClosed.current = Date.now(); setAddOpen(d.open); }} positioning={{ target: addBtn.current, position: 'below', align: 'start' }}>
+              <Button ref={addBtn} appearance="transparent" className={styles.addFilters} icon={<Add16Regular />} aria-expanded={addOpen} onClick={() => Date.now() - addClosed.current > 200 && setAddOpen(true)}>
+                <span style={{ marginLeft: -4 }}>Add filters</span>
+              </Button>
+              <MenuPopover>
+                <MenuList>
+                  {(
+                    [
+                      ['cc', 'Cc'],
+                      ['subject', 'Subject'],
+                      ['keywords', 'Keywords'],
+                      ['attachments', 'Attachments'],
+                      ['flagged', 'Flagged'],
+                      ['mentions', 'Mentions'],
+                      ['categories', 'Categories'],
+                    ] as const
+                  ).map(([k, label]) => (
+                    <MenuItem key={k} disabled={extra[k]} onClick={() => setExtra((x) => ({ ...x, [k]: true }))}>
+                      {label}
+                    </MenuItem>
+                  ))}
+                </MenuList>
+              </MenuPopover>
+            </Menu>
+            <Button appearance="primary" disabled={!panelSet} onClick={applyPanel}>
               Search
+            </Button>
+            <Button disabled={!panelSet} onClick={() => setDraft(NO_FILTERS)}>
+              Clear filters
             </Button>
           </div>
         </div>

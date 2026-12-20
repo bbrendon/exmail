@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { expect, test, type Page } from '@playwright/test';
 import { PASSWORD, USER, deliver, startServer, type Server } from './server';
 
@@ -42,13 +43,15 @@ test('the reading pane has one message card; the menus offer 365s message comman
   await expect(pane.getByTestId('reading-sender')).toHaveCount(1);
   await expect(pane.getByTestId('reading-sender')).toHaveText('Carol Sender');
   const tools = pane.getByRole('toolbar', { name: 'Message actions' });
-  await expect(tools.getByRole('button')).toHaveCount(4);
-  await tools.getByRole('button', { name: 'More actions' }).click();
+  await expect(tools.getByRole('menuitem')).toHaveCount(3);
+  await expect(tools.getByRole('button')).toHaveCount(1);
+  await tools.getByRole('button', { name: 'More message actions' }).click();
   const names = await page.getByRole('menuitem').allTextContents();
-  expect(names.slice(0, 3)).toEqual(['Reply', 'Reply all', 'Forward']);
-  expect(names).toEqual(expect.arrayContaining(['Delete', 'Report junk', 'Report phishing', 'Block sender', 'Print', 'View']));
-  await page.getByRole('menuitem', { name: 'View', exact: true }).click();
-  await page.getByRole('menuitem', { name: 'View message source' }).click();
+  // 365 (capture menu-readingpane-more): Delete, Mark as unread, Flag, Report junk, Report phishing, Print; the submenus are buttons.
+  expect(names).toEqual(expect.arrayContaining(['Delete', 'Mark as unread', 'Flag', 'Report junk', 'Report phishing', 'Print']));
+  for (const b of ['Other reply actions', 'Block', 'View', 'Download', 'Advanced actions']) await expect(page.getByRole('menu').last().getByRole('button', { name: b, exact: true })).toBeVisible();
+  await page.getByRole('button', { name: 'View', exact: true }).click();
+  await page.getByRole('menuitem', { name: 'View message details' }).click();
   const src = page.getByTestId('message-source');
   await expect(src).toContainText('Subject: Quarterly numbers');
   await src.getByRole('button', { name: 'Close' }).click();
@@ -57,6 +60,7 @@ test('the reading pane has one message card; the menus offer 365s message comman
   await row(page, 'Second note').click({ button: 'right' });
   const menu = page.getByTestId('message-menu');
   await menu.getByRole('menuitem', { name: 'Copy' }).click();
+  await page.getByRole('menu', { name: 'Copy' }).getByRole('textbox').fill('Draft');
   await page.getByRole('menuitem', { name: 'Drafts' }).click();
   await expect(page.getByTestId('message-notice')).toHaveText('Message copied');
   await expect(row(page, 'Second note')).toHaveCount(1);
@@ -65,6 +69,15 @@ test('the reading pane has one message card; the menus offer 365s message comman
   const download = page.waitForEvent('download');
   await page.getByRole('menuitem', { name: 'Download as EML' }).click();
   expect((await download).suggestedFilename()).toBe('Second note.eml');
+  // Download as MSG: an Outlook file (a compound file: the CFB signature first), named after the subject.
+  await row(page, 'Second note').click({ button: 'right' });
+  await menu.getByRole('menuitem', { name: 'Download' }).click();
+  const msgDownload = page.waitForEvent('download');
+  await page.getByRole('menuitem', { name: 'Download as MSG' }).click();
+  const msg = await msgDownload;
+  expect(msg.suggestedFilename()).toBe('Second note.msg');
+  const head = readFileSync((await msg.path())!).subarray(0, 8);
+  expect([...head]).toEqual([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]);
   await row(page, 'Quarterly numbers').click({ button: 'right' });
   await menu.getByRole('menuitem', { name: 'Find related' }).click();
   await page.getByRole('menuitem', { name: 'Messages from this sender' }).click();
@@ -86,7 +99,9 @@ test('Home ribbon: Block, Undo of a delete; View tab: Density, Zoom; File menu',
   await expect(row(page, 'Delete me')).toHaveCount(1);
 
   await row(page, 'Block me').click();
-  await r.getByRole('button', { name: 'Block', exact: true }).click();
+  // 365 keeps Block in "More options" at this width (Classic: its own split button).
+  await r.getByRole('button', { name: 'More options' }).click();
+  await page.getByRole('menuitem', { name: 'Block', exact: true }).click();
   await page.getByRole('menuitem', { name: 'Block sender', exact: true }).click();
   await expect(page.getByTestId('message-notice')).toHaveText('Sender blocked');
 
@@ -102,7 +117,7 @@ test('Home ribbon: Block, Undo of a delete; View tab: Density, Zoom; File menu',
   await expect(page.getByTitle('Message body').first()).toBeVisible();
 
   await r.getByRole('button', { name: 'File' }).click();
-  await expect(page.getByRole('menuitem')).toHaveText(['New mail', 'Print', 'Save as EML', 'Open in new window', 'Settings']);
+  await expect(page.getByRole('menu').last().getByRole('menuitem')).toHaveText(['Account info', 'Download', 'Print', 'Settings']);
   await page.getByRole('menuitem', { name: 'Settings' }).click();
   await expect(page.getByRole('dialog')).toBeVisible();
 });

@@ -16,7 +16,12 @@ export interface ComposePrefs {
 export const HTML_SIZE_PT = [8, 10, 12, 14, 18, 24, 36];
 
 /** Exchange's defaults (`MailboxMessageConfigurationSchema`): a mailbox that never chose keeps the form's own font. */
-const EXCHANGE_DEFAULT_FONT: ComposeSettings = { fontName: 'Calibri', fontSize: 3, fontColor: '#000000' };
+const EXCHANGE_DEFAULT_FONT: ComposeSettings = { fontName: 'Calibri', fontSize: 3, fontColor: '#000000', fontFlags: 0, format: 'html' };
+
+/** Exchange's `FontFlags`. */
+export const FONT_BOLD = 1;
+export const FONT_ITALIC = 2;
+export const FONT_UNDERLINE = 4;
 
 let cache: { client: ApiClient; prefs: Promise<ComposePrefs | null> } | null = null;
 const listeners = new Set<() => void>();
@@ -66,11 +71,13 @@ function pt(size: number): number {
 /** The style of the first line of a new message, or null for the form's own default. */
 export function fontStyle(font: ComposeSettings | undefined): string | null {
   if (!font) return null;
-  const same = font.fontName === EXCHANGE_DEFAULT_FONT.fontName && font.fontSize === EXCHANGE_DEFAULT_FONT.fontSize && font.fontColor.toUpperCase() === EXCHANGE_DEFAULT_FONT.fontColor;
+  const same = font.fontName === EXCHANGE_DEFAULT_FONT.fontName && font.fontSize === EXCHANGE_DEFAULT_FONT.fontSize && font.fontColor.toUpperCase() === EXCHANGE_DEFAULT_FONT.fontColor && (font.fontFlags ?? 0) === 0;
   if (same) return null;
   const name = font.fontName.replace(/["<>;{}]/g, '').trim();
   const color = /^#[0-9a-f]{6}$/i.test(font.fontColor) && font.fontColor.toUpperCase() !== '#000000' ? ` color: ${font.fontColor};` : '';
-  return `font-family: ${name ? `"${name}"` : 'inherit'}; font-size: ${pt(font.fontSize)}pt;${color}`;
+  const flags = font.fontFlags ?? 0;
+  const look = `${flags & FONT_BOLD ? ' font-weight: bold;' : ''}${flags & FONT_ITALIC ? ' font-style: italic;' : ''}${flags & FONT_UNDERLINE ? ' text-decoration: underline;' : ''}`;
+  return `font-family: ${name ? `"${name}"` : 'inherit'}; font-size: ${pt(font.fontSize)}pt;${color}${look}`;
 }
 
 function signatureBlock(html: string): string {

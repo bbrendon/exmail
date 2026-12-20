@@ -1,12 +1,13 @@
 // Sweep, Quick steps, the Flag submenu and Create rule for the mail view (analysis/95-webmail.md §7.20): the commands
 // (`MessageAutomation`, carried on `MessageExtras.automation` to the ribbon, row menu and reading pane) and their dialogs.
 
-import { Text, makeStyles, tokens } from '@fluentui/react-components';
+import { Button, Text, makeStyles, tokens } from '@fluentui/react-components';
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactElement } from 'react';
 import { useApi } from '../../api/context';
 import type { MailFolder, MessagePatch, MessageSummary } from '../../api/types';
 import { prefillRule } from '../../settings/rulePrefill';
 import { useSettings } from '../../settings/context';
+import { localPrefs, noticeDuration } from '../../settings/local';
 import type { MessageExtras } from '../messageExtras';
 import { senderAddress } from '../messageExtras';
 import { AutomationApi } from './api';
@@ -60,9 +61,12 @@ export function useAutomation(o: AutomationOptions): { extras: MessageExtras; ui
   const [notice, setNotice] = useState<string>();
   const timer = useRef<number>();
   const tell = useCallback((text: string) => {
+    // Settings > Mail > Message handling > Action confirmations, General > Accessibility > Adjust timing.
+    const ms = noticeDuration(text);
+    if (ms === null) return;
     setNotice(text);
     window.clearTimeout(timer.current);
-    timer.current = window.setTimeout(() => setNotice(undefined), 4000);
+    if (ms > 0) timer.current = window.setTimeout(() => setNotice(undefined), ms);
   }, []);
   const opt = useRef(o);
   opt.current = o;
@@ -163,6 +167,7 @@ export function useAutomation(o: AutomationOptions): { extras: MessageExtras; ui
       {notice && (
         <div className={styles.status} role="status" data-testid="automation-notice">
           <Text>{notice}</Text>
+          {localPrefs().noticesStay && <Button size="small" appearance="transparent" aria-label="Dismiss" onClick={() => setNotice(undefined)}>Dismiss</Button>}
         </div>
       )}
       <SweepDialog message={sweeping} folder={o.folders.find((f) => f.id === sweeping?.parentFolderId) ?? o.folder} folders={o.folders} onClose={() => setSweeping(undefined)} onSweep={doSweep} />

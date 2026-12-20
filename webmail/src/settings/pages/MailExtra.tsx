@@ -4,7 +4,7 @@ import { Checkbox, Field, Input, Radio, RadioGroup, Switch } from '@fluentui/rea
 import { invalidateMailViewPrefs } from '../../mail/viewPrefs';
 import type { ForwardingSettings, SettingsApi } from '../api';
 import { saveLocalPrefs, useLocalPrefs, type Density, type TextSize } from '../local';
-import { Hint, Page, SectionHeading, usePageState } from '../parts';
+import { Hint, InfoTip, Page, SectionHeading, usePageState } from '../parts';
 
 // ------------------------------------------------------------------------------------------- Message list
 
@@ -33,7 +33,7 @@ export function MessageListPage({ api }: { api: SettingsApi }) {
   // rows for messages" `$HPmL` (the list's single-row density is `compact`).
   const organization = !v ? 'conversations' : !v.conversationView ? 'individual' : v.showConversationAsTree ? 'branches' : 'conversations';
   return (
-    <Page title="Message List" state={state}>
+    <Page title="Message List" state={state} auto>
       {v && (
         <>
           <SectionHeading id="focused">Focused Inbox</SectionHeading>
@@ -57,13 +57,8 @@ export function MessageListPage({ api }: { api: SettingsApi }) {
             <Radio value="individual" label="Show email as individual messages" />
           </RadioGroup>
           <Checkbox label="Show deleted items" checked={v.showDeletedItems} onChange={(_, d) => state.set({ showDeletedItems: d.checked === true })} />
-          <SectionHeading id="order">Conversation order</SectionHeading>
-          <Hint>The order of the messages inside an open conversation.</Hint>
-          <RadioGroup aria-labelledby="order" value={v.conversationSortOrder} onChange={(_, d) => state.set({ conversationSortOrder: d.value as 'newestOnTop' | 'newestOnBottom' })}>
-            <Radio value="newestOnTop" label="Newest on top" />
-            <Radio value="newestOnBottom" label="Newest on bottom" />
-          </RadioGroup>
           <SectionHeading id="layout">Layout</SectionHeading>
+          <InfoTip content="Show one line for each message, or several lines with the sender, subject and a preview." />
           <Checkbox label="Use multiple rows for messages" checked={v.density !== 'compact'} onChange={(_, d) => state.set({ density: d.checked === true ? 'roomy' : 'compact' })} />
         </>
       )}
@@ -76,43 +71,37 @@ export function MessageListPage({ api }: { api: SettingsApi }) {
 export function ReadingPanePage({ api }: { api: SettingsApi }) {
   const state = usePageState(
     async () => {
-      const [layout, handling] = await Promise.all([api.page('layout'), api.page('messageHandling')]);
-      return { readingPanePosition: layout.readingPanePosition, markAsRead: handling.markAsRead, markAsReadDelaySeconds: handling.markAsReadDelaySeconds };
+      const [layout, list] = await Promise.all([api.page('layout'), api.page('messageList')]);
+      return { readingPanePosition: layout.readingPanePosition, conversationSortOrder: list.conversationSortOrder };
     },
     async (v) => {
-      const [layout, handling] = await Promise.all([
+      const [layout, list] = await Promise.all([
         api.updatePage('layout', { readingPanePosition: v.readingPanePosition }),
-        api.updatePage('messageHandling', { markAsRead: v.markAsRead, markAsReadDelaySeconds: v.markAsReadDelaySeconds }),
+        api.updatePage('messageList', { conversationSortOrder: v.conversationSortOrder }),
       ]);
       invalidateMailViewPrefs();
-      return { readingPanePosition: layout.readingPanePosition, markAsRead: handling.markAsRead, markAsReadDelaySeconds: handling.markAsReadDelaySeconds };
+      return { readingPanePosition: layout.readingPanePosition, conversationSortOrder: list.conversationSortOrder };
     },
   );
   const v = state.value;
   return (
-    <Page title="Reading Pane" state={state}>
+    <Page title="Reading Pane" state={state} auto>
       {v && (
         <>
-          <SectionHeading id="pane">Reading pane</SectionHeading>
-          <Hint>Choose where to show the reading pane.</Hint>
+          {/* 365 (live capture settings-mail-reading-pane): Message organization, Layout, Joyful animations. The order of an open
+              conversation is Exchange's ConversationSortOrder; Mark as read moved to Message handling, where 365 has it. */}
+          <SectionHeading id="rp-org">Message organization</SectionHeading>
+          <RadioGroup aria-labelledby="rp-org" value={v.conversationSortOrder} onChange={(_, d) => state.set({ conversationSortOrder: d.value as 'newestOnTop' | 'newestOnBottom' })}>
+            <Radio value="newestOnTop" label="Show newest messages on top" />
+            <Radio value="newestOnBottom" label="Show newest messages on bottom" />
+          </RadioGroup>
+          <SectionHeading id="pane">Layout</SectionHeading>
+          <InfoTip content="Choose where to show the reading pane." />
           <RadioGroup aria-labelledby="pane" value={v.readingPanePosition} onChange={(_, d) => state.set({ readingPanePosition: d.value as 'right' | 'bottom' | 'off' })}>
             <Radio value="right" label="Show on the right" />
             <Radio value="bottom" label="Show on the bottom" />
             <Radio value="off" label="Hide reading pane" />
           </RadioGroup>
-          <SectionHeading id="mark-read">Mark items as read</SectionHeading>
-          <RadioGroup aria-labelledby="mark-read" value={v.markAsRead} onChange={(_, d) => state.set({ markAsRead: d.value as 'delayed' | 'onSelectionChange' | 'never' })}>
-            <Radio value="onSelectionChange" label="Mark as read when the selection changes" />
-            <Radio value="delayed" label="Mark displayed items as read after the item is displayed for" />
-            <Radio value="never" label="Don't automatically mark items as read" />
-          </RadioGroup>
-          {v.markAsRead === 'delayed' && (
-            <div style={{ marginLeft: 28, marginBottom: 12 }}>
-              <Field label="Seconds">
-                <Input type="number" min={0} max={30} value={String(v.markAsReadDelaySeconds)} onChange={(_, d) => state.set({ markAsReadDelaySeconds: Math.max(0, Math.min(30, Number(d.value) || 0)) })} style={{ width: 80 }} />
-              </Field>
-            </div>
-          )}
         </>
       )}
     </Page>
@@ -123,19 +112,25 @@ export function ReadingPanePage({ api }: { api: SettingsApi }) {
 
 export function FolderPanePage() {
   const local = useLocalPrefs();
-  const state = usePageState<{ folderPaneOpen: boolean }>(
-    async () => ({ folderPaneOpen: local.folderPaneOpen }),
+  const state = usePageState<{ folderPaneOpen: boolean; folderSort: 'alpha' | 'custom' }>(
+    async () => ({ folderPaneOpen: local.folderPaneOpen, folderSort: local.folderSort }),
     async (v) => {
-      saveLocalPrefs({ folderPaneOpen: v.folderPaneOpen });
+      saveLocalPrefs({ folderPaneOpen: v.folderPaneOpen, folderSort: v.folderSort });
       return v;
     },
   );
   return (
-    <Page title="Folder pane" state={state}>
+    <Page title="Folder pane" state={state} auto>
       {state.value && (
         <>
-          <SectionHeading>Folder pane</SectionHeading>
+          <SectionHeading>Layout</SectionHeading>
           <Checkbox label="Keep the folder pane open by default" checked={state.value.folderPaneOpen} onChange={(_, d) => state.set({ folderPaneOpen: d.checked === true })} />
+          {/* 365 (`gVkCrd` "Sort folders"): "Order folders A to Z" `BBd9wb` and "Use custom order" `lsgAoe`. The folder pane reads it when it loads. */}
+          <SectionHeading id="sort-folders">Sort folders</SectionHeading>
+          <RadioGroup aria-labelledby="sort-folders" value={state.value.folderSort} onChange={(_, d) => state.set({ folderSort: d.value as 'alpha' | 'custom' })}>
+            <Radio value="alpha" label="Order folders A to Z" />
+            <Radio value="custom" label="Use custom order" />
+          </RadioGroup>
         </>
       )}
     </Page>
@@ -164,10 +159,9 @@ export function ForwardingPage({ api }: { api: SettingsApi }) {
   const v = state.value;
   const problem = v ? forwardingProblem(v) : undefined;
   return (
-    <Page title="Forwarding" state={state}>
+    <Page title="Forwarding" state={state} auto>
       {v && (
         <>
-          <SectionHeading>Forwarding</SectionHeading>
           <Hint>Send a copy of every message that arrives in your mailbox to another email address.</Hint>
           <Switch label="Enable forwarding" checked={v.enabled} onChange={(_, d) => state.set({ enabled: d.checked })} />
           {v.enabled && (

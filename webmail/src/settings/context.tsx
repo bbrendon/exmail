@@ -3,7 +3,7 @@
 
 import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from 'react';
 import { useApi } from '../api/context';
-import { setCalendarPrefs } from '../calendar/dates';
+import { setCalendarPrefs, setTimeScaleOverride, timeScaleOverride } from '../calendar/dates';
 import { DAY_NAMES, SettingsApi, type CalendarSettings, type WorkingHours } from './api';
 
 export interface SettingsContextValue {
@@ -13,6 +13,8 @@ export interface SettingsContextValue {
   calendarVersion: number;
   /** Reads the calendar settings again (after the dialog saved them). */
   reloadCalendar: () => void;
+  /** Sets the calendar's time scale (minutes per slot): 15 and 30 are saved as Exchange's `HourIncrement`, the others kept in the browser. */
+  setTimeScale: (minutes: number) => Promise<void>;
 }
 
 export const SettingsContext = createContext<SettingsContextValue | null>(null);
@@ -42,7 +44,7 @@ export function calendarPrefsOf(hours: WorkingHours | undefined, view: CalendarS
     workDays: days.length ? days : [1, 2, 3, 4, 5],
     workStartMin: start < end ? start : 8 * 60,
     workEndMin: start < end ? end : 17 * 60,
-    timeScale: view?.timeScale === 15 ? 15 : 30,
+    timeScale: timeScaleOverride() ?? (view?.timeScale === 15 ? 15 : 30),
     defaultReminderMinutes: view?.defaultReminderMinutes ?? 15,
     defaultMeetingMinutes: view?.defaultMeetingDuration ?? 30,
     showWeekNumbers: view?.showWeekNumbers === true,
@@ -66,6 +68,16 @@ export function SettingsProvider({ open, children }: { open: (page?: string) => 
     };
   }, [client, reload]);
   const reloadCalendar = useCallback(() => setReload((r) => r + 1), []);
-  const value = useMemo(() => ({ open, calendarVersion, reloadCalendar }), [open, calendarVersion, reloadCalendar]);
+  const setTimeScale = useCallback(
+    async (minutes: number) => {
+      if (minutes === 15 || minutes === 30) {
+        setTimeScaleOverride(null);
+        await new SettingsApi(client).updatePage('calendar', { timeScale: minutes }).catch(() => undefined);
+      } else setTimeScaleOverride(minutes);
+      setReload((r) => r + 1);
+    },
+    [client],
+  );
+  const value = useMemo(() => ({ open, calendarVersion, reloadCalendar, setTimeScale }), [open, calendarVersion, reloadCalendar, setTimeScale]);
   return <SettingsContext.Provider value={value}>{children}</SettingsContext.Provider>;
 }

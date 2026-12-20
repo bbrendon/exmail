@@ -16,8 +16,33 @@ export let WEEK_START = 0;
 export let WORK_DAYS = [1, 2, 3, 4, 5];
 export let WORK_START_MIN = 8 * 60;
 export let WORK_END_MIN = 17 * 60;
-/** Minutes per row of the time grid (15 or 30). */
+/** Minutes per row of the time grid. */
 export let TIME_SCALE = 30;
+/**
+ * The slot lengths of 365's Calendar View > Time scale (owa.mail.runtime "Time scale" `EXyq4d`; 5/10/30 minutes, 1 hour). Exchange's
+ * server setting (`HourIncrement`) knows only 15 and 30: the other lengths are kept in this browser (`wm.calendar.timeScale`).
+ */
+export const TIME_SCALES = [60, 30, 15, 10, 6, 5] as const;
+const SCALE_KEY = 'wm.calendar.timeScale';
+export function timeScaleOverride(): number | undefined {
+  try {
+    const n = Number(localStorage.getItem(SCALE_KEY));
+    return (TIME_SCALES as readonly number[]).includes(n) && n !== 15 && n !== 30 ? n : undefined;
+  } catch {
+    return undefined;
+  }
+}
+export function setTimeScaleOverride(n: number | null): void {
+  try {
+    if (n === null) localStorage.removeItem(SCALE_KEY);
+    else localStorage.setItem(SCALE_KEY, String(n));
+  } catch {
+    /* storage unavailable */
+  }
+}
+export function timeScaleLabel(n: number): string {
+  return n === 60 ? '1 hour' : `${n} minutes`;
+}
 /** Settings > Calendar > Events and invitations: the reminder of a new event (minutes) and its length (minutes). */
 export let DEFAULT_REMINDER_MINUTES = 15;
 export let DEFAULT_MEETING_MINUTES = 30;

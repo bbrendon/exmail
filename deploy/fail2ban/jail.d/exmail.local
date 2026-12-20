@@ -1,0 +1,17 @@
+# Fail2Ban jail: report IPs with repeated failed exmail logons to ipdb (action ipdb-edl). Report only: no local
+# firewall rule, so the default banaction is not used.
+#
+# Outlook retries a wrong password several times within a second and keeps retrying a stale one for days, so
+# the threshold is high and the addresses of known sites and users are in ignoreip: a report puts the IP on
+# the EDL, which the firewalls block.
+
+[exmail]
+enabled  = true
+backend  = systemd
+filter   = exmail
+action   = ipdb-edl
+maxretry = 20
+findtime = 10m
+bantime  = 24h
+# Loopback, private networks, then known-good public addresses (site and user IPs; one per entry, with a note).
+ignoreip = 127.0.0.1/8 ::1 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16

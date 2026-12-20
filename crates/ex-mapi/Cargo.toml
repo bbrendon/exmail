@@ -11,6 +11,7 @@ ex-core = { path = "../ex-core" }
 ex-http = { path = "../ex-http" }
 ex-store = { path = "../ex-store" }
 ex-rules = { path = "../ex-rules" }
+ex-msg = { path = "../ex-msg" }
 axum = "0.8.9"
 uuid = { version = "1.29.3", features = ["v4", "v5"] }
 bytes = "1.12.2"

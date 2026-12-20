@@ -1,0 +1,22 @@
+# Fail2Ban action: report a banned IP to an EDL Manager / ipdb "Push (inbound)" source.
+# It only reports: nothing is blocked on this host (the firewalls that read the EDL do the blocking).
+#
+# Install:  install -m 600 -o root ipdb-edl.local /etc/fail2ban/action.d/ipdb-edl.local
+#           then put the push source's real url and token in [Init] below (the token never goes into git).
+#
+# Each ban POSTs the IP with the note "<jail>@<this host>"; the server appends the pushing host's IP.
+# There is no unban: give the push source a TTL (e.g. 24 h) so entries expire on their own.
+# To take one entry back by hand:
+#   curl -sS -X DELETE -H "Authorization: Bearer <token>" --data-binary "<ip>" "<url>"
+
+[Definition]
+actionstart =
+actionstop  =
+actioncheck =
+actionban   = curl -sS --max-time 10 -X POST   -H "Authorization: Bearer <token>" --data-binary "<ip>" "<url>?note=<name>@<fq-hostname>" >/dev/null
+#actionunban = curl -sS --max-time 10 -X DELETE -H "Authorization: Bearer <token>" --data-binary "<ip>" "<url>" >/dev/null
+
+[Init]
+# Push source endpoint and token (Sources -> the push source -> "Push endpoint")
+url   = https://ipdb.example.com/push/fail2ban
+token = CHANGEME

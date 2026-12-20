@@ -34,6 +34,8 @@ export function deleteQuestion(f: MailFolder, known: readonly MailFolder[]): str
 
 /** Outlook's question before emptying a folder. */
 export function emptyQuestion(f: MailFolder): string {
+  // Another folder's items go to Deleted Items (POST /me/mailFolders/{id}/empty).
+  if (!canEmpty(f)) return `Are you sure you want to move all the items from ${f.displayName} to Deleted Items?`;
   return f.childFolderCount > 0 && f.wellKnownName === 'deleteditems'
     ? `Are you sure you want to permanently delete all the items and subfolders from ${f.displayName}?`
     : `Are you sure you want to permanently delete all the items from ${f.displayName}?`;

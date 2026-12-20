@@ -516,6 +516,19 @@ fn search_text(query: &str) -> Result<String, Response> {
     Ok(s.to_lowercase())
 }
 
+/// `$filter=personType/class eq 'Group'` (Graph's people filter; /mail/'s "Mail sent to public groups" search folder
+/// picks only distribution groups): true when the query asks for the groups of the directory alone.
+fn groups_only(query: &str) -> bool {
+    query
+        .split('&')
+        .filter_map(|p| p.split_once('='))
+        .find(|(k, _)| matches!(percent_encoding::percent_decode_str(k).decode_utf8_lossy().as_ref(), "$filter" | "filter"))
+        .is_some_and(|(_, v)| {
+            let f = percent_encoding::percent_decode_str(&v.replace('+', " ")).decode_utf8_lossy().into_owned();
+            f.split_whitespace().collect::<Vec<_>>().join(" ").eq_ignore_ascii_case("personType/class eq 'Group'")
+        })
+}
+
 fn matches(needle: &str, fields: &[&str]) -> bool {
     needle.split_whitespace().all(|w| fields.iter().any(|f| f.to_lowercase().contains(w)))
 }
@@ -528,9 +541,10 @@ async fn people(state: &AppState, account: &Account, query: &str) -> Response {
     let needle = tri!(search_text(query));
     let (top, skip) = tri!(api::paging_with(query, PEOPLE_TOP, PEOPLE_MAX_TOP));
     let wanted = skip + top;
+    let groups = groups_only(query);
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut contacts: Vec<(String, Value)> = Vec::new();
-    for f in tri!(contact_folders(state, account).await) {
+    for f in if groups { Vec::new() } else { tri!(contact_folders(state, account).await) } {
         let items = match state.store.items_page(account.id, f.id, 0, MAX_SCAN).await {
             Ok(i) => i,
             Err(e) => return store_error(e),
@@ -564,7 +578,7 @@ async fn people(state: &AppState, account: &Account, query: &str) -> Response {
         }
     }
     contacts.sort_by(|a, b| a.0.cmp(&b.0));
-    let snap = if contacts.len() < wanted {
+    let snap = if contacts.len() < wanted || groups {
         match ex_http::directory(state).snapshot().await {
             Ok(s) => Some(s),
             // Contacts and recent recipients are still an answer.
@@ -578,7 +592,7 @@ async fn people(state: &AppState, account: &Account, query: &str) -> Response {
     };
     let gal_entries = snap.as_ref().map(|s| s.gal()).unwrap_or_default();
     let mut recent: Vec<(String, Value)> = Vec::new();
-    if contacts.len() < wanted {
+    if contacts.len() < wanted && !groups {
         for addr in tri!(recent_recipients(state, account).await) {
             if contacts.len() + recent.len() >= wanted {
                 break;
@@ -602,6 +616,9 @@ async fn people(state: &AppState, account: &Account, query: &str) -> Response {
     if contacts.len() + recent.len() < wanted {
         for e in &gal_entries {
             if !matches(&needle, &[&e.display_name, &e.address]) || seen.contains(&e.address.to_lowercase()) {
+                continue;
+            }
+            if groups && !matches!(e.kind, ex_directory::GalKind::Group { .. }) {
                 continue;
             }
             seen.insert(e.address.to_lowercase());

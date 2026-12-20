@@ -194,7 +194,7 @@ impl MimeDoc {
                 content_type: ct,
                 content_id: p.content_id().map(|c| c.trim_matches(['<', '>']).to_owned()),
                 content_location: p.content_location().map(str::to_owned),
-                inline: p.is_inline() && p.content_id().is_some(),
+                inline: ex_store::mime_class::is_inline_attachment(&msg, &p),
                 is_message,
                 data,
             });

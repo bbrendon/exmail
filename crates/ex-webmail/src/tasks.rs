@@ -23,7 +23,7 @@ use axum::{
 };
 use chrono::{Datelike, Duration, Utc};
 use ex_http::AppState;
-use ex_pim::{Importance, Recurrence, RecurrencePattern, RecurrenceRange, Task, Weekday};
+use ex_pim::{Importance, PimAttachment, Recurrence, RecurrencePattern, RecurrenceRange, Task, Weekday};
 use ex_store::followup::FollowUp;
 
 use ex_store::{Account, Flags, Folder, FolderRole, Item, ListQuery, NewItem};
@@ -73,6 +73,12 @@ pub async fn route(state: &AppState, account: &Account, segs: &[&str], method: &
         (["todo", "lists", l, "tasks", t], &Method::PATCH) => patch_task(state, account, l, t, body).await,
         (["todo", "lists", l, "tasks", t], &Method::DELETE) => delete_task(state, account, l, t).await,
         (["todo", "lists", _, "tasks", _], _) => method_not_allowed("GET, PATCH, DELETE"),
+        (["todo", "lists", l, "tasks", t, "attachments"], _) if get => list_attachments(state, account, l, t).await,
+        (["todo", "lists", l, "tasks", t, "attachments"], &Method::POST) => add_attachment(state, account, l, t, body).await,
+        (["todo", "lists", _, "tasks", _, "attachments"], _) => method_not_allowed("GET, POST"),
+        (["todo", "lists", l, "tasks", t, "attachments", a], _) if get => one_attachment(state, account, l, t, a, false).await,
+        (["todo", "lists", l, "tasks", t, "attachments", a, "$value"], _) if get => one_attachment(state, account, l, t, a, true).await,
+        (["todo", "lists", _, "tasks", _, "attachments", _], _) | (["todo", "lists", _, "tasks", _, "attachments", _, "$value"], _) => method_not_allowed("GET"),
         _ => error(StatusCode::NOT_FOUND, "ResourceNotFound", "Unknown resource."),
     }
 }
@@ -701,6 +707,111 @@ async fn delete_task(state: &AppState, account: &Account, list: &str, id: &str) 
     let (item, _) = tri!(load(state, account, list, id).await);
     match ex_assist::calendar::to_deleted(&state.store, account.id, &item).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => mutation_error(e),
+    }
+}
+
+// ---- attachments of a task (Graph `taskFileAttachment`) ----
+//
+// "Create task" from a message (webmail/src/mail/messageExtras.tsx) attaches the message as an `.eml` (message/rfc822) the
+// way Outlook's drag of a message onto Tasks does (the message travels with the task
+
+/// Largest attachment (decoded) and most attachments of a task, and the most they hold together.
+const MAX_ATTACH_BYTES: usize = 8 << 20;
+const MAX_ATTACH_TOTAL: usize = 16 << 20;
+const MAX_ATTACHMENTS: usize = 20;
+const MAX_ATTACH_NAME: usize = 255;
+
+fn attachment_json(a: &PimAttachment, with_bytes: bool) -> Value {
+    let mut v = json!({
+        "@odata.type": "#microsoft.graph.taskFileAttachment",
+        "id": a.id,
+        "name": a.name,
+        "contentType": a.content_type,
+        "size": a.size,
+        "isInline": a.inline,
+    });
+    if with_bytes {
+        v["contentBytes"] = json!(a.data);
+    }
+    v
+}
+
+async fn list_attachments(state: &AppState, account: &Account, list: &str, id: &str) -> Response {
+    if list == FLAGGED {
+        return ok_json(json!({ "value": [] }));
+    }
+    let (item, _) = tri!(load(state, account, list, id).await);
+    let t = Task::from_props(&item.props);
+    ok_json(json!({ "value": t.attachments.iter().map(|a| attachment_json(a, false)).collect::<Vec<_>>() }))
+}
+
+async fn one_attachment(state: &AppState, account: &Account, list: &str, id: &str, aid: &str, raw: bool) -> Response {
+    use base64::Engine as _;
+    if list == FLAGGED {
+        return not_found("attachment");
+    }
+    let (item, _) = tri!(load(state, account, list, id).await);
+    let t = Task::from_props(&item.props);
+    let Some(a) = t.attachments.iter().find(|a| a.id == aid) else { return not_found("attachment") };
+    if !raw {
+        return ok_json(attachment_json(a, true));
+    }
+    let Ok(data) = base64::engine::general_purpose::STANDARD.decode(a.data.trim()) else { return not_found("attachment") };
+    let mut r = Response::new(Body::from(data));
+    let ct = if a.content_type.bytes().all(|b| b.is_ascii_alphanumeric() || b"/.+-".contains(&b)) { a.content_type.as_str() } else { "application/octet-stream" };
+    let h = r.headers_mut();
+    h.insert(axum::http::header::CONTENT_TYPE, axum::http::HeaderValue::from_str(ct).unwrap_or(axum::http::HeaderValue::from_static("application/octet-stream")));
+    if let Ok(v) = axum::http::HeaderValue::from_str(&messages::content_disposition(&a.name)) {
+        h.insert(axum::http::header::CONTENT_DISPOSITION, v);
+    }
+    h.insert(axum::http::header::CONTENT_SECURITY_POLICY, axum::http::HeaderValue::from_static("sandbox; default-src 'none'"));
+    r
+}
+
+async fn add_attachment(state: &AppState, account: &Account, list: &str, id: &str, body: Body) -> Response {
+    use base64::Engine as _;
+    if list == FLAGGED {
+        return bad("ErrorInvalidOperation", "Flagged email is made of messages; it has no attachments.");
+    }
+    let o = tri!(json_body(body, MAX_ATTACH_BYTES / 3 * 4 + (8 << 10)).await);
+    let (item, _) = tri!(load(state, account, list, id).await);
+    if let Some(t) = o.get("@odata.type").and_then(Value::as_str)
+        && !t.eq_ignore_ascii_case("#microsoft.graph.taskFileAttachment")
+        && !t.eq_ignore_ascii_case("#microsoft.graph.fileAttachment")
+    {
+        return bad("ErrorInvalidPropertyValue", "Only file attachments are supported.");
+    }
+    let name = o.get("name").and_then(Value::as_str).unwrap_or_default().trim();
+    let name: String = name.chars().filter(|c| !c.is_control() && !matches!(c, '/' | '\\' | '"')).take(MAX_ATTACH_NAME).collect();
+    let name = if name.is_empty() { "attachment".to_owned() } else { name };
+    let ct = o.get("contentType").and_then(Value::as_str).unwrap_or_default().trim().to_ascii_lowercase();
+    let token = |s: &str| !s.is_empty() && s.len() <= 127 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"!#$&^_.+-".contains(&b));
+    let content_type = match ct.split_once('/') {
+        Some((a, b)) if token(a) && token(b) => ct.clone(),
+        _ => "application/octet-stream".to_owned(),
+    };
+    let Some(b64) = o.get("contentBytes").and_then(Value::as_str) else { return bad("ErrorInvalidPropertyValue", "contentBytes is required.") };
+    let b64 = b64.trim();
+    if b64.len() / 4 * 3 > MAX_ATTACH_BYTES {
+        return error(StatusCode::PAYLOAD_TOO_LARGE, "ErrorAttachmentSizeLimitExceeded", "The attachment is too large.");
+    }
+    let Ok(data) = base64::engine::general_purpose::STANDARD.decode(b64) else { return bad("ErrorInvalidPropertyValue", "contentBytes is not valid base64.") };
+    let mut t = Task::from_props(&item.props);
+    let total: u64 = t.attachments.iter().map(|a| a.size).sum();
+    if t.attachments.len() >= MAX_ATTACHMENTS || total + data.len() as u64 > MAX_ATTACH_TOTAL as u64 {
+        return error(StatusCode::PAYLOAD_TOO_LARGE, "ErrorAttachmentSizeLimitExceeded", "The task holds as many attachments as it can.");
+    }
+    // The id follows the attachment: one above the highest numeric id the task has.
+    let next = t.attachments.iter().filter_map(|a| a.id.parse::<u64>().ok()).max().unwrap_or(0) + 1;
+    let att = PimAttachment { id: next.to_string(), name, content_type, content_id: None, inline: false, size: data.len() as u64, data: b64.to_owned() };
+    t.attachments.push(att.clone());
+    match state.store.update_props(account.id, item.id, &item.subject, &t.to_props()).await {
+        Ok(_) => {
+            let mut r = ok_json(attachment_json(&att, false));
+            *r.status_mut() = StatusCode::CREATED;
+            r
+        }
         Err(e) => mutation_error(e),
     }
 }

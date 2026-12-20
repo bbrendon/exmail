@@ -41,6 +41,8 @@ export interface MailFolder {
   isHidden: boolean;
   /** Lower-case well-known name (`inbox`, `sentitems`, ...), or null for a user folder. */
   wellKnownName: string | null;
+  /** `#microsoft.graph.mailSearchFolder` for a search folder (shown below the `searchfolders` node). */
+  '@odata.type'?: string;
 }
 
 /** Focused Inbox's two views (Graph's `inferenceClassificationType`). */

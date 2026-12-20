@@ -40,16 +40,20 @@ import { CustomizeActionsPage } from './pages/CustomizeActions';
 import { QuickStepsPage } from './pages/QuickSteps';
 import { SweepPage } from './pages/Sweep';
 import { SignaturesPage } from './pages/Signatures';
+import { PrivacyDataPage, SearchSettingsPage } from './pages/SearchPrivacy';
+import { SyncEmailPage } from './pages/MailServices';
+import { SearchFoldersPage } from './pages/SearchFolders';
 
 const useStyles = makeStyles({
   surface: {
     // Outlook's dialog: 32px below the top of the window (its settings search box is at y 93).
-    top: '32px',
+    // Live 365: the dialog is 1280x866 at a 1702x946 window, 40px below the top.
+    top: '40px',
     bottom: 'auto',
     width: 'calc(100vw - 96px)',
-    maxWidth: '1300px',
-    height: 'calc(100vh - 64px)',
-    maxHeight: '900px',
+    maxWidth: '1280px',
+    height: 'calc(100vh - 80px)',
+    maxHeight: '866px',
     padding: 0,
     display: 'flex',
     overflow: 'hidden',
@@ -64,11 +68,12 @@ const useStyles = makeStyles({
     gap: '8px',
     boxSizing: 'border-box',
   },
-  title: { fontSize: tokens.fontSizeBase500, lineHeight: tokens.lineHeightBase500, fontWeight: tokens.fontWeightSemibold, margin: '0 0 4px 10px' },
+  title: { fontSize: tokens.fontSizeBase500, lineHeight: '20px', fontWeight: tokens.fontWeightSemibold, margin: '0 0 4px 10px', width: '174px' },
   search: { margin: '0 10px 8px 10px' },
-  tab: { justifyContent: 'flex-start', padding: '6px 10px', borderRadius: tokens.borderRadiusMedium, minHeight: '32px', width: '202px' },
+  tab: { justifyContent: 'flex-start', padding: '6px 10px', borderRadius: tokens.borderRadiusMedium, minHeight: '32px', width: '202px', fontSize: tokens.fontSizeBase300, lineHeight: '20px' },
+  tabNoIcon: { display: 'inline-block', width: '20px', flexShrink: 0 },
   l2: {
-    width: '210px',
+    width: '213px',
     flexShrink: 0,
     padding: '56px 8px 0',
     borderLeft: `${tokens.strokeWidthThin} solid ${tokens.colorNeutralStroke2}`,
@@ -76,11 +81,11 @@ const useStyles = makeStyles({
     boxSizing: 'border-box',
     overflowY: 'auto',
   },
-  l2tab: { justifyContent: 'flex-start', width: '100%', borderRadius: tokens.borderRadiusMedium },
+  l2tab: { justifyContent: 'flex-start', width: '100%', borderRadius: tokens.borderRadiusMedium, fontSize: tokens.fontSizeBase300, lineHeight: '20px' },
   // Labels start at the left edge (a tab centres its label in the width of the bold one).
   tabContent: { justifyContent: 'flex-start' },
-  panel: { flex: 1, minWidth: 0, padding: '20px 16px 16px 24px', display: 'flex', flexDirection: 'column', boxSizing: 'border-box' },
-  close: { position: 'absolute', top: '12px', right: '12px', zIndex: 1 },
+  panel: { flex: 1, minWidth: 0, padding: '20px 9px 16px 24px', display: 'flex', flexDirection: 'column', boxSizing: 'border-box' },
+  close: { position: 'absolute', top: '12px', right: '12px', zIndex: 1, width: '32px', height: '32px', minWidth: '32px', padding: 0, fontWeight: tokens.fontWeightSemibold },
   noResults: { margin: '8px 20px', color: tokens.colorNeutralForeground3 },
 });
 
@@ -96,8 +101,10 @@ interface Category {
   pages: PageDef[];
 }
 
-// The pages of Outlook on the web's Settings, in its order and with its names (analysis/95-webmail.md §7.18). Not built, and
-// why: Privacy and data, Copilot, Smart suggestions, Groups, Sync email (cloud services), Attachments (OneDrive / cloud file options only), Search folders, Templates, Quick Parts; Other areas add their pages here: Signatures (Account, after
+// The pages of Outlook on the web's Settings, in its order and with its names (live captures settings-*, 2026-12-19;
+// analysis/95-webmail.md §7.18, §7.33). Not built, and why: Copilot, Smart suggestions, Groups (Microsoft 365 cloud
+// services), Templates (the cloud "My Templates" add-in), Quick Parts (Word building blocks: Exchange has none),
+// Attachments (OneDrive / Google Drive storage accounts). Other areas add their pages here: Signatures (Account, after
 // Automatic replies) and the Calendar pages.
 const CATEGORIES: Category[] = [
   {
@@ -123,6 +130,8 @@ const CATEGORIES: Category[] = [
       { id: 'notifications', label: 'Notifications' },
       { id: 'accessibility', label: 'Accessibility' },
       { id: 'distributionGroups', label: 'Distribution groups' },
+      { id: 'privacyAndData', label: 'Privacy and data' },
+      { id: 'search', label: 'Search' },
     ],
   },
   {
@@ -133,13 +142,15 @@ const CATEGORIES: Category[] = [
       { id: 'messageList', label: 'Message List' },
       { id: 'readingPane', label: 'Reading Pane' },
       { id: 'folderPane', label: 'Folder pane' },
-      { id: 'compose', label: 'Compose and reply' },
+      { id: 'compose', label: 'Compose' },
       { id: 'rules', label: 'Rules' },
       { id: 'conditionalFormatting', label: 'Conditional formatting' },
       { id: 'sweep', label: 'Sweep' },
       { id: 'junkEmail', label: 'Junk email' },
       { id: 'quickSteps', label: 'Quick steps' },
+      { id: 'searchFolders', label: 'Search folders' },
       { id: 'customizeActions', label: 'Customize actions' },
+      { id: 'syncEmail', label: 'Sync email' },
       { id: 'messageHandling', label: 'Message handling' },
       { id: 'forwarding', label: 'Forwarding' },
       { id: 'retentionPolicies', label: 'Retention policies' },
@@ -219,6 +230,14 @@ function SettingsDialogBody({ initialPage, user, themeMode, onThemeMode, onCalen
         return <AccessibilityPage api={api} />;
       case 'general/distributionGroups':
         return <DistributionGroupsPage api={api} />;
+      case 'general/privacyAndData':
+        return <PrivacyDataPage />;
+      case 'general/search':
+        return <SearchSettingsPage onGo={(path) => setAt(resolvePage(path))} />;
+      case 'mail/searchFolders':
+        return <SearchFoldersPage />;
+      case 'mail/syncEmail':
+        return <SyncEmailPage api={api} />;
       case 'mail/messageList':
         return <MessageListPage api={api} />;
       case 'mail/readingPane':
@@ -263,7 +282,6 @@ function SettingsDialogBody({ initialPage, user, themeMode, onThemeMode, onCalen
   return (
     <Dialog open modalType="modal" onOpenChange={(_, d) => !d.open && onClose()}>
       <DialogSurface className={styles.surface} aria-label="Settings">
-        <Button className={styles.close} appearance="subtle" icon={<Dismiss24Regular />} aria-label="Close" onClick={onClose} />
         <div className={styles.l1}>
           <h2 className={styles.title}>Settings</h2>
           <Input className={styles.search} contentBefore={<Search16Regular />} placeholder="Search settings" aria-label="Search settings" value={query} onChange={(_, d) => setQuery(d.value)} />
@@ -282,7 +300,8 @@ function SettingsDialogBody({ initialPage, user, themeMode, onThemeMode, onCalen
           ) : (
             <TabList vertical aria-label="Settings categories" selectedValue={category} onTabSelect={(_, d) => setAt(resolvePage(String(d.value)))}>
               {CATEGORIES.map((c) => (
-                <Tab key={c.id} value={c.id} icon={c.icon} className={styles.tab} content={{ className: styles.tabContent }}>
+                // 365 draws the category icon on the chosen category only (settings-nav capture).
+                <Tab key={c.id} value={c.id} icon={c.id === category ? c.icon : <span className={styles.tabNoIcon} aria-hidden />} className={styles.tab} content={{ className: styles.tabContent }}>
                   {c.label}
                 </Tab>
               ))}
@@ -302,6 +321,7 @@ function SettingsDialogBody({ initialPage, user, themeMode, onThemeMode, onCalen
           {/* A new page starts from what is stored. */}
           <Fragment key={`${category}/${page}`}>{content}</Fragment>
         </div>
+        <Button className={styles.close} appearance="subtle" icon={<Dismiss24Regular style={{ flexShrink: 0 }} />} aria-label="Close settings" onClick={onClose} />
       </DialogSurface>
     </Dialog>
   );

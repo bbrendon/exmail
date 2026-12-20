@@ -100,10 +100,12 @@ export class PeopleApi {
   }
 
   /** People matching `text` (an empty text finds nobody). */
-  async search(text: string, top = 10): Promise<Person[]> {
+  async search(text: string, top = 10, groupsOnly = false): Promise<Person[]> {
     const q = text.trim().replace(/"/g, '').slice(0, MAX_SEARCH - 2);
     if (!q) return [];
-    const body = await this.api.request<{ value: Person[] }>(`/me/people?$search=${enc(`"${q}"`)}&$top=${top}`);
+    // Graph's people filter: the directory's groups alone (the "Mail sent to public groups" search folder).
+    const filter = groupsOnly ? `&$filter=${enc("personType/class eq 'Group'")}` : '';
+    const body = await this.api.request<{ value: Person[] }>(`/me/people?$search=${enc(`"${q}"`)}&$top=${top}${filter}`);
     return body.value ?? [];
   }
 }

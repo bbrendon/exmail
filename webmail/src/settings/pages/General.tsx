@@ -1,12 +1,14 @@
 // Settings > General: Language and time, Appearance, Accessibility.
 
 import {
+  Checkbox,
   Dropdown,
   Field,
   Link,
   Option,
   Radio,
   RadioGroup,
+  Text,
   makeStyles,
   mergeClasses,
   tokens,
@@ -17,10 +19,12 @@ import type { ThemeMode } from '../../theme';
 import type { LanguageInfo, RegionalFormats, SettingsApi, TimeZoneInfo } from '../api';
 import { formatPattern } from '../format';
 import { ShortcutsDialog } from '../../mail/ShortcutsDialog';
-import { Hint, Page, SectionHeading, usePageState } from '../parts';
+import { saveLocalPrefs, useLocalPrefs } from '../local';
+import { Hint, InfoTip, Page, SectionHeading, usePageState } from '../parts';
 
 const useStyles = makeStyles({
   field: { maxWidth: '420px', marginBottom: '12px' },
+  wide: { maxWidth: 'none', marginBottom: '12px' },
   swatches: { display: 'flex', flexWrap: 'wrap', marginTop: '4px' },
   swatch: {
     width: '48px',
@@ -44,6 +48,8 @@ interface Regional {
   dateFormat: string;
   timeFormat: string;
   timeZone: string;
+  /** The mailbox's language as the server names it (shown while the list of languages is not loaded or has another spelling). */
+  languageName: string;
 }
 
 export function LanguagePage({ api }: { api: SettingsApi }) {
@@ -54,14 +60,14 @@ export function LanguagePage({ api }: { api: SettingsApi }) {
   const state = usePageState<Regional>(
     async () => {
       const s = await api.mailboxSettings();
-      return { locale: s.language.locale, dateFormat: s.dateFormat, timeFormat: s.timeFormat, timeZone: s.timeZone };
+      return { locale: s.language.locale, languageName: s.language.displayName ?? '', dateFormat: s.dateFormat, timeFormat: s.timeFormat, timeZone: s.timeZone };
     },
     async (v, o) => {
       const patch: Record<string, unknown> = { dateFormat: v.dateFormat, timeFormat: v.timeFormat };
       if (v.locale !== o.locale) patch.language = { locale: v.locale };
       if (v.timeZone !== o.timeZone) patch.timeZone = v.timeZone;
       const s = await api.updateMailboxSettings(patch);
-      return { locale: s.language.locale, dateFormat: s.dateFormat, timeFormat: s.timeFormat, timeZone: s.timeZone };
+      return { locale: s.language.locale, languageName: s.language.displayName ?? '', dateFormat: s.dateFormat, timeFormat: s.timeFormat, timeZone: s.timeZone };
     },
   );
   useEffect(() => {
@@ -78,19 +84,27 @@ export function LanguagePage({ api }: { api: SettingsApi }) {
     };
   }, [api, locale]);
   const v = state.value;
-  const sample = useMemo(() => new Date(new Date().getFullYear(), 0, 31, 13, 5), []);
+  // 365 (locale key `TvRwCb`: "Date format (for example, September 1, {0}, is displayed as follows)"; live capture settings-general-language-and-time:
+  // "9/1/2027" taken on 2026-12-19, so {0} is the next year): the date sample is September 1; the time sample is a range from
+  // 1:01 AM to 11:59 PM ("1:01 AM - 11:59 PM").
+  const year = useMemo(() => new Date().getFullYear() + 1, []);
+  const sample = useMemo(() => new Date(year, 8, 1, 1, 1), [year]);
+  const sampleEnd = useMemo(() => new Date(year, 8, 1, 23, 59), [year]);
+  const timeSample = (f: string) => `${formatPattern(f, sample)} - ${formatPattern(f, sampleEnd)}`;
+  const [zoneOpen, setZoneOpen] = useState(false);
   const dates = formats?.dateFormats ?? (v ? [v.dateFormat] : []);
   const times = formats?.timeFormats ?? (v ? [v.timeFormat] : []);
   const zoneName = zones.find((z) => z.alias === v?.timeZone)?.displayName ?? v?.timeZone ?? '';
-  const languageName = languages.find((l) => l.locale === v?.locale)?.displayName ?? v?.locale ?? '';
+  const languageName = languages.find((l) => l.locale.toLowerCase() === v?.locale.toLowerCase())?.displayName ?? v?.languageName ?? v?.locale ?? '';
   return (
-    <Page title="Language and time" state={state}>
+    <Page title="Language and time" state={state} auto>
       {v && (
         <>
-          <Field label="Language" className={styles.field}>
+          <Field label="Language (Country/Region)" className={styles.field}>
             <Dropdown
+              style={{ width: 358, minWidth: 358 }}
               value={languageName}
-              selectedOptions={[v.locale]}
+              selectedOptions={[languages.find((l) => l.locale.toLowerCase() === v.locale.toLowerCase())?.locale ?? v.locale]}
               onOptionSelect={async (_, d) => {
                 if (!d.optionValue || d.optionValue === v.locale) return;
                 // A new language comes with its own date and time formats (Outlook resets them).
@@ -105,8 +119,8 @@ export function LanguagePage({ api }: { api: SettingsApi }) {
               ))}
             </Dropdown>
           </Field>
-          <Field label="Date format" className={styles.field}>
-            <Dropdown value={formatPattern(v.dateFormat, sample)} selectedOptions={[v.dateFormat]} onOptionSelect={(_, d) => d.optionValue && state.set({ dateFormat: d.optionValue })}>
+          <Field label={`Date format (for example, September 1, ${year}, is displayed as follows)`} className={styles.wide}>
+            <Dropdown style={{ width: 248, minWidth: 248 }} value={formatPattern(v.dateFormat, sample)} selectedOptions={[v.dateFormat]} onOptionSelect={(_, d) => d.optionValue && state.set({ dateFormat: d.optionValue })}>
               {dates.map((f) => (
                 <Option key={f} value={f} text={formatPattern(f, sample)}>
                   {formatPattern(f, sample)}
@@ -115,23 +129,34 @@ export function LanguagePage({ api }: { api: SettingsApi }) {
             </Dropdown>
           </Field>
           <Field label="Time format" className={styles.field}>
-            <Dropdown value={formatPattern(v.timeFormat, sample)} selectedOptions={[v.timeFormat]} onOptionSelect={(_, d) => d.optionValue && state.set({ timeFormat: d.optionValue })}>
+            <Dropdown style={{ width: 248, minWidth: 248 }} value={timeSample(v.timeFormat)} selectedOptions={[v.timeFormat]} onOptionSelect={(_, d) => d.optionValue && state.set({ timeFormat: d.optionValue })}>
               {times.map((f) => (
-                <Option key={f} value={f} text={formatPattern(f, sample)}>
-                  {formatPattern(f, sample)}
+                <Option key={f} value={f} text={timeSample(f)}>
+                  {timeSample(f)}
                 </Option>
               ))}
             </Dropdown>
           </Field>
-          <Field label="Current time zone" className={styles.field}>
-            <Dropdown value={zoneName} selectedOptions={[v.timeZone]} onOptionSelect={(_, d) => d.optionValue && state.set({ timeZone: d.optionValue })} listbox={{ style: { maxHeight: 320 } }}>
-              {zones.map((z) => (
-                <Option key={z.alias} value={z.alias}>
-                  {z.displayName}
-                </Option>
-              ))}
-            </Dropdown>
+          {/* 365 (`Vr$ELb` "Time zone", `Change`): its own label, then the zone's text and the Change button on one line; the list opens from it. */}
+          <Field label="Time zone" className={styles.wide}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <Text>{zoneName}</Text>
+              <Link as="button" style={{ height: 20, lineHeight: '20px' }} onClick={() => setZoneOpen((o) => !o)} aria-expanded={zoneOpen}>
+                Change
+              </Link>
+            </div>
           </Field>
+          {zoneOpen && (
+            <Field className={styles.field}>
+              <Dropdown aria-label="Current time zone" value={zoneName} selectedOptions={[v.timeZone]} onOptionSelect={(_, d) => d.optionValue && state.set({ timeZone: d.optionValue })} listbox={{ style: { maxHeight: 320 } }}>
+                {zones.map((z) => (
+                  <Option key={z.alias} value={z.alias}>
+                    {z.displayName}
+                  </Option>
+                ))}
+              </Dropdown>
+            </Field>
+          )}
         </>
       )}
     </Page>
@@ -177,21 +202,33 @@ export function AppearancePage({ mode, onMode }: { mode: ThemeMode; onMode: (m: 
 
 export function AccessibilityPage({ api }: { api: SettingsApi }) {
   const [list, setList] = useState(false);
-  const state = usePageState(
-    () => api.page('accessibility'),
-    (v) => api.updatePage('accessibility', { keyboardShortcuts: v.keyboardShortcuts }),
+  const local = useLocalPrefs();
+  type V = { keyboardShortcuts: 'outlook' | 'off' | 'hotmail' | 'yahoo' | 'gmail'; preferAccessibleContent: boolean; keytips: boolean; noticesStay: boolean };
+  const state = usePageState<V>(
+    async () => {
+      const a = await api.page('accessibility');
+      return { keyboardShortcuts: a.keyboardShortcuts, preferAccessibleContent: a.preferAccessibleContent, keytips: local.keytips, noticesStay: local.noticesStay };
+    },
+    async (v) => {
+      saveLocalPrefs({ keytips: v.keytips, noticesStay: v.noticesStay });
+      const a = await api.updatePage('accessibility', { keyboardShortcuts: v.keyboardShortcuts, preferAccessibleContent: v.preferAccessibleContent });
+      return { keyboardShortcuts: a.keyboardShortcuts, preferAccessibleContent: a.preferAccessibleContent, keytips: v.keytips, noticesStay: v.noticesStay };
+    },
   );
   return (
-    <Page title="Accessibility" state={state}>
+    <Page title="Accessibility" state={state} auto>
       {state.value && (
         <>
           <SectionHeading id="shortcuts">Keyboard shortcuts</SectionHeading>
           <Hint>
-            Choose a keyboard shortcut scheme.{' '}
-            <Link as="button" onClick={() => setList(true)}>
-              View supported shortcuts
+            {/* 365 (live capture settings-general-accessibility): the sentence holds "supported shortcuts" as an inline button named "View supported shortcuts", then the information button. */}
+            You can perform many common tasks using the keyboard. You can choose which version of shortcuts you'd like to use, or turn them off. View{' '}
+            <Link as="button" aria-label="View supported shortcuts" style={{ height: 20, lineHeight: '20px', verticalAlign: 'baseline' }} onClick={() => setList(true)}>
+              supported shortcuts
             </Link>
+            . <InfoTip content="The shortcuts work in the mail list, the reading pane and the compose form." />
           </Hint>
+          <Text block style={{ marginBottom: 4 }}>Select which option you'd like to use:</Text>
           <RadioGroup aria-labelledby="shortcuts" value={state.value.keyboardShortcuts} onChange={(_, d) => state.set({ keyboardShortcuts: d.value as 'outlook' | 'off' })}>
             <Radio value="outlook" label="Outlook" />
             <Radio value="hotmail" label="Outlook.com" disabled />
@@ -199,6 +236,14 @@ export function AccessibilityPage({ api }: { api: SettingsApi }) {
             <Radio value="gmail" label="Gmail" disabled />
             <Radio value="off" label="Turn off keyboard shortcuts" />
           </RadioGroup>
+          {/* 365 (live capture settings-general-accessibility): Keyboard shortcuts, Keytips `w85Vkb`, Accessible content `YG$Ql`, Adjust timing
+              `ljK_u`. Keytips: mail/keytips.tsx shows the ribbon badges on Alt; the accessible content request is Exchange's `PreferAccessibleContent`. */}
+          <SectionHeading id="keytips">Keytips</SectionHeading>
+          <Checkbox label="Show keytips when you press the Alt key" checked={state.value.keytips} onChange={(_, d) => state.set({ keytips: d.checked === true })} />
+          <SectionHeading id="accessible">Accessible content</SectionHeading>
+          <Checkbox label="Ask senders to write accessible content" checked={state.value.preferAccessibleContent} onChange={(_, d) => state.set({ preferAccessibleContent: d.checked === true })} />
+          <SectionHeading id="timing">Adjust timing</SectionHeading>
+          <Checkbox label="Show error notifications and action confirmations until I dismiss them" checked={state.value.noticesStay} onChange={(_, d) => state.set({ noticesStay: d.checked === true })} />
           <ShortcutsDialog open={list} onClose={() => setList(false)} />
         </>
       )}

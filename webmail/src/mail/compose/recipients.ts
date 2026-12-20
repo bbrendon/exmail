@@ -9,8 +9,11 @@ export function isAddress(s: string): boolean {
   return /^[^\s@<>"(),;:]+@[^\s@<>"(),;:]+\.[^\s@<>"(),;:]+$/.test(s);
 }
 
-/** Splits recipient text at ";", "," and line breaks that are not inside quotes or angle brackets. */
-export function splitRecipients(text: string): string[] {
+/**
+ * Splits recipient text at ";", line breaks and (with `commas`, Settings > Mail > Compose > Recipient separators, 365 `EHGJpc`) ","
+ * that are not inside quotes or angle brackets.
+ */
+export function splitRecipients(text: string, commas = true): string[] {
   const parts: string[] = [];
   let cur = '';
   let quoted = false;
@@ -19,7 +22,7 @@ export function splitRecipients(text: string): string[] {
     if (c === '"' && !angle) quoted = !quoted;
     else if (c === '<' && !quoted) angle = true;
     else if (c === '>' && !quoted) angle = false;
-    if (!quoted && !angle && (c === ';' || c === ',' || c === '\n' || c === '\r')) {
+    if (!quoted && !angle && (c === ';' || (commas && c === ',') || c === '\n' || c === '\r')) {
       if (cur.trim()) parts.push(cur.trim());
       cur = '';
       continue;
@@ -45,10 +48,10 @@ export function parseRecipient(entry: string): EmailAddress | null {
 }
 
 /** Recipient text into addresses (in order, without repeats) and the entries that are not addresses. */
-export function parseRecipients(text: string): { valid: EmailAddress[]; invalid: string[] } {
+export function parseRecipients(text: string, commas = true): { valid: EmailAddress[]; invalid: string[] } {
   const valid: EmailAddress[] = [];
   const invalid: string[] = [];
-  for (const entry of splitRecipients(text)) {
+  for (const entry of splitRecipients(text, commas)) {
     const r = parseRecipient(entry);
     if (!r) invalid.push(entry);
     else if (!valid.some((v) => sameAddress(v.address, r.address))) valid.push(r);

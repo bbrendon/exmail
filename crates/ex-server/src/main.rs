@@ -2,6 +2,7 @@
 
 mod tls;
 mod wirecase;
+mod logline;
 #[cfg(test)]
 mod kerberos_tests;
 #[cfg(test)]
@@ -171,6 +172,8 @@ async fn run() -> anyhow::Result<()> {
         .with_env_filter(filter)
         // Colour codes only on a terminal: under systemd the log goes to journald as plain text.
         .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stdout()))
+        // One journal entry per event: CR/LF inside client-supplied values are escaped (logline.rs).
+        .with_writer(|| logline::OneLine(std::io::stdout()))
         .init();
 
     let args = Args::parse();

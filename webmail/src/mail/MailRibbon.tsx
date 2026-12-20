@@ -10,13 +10,13 @@
 import {
   Button,
   Menu,
+  MenuDivider,
   MenuItem,
   MenuList,
   MenuPopover,
   MenuTrigger,
   Overflow,
   OverflowItem,
-  SplitButton,
   Tab,
   TabList,
   Toolbar,
@@ -29,7 +29,6 @@ import {
   useIsOverflowGroupVisible,
   useIsOverflowItemVisible,
   useOverflowMenu,
-  type MenuButtonProps,
 } from '@fluentui/react-components';
 import {
   Archive20Regular,
@@ -38,7 +37,6 @@ import {
   ArrowReplyAll20Regular,
   Board20Regular,
   Compose20Regular,
-  Checkmark20Regular,
   Delete20Regular,
   Flag20Filled,
   Flag20Regular,
@@ -60,17 +58,13 @@ import {
   ShieldError20Regular,
   ChatMultiple20Regular,
   TagMultiple20Regular,
-  ArrowDownload20Regular,
   CalendarAdd20Regular,
   DismissCircle20Regular,
   FolderMail20Regular,
-  MailAllRead20Regular,
-  Open20Regular,
   PersonProhibited20Regular,
   Print20Regular,
   ShieldError20Filled,
   TextDensity20Regular,
-  WeatherSunny20Regular,
   ZoomIn20Regular,
   ZoomOut20Regular,
 } from '@fluentui/react-icons';
@@ -110,15 +104,19 @@ import {
   TextFont20Regular,
   PersonMail20Regular,
 } from '@fluentui/react-icons';
-import { useEffect, useState, type ReactElement } from 'react';
+import { Fragment, useEffect, useState, type ReactElement } from 'react';
 import type { MailFolder, MessageSummary } from '../api/types';
 import { owa } from '../theme';
+import { useSettings } from '../settings/context';
 import { saveLocalPrefs, useLocalPrefs } from '../settings/local';
 import { flagEntries } from './automation/FlagMenu';
-import { ClassicGroup, ClassicRow, LargeSplit, LayoutSwitcher } from './ClassicRibbon';
+import { ClassicRow, LayoutSwitcher, QuickStepGallery, SimpleRow, type CGroup, type CItem } from './ClassicRibbon';
+import { MoveDialog, MoveMenu } from './MoveMenu';
+import { composeClassic, helpGroups, helpSimple, homeGroups, homeSimple, viewGroups, viewSimple, type HomeParts } from './classicMail';
 import type { ComposeController } from './compose/Compose';
 import { COMMANDS, FONT_COLORS, FONT_NAMES, FONT_SIZES, HIGHLIGHT_COLORS, type EditorCommand } from './compose/editor';
 import type { Sensitivity } from '../api/types';
+import { RibbonKeytips } from './keytips';
 import type { MessageExtras } from './messageExtras';
 import { stepZoom, ZOOM_STEPS } from './readingView';
 import type { Density } from '../settings/local';
@@ -126,7 +124,7 @@ import type { Density } from '../settings/local';
 const useStyles = makeStyles({
   root: { height: '76px', flexShrink: 0, marginRight: '8px', display: 'flex', flexDirection: 'column', minWidth: 0 },
   row1: { height: '31px', display: 'flex', alignItems: 'center', paddingLeft: '8px', gap: '0' },
-  hamburger: { minWidth: '40px', width: '40px', height: '32px', marginLeft: '6px', padding: '3px 9px' },
+  hamburger: { minWidth: '40px', width: '40px', height: '32px', marginLeft: '6px', padding: '3px 10px', justifyContent: 'flex-start', position: 'relative', fontSize: '14px', fontWeight: tokens.fontWeightSemibold },
   file: { minWidth: 'auto', height: '31px', padding: '0 10px', marginLeft: '3px', fontWeight: tokens.fontWeightRegular },
   tabs: { padding: 0 },
   tab: {
@@ -134,6 +132,7 @@ const useStyles = makeStyles({
     margin: '2px',
     borderRadius: tokens.borderRadiusMedium,
     height: '27px',
+    fontSize: '14px',
   },
   row2: { marginTop: '9px', height: '32px', display: 'flex', alignItems: 'center', paddingLeft: '12px', minWidth: 0, gap: tokens.spacingHorizontalXS },
   toolbar: { flex: 1, minWidth: 0, padding: 0, overflow: 'hidden', flexWrap: 'nowrap' },
@@ -144,6 +143,15 @@ const useStyles = makeStyles({
   newMail: { flexShrink: 0 },
   newMailPrimary: { whiteSpace: 'nowrap' },
   divider: { flexShrink: 0 },
+  menuItem: {
+    minHeight: '32px',
+    paddingLeft: '10px',
+    paddingRight: '16px',
+    columnGap: 0,
+    '& .fui-MenuItem__icon': { width: '30px', height: '20px', margin: 0 },
+    '& .fui-MenuItem__content': { padding: 0, fontSize: '14px', lineHeight: '19px' },
+  },
+  menuSlot: { display: 'inline-flex', alignItems: 'center', width: '30px', height: '20px', fontStyle: 'normal' },
   swatch: { display: 'inline-block', width: '16px', height: '16px', borderRadius: '2px', border: `1px solid ${tokens.colorNeutralStroke1}`, boxSizing: 'border-box' },
 });
 
@@ -155,6 +163,10 @@ export interface MenuEntry {
   onClick: () => void;
   icon?: ReactElement;
   checked?: boolean;
+  /** Drawn as a radio item (365's Flag menu: `menuitemradio`, not checked). */
+  radio?: boolean;
+  /** A divider before the item. */
+  dividerBefore?: boolean;
   disabled?: boolean;
 }
 
@@ -186,6 +198,10 @@ export interface MailRibbonProps {
   selection?: MessageSummary[];
   /** Folders the messages can be moved to. */
   moveTargets: MailFolder[];
+  /** Move > Create new folder (answers the folder). */
+  onCreateFolder?: (name: string) => Promise<MailFolder | undefined>;
+  /** Move > Move to Other inbox (Focused Inbox on). */
+  onClassify?: (ids: string[], other: boolean, always: boolean) => void;
   onDelete: (ids: string[]) => void;
   onMove: (ids: string[], destinationId: string) => void;
   /** Mark as read when any of them is unread, else as unread. */
@@ -204,6 +220,8 @@ export interface MailRibbonProps {
   inArchive?: boolean;
   /** New mail (the split button and its menu). */
   onNewMail?: () => void;
+  /** New > Event: the calendar's new event form. */
+  onNewEvent?: () => void;
   onAnswer?: (m: MessageSummary, kind: 'reply' | 'replyAll' | 'forward') => void;
   /** The compose form being written, if any: adds the Message / Insert / Format text tabs. */
   compose?: ComposeController | null;
@@ -254,20 +272,35 @@ function entryIcon(e: MenuEntry): ReactElement | undefined {
   return e.icon ?? (e.checked !== undefined ? <span style={{ visibility: e.checked ? 'visible' : 'hidden', display: 'inline-flex' }}><Checkmark16Regular /></span> : undefined);
 }
 
+/** A ribbon dropdown's item as 365 draws it (capture menu-ribbon-*, menu-new): 32px high, a 30px icon slot 10px from the
+ *  left (filled or empty), the 14px label after it and 16px to the right. */
+export function RibbonMenuSlot({ icon }: { icon?: ReactElement }) {
+  const styles = useStyles();
+  return (
+    <i data-icon-name="slot" className={styles.menuSlot}>
+      {icon}
+    </i>
+  );
+}
+
 export function MenuEntries({ entries }: { entries: MenuEntry[] }) {
+  const styles = useStyles();
   return (
     <>
       {entries.map((m) => (
+        <Fragment key={m.id}>
+          {m.dividerBefore && <MenuDivider />}
         <MenuItem
-          key={m.id}
-          icon={entryIcon(m)}
+          className={styles.menuItem}
+          icon={<RibbonMenuSlot icon={entryIcon(m)} />}
           onClick={m.onClick}
           disabled={m.disabled}
           secondaryContent={m.icon && m.checked ? <Checkmark16Regular /> : undefined}
-          {...(m.checked !== undefined ? { role: 'menuitemcheckbox', 'aria-checked': m.checked } : {})}
+          {...(m.radio ? { role: 'menuitemradio', 'aria-checked': m.checked ?? false } : m.checked !== undefined ? { role: 'menuitemcheckbox', 'aria-checked': m.checked } : {})}
         >
           {m.label}
         </MenuItem>
+        </Fragment>
       ))}
     </>
   );
@@ -570,6 +603,8 @@ export function MailRibbon({
   message,
   selection,
   moveTargets,
+  onCreateFolder,
+  onClassify,
   onDelete,
   onMove,
   onToggleRead,
@@ -580,6 +615,7 @@ export function MailRibbon({
   onArchive,
   inArchive,
   onNewMail,
+  onNewEvent,
   onAnswer,
   compose,
   composeOnly,
@@ -591,7 +627,6 @@ export function MailRibbon({
   extras,
   onIgnore,
   onPrint,
-  onMarkAllRead,
   onMeeting,
   undo,
   onSettings,
@@ -599,7 +634,9 @@ export function MailRibbon({
 }: MailRibbonProps) {
   const styles = useStyles();
   const classic = useLocalPrefs().ribbon === 'classic';
+  const settingsCtx = useSettings();
   const [tab, setTab] = useState<RibbonTab>(composeOnly ? 'message' : 'home');
+  const [pickFolder, setPickFolder] = useState(false);
   // A compose form opening selects Message; closing it goes back to Home.
   const composing = !!compose;
   useEffect(() => {
@@ -615,7 +652,6 @@ export function MailRibbon({
   const anyUnflagged = sel.some((x) => x.flag.flagStatus !== 'flagged');
   const anyUnpinned = sel.some((x) => x.isPinned !== true);
   const auto = extras?.automation;
-  const allComplete = !none && sel.every((x) => x.flag.flagStatus === 'complete');
 
   const home: Command[] = [
     { id: 'delete', iconOnly: true, group: 'delete', label: 'Delete', icon: <Delete20Regular />, disabled: none, onClick: () => !none && onDelete(ids) },
@@ -687,7 +723,6 @@ export function MailRibbon({
       ? [{ id: 'flagoptions', iconOnly: true, group: 'tags', label: 'Expand to see flag options', icon: <ChevronDown16Regular />, disabled: none, menu: none ? [] : flagEntries(sel, { automation: auto, onComplete: (ms, complete) => (complete ? onComplete(ms) : onClearFlag?.(ms)) }) }]
       : []),
     ...(categorize ? [{ id: 'categorize', iconOnly: true, group: 'tags', label: 'Categorize', icon: <TagMultiple20Regular />, disabled: none, menu: none ? [] : categorize }] : []),
-    ...(onComplete ? [{ id: 'complete', iconOnly: true, group: 'tags', label: 'Mark complete', icon: <Checkmark20Regular />, disabled: none || allComplete, onClick: () => !none && onComplete(sel) }] : []),
     ...(onTogglePin ? [{ id: 'pin', iconOnly: true, group: 'tags', label: !none && !anyUnpinned ? 'Unpin' : 'Pin', icon: !none && !anyUnpinned ? <PinOff20Regular /> : <Pin20Regular />, disabled: none, onClick: () => !none && onTogglePin(sel) }] : []),
     {
       id: 'rules', iconOnly: true,
@@ -699,12 +734,11 @@ export function MailRibbon({
         { id: 'rule-create', label: 'Create rule', onClick: () => (auto && m ? auto.createRuleFrom(m) : extras.onCreateRule()) },
       ],
     },
-    { id: 'markallread', iconOnly: true, group: 'tags', label: 'Mark all as read', icon: <MailAllRead20Regular />, disabled: !onMarkAllRead, onClick: onMarkAllRead },
     { id: 'print', iconOnly: true, group: 'print', label: 'Print', icon: <Print20Regular />, disabled: !m || !onPrint, onClick: () => m && onPrint?.(m) },
     { id: 'undo', iconOnly: true, group: 'undo', label: undo?.label ? `Undo ${undo.label}` : 'Undo', icon: <ArrowUndo20Regular />, disabled: !undo?.label, onClick: undo?.run },
   ];
   const view: Command[] = [
-    { id: 'viewsettings', group: 'settings', label: 'View settings', icon: <Settings20Regular />, disabled: true, blue: true },
+    { id: 'viewsettings', group: 'settings', label: 'View settings', icon: <Settings20Regular />, disabled: !onSettings, onClick: onSettings, blue: true },
     {
       id: 'messages',
       group: 'messages',
@@ -732,7 +766,6 @@ export function MailRibbon({
           ]
         : [],
     },
-    { id: 'lightpane', group: 'messages', label: 'Light Reading Pane', icon: <WeatherSunny20Regular />, disabled: !viewOptions, pressed: viewOptions?.light, onClick: () => viewOptions?.onLight(!viewOptions.light) },
     {
       id: 'ribbon',
       group: 'layout',
@@ -743,7 +776,16 @@ export function MailRibbon({
         { id: 'ribbon-simplified', label: 'Simplified ribbon', checked: !classic, onClick: () => saveLocalPrefs({ ribbon: 'simplified' }) },
       ],
     },
-    { id: 'folderpane', group: 'layout', label: 'Folder pane', icon: <PanelLeft20Regular />, onClick: onToggleNav, pressed: navOpen },
+    {
+      id: 'folderpane',
+      group: 'layout',
+      label: 'Folder pane',
+      icon: <PanelLeft20Regular />,
+      menu: [
+        { id: 'folderpane-show', label: 'Show navigation pane', checked: navOpen, onClick: () => !navOpen && onToggleNav() },
+        { id: 'folderpane-hide', label: 'Hide navigation pane', checked: !navOpen, onClick: () => navOpen && onToggleNav() },
+      ],
+    },
     {
       id: 'layout',
       group: 'layout',
@@ -783,7 +825,7 @@ export function MailRibbon({
     },
   ];
   const help: Command[] = [
-    { id: 'help', group: 'help', label: 'Help', icon: <QuestionCircle20Regular />, disabled: true },
+    { id: 'help', group: 'help', label: 'Help', icon: <QuestionCircle20Regular />, disabled: !onShortcuts, onClick: onShortcuts },
     { id: 'shortcuts', group: 'help', label: 'Keyboard shortcuts', icon: <Keyboard20Regular />, disabled: !onShortcuts, onClick: onShortcuts },
   ];
 
@@ -805,11 +847,70 @@ export function MailRibbon({
   const label = tabs.find((t) => t.value === shown)?.label ?? 'Home';
 
   const switcher = <LayoutSwitcher classic={classic} />;
+  // 365's New menu: Mail, Mail from template, Event, Group, Newsletter, Document, Spreadsheet, Presentation. Templates, Microsoft 365
+  // groups, newsletters and Office documents are cloud-only; Mail and Event remain.
   const newMenu = (
-    <MenuItem icon={<Compose20Regular />} disabled={!onNewMail} onClick={onNewMail}>
-      Mail
-    </MenuItem>
+    <MenuEntries
+      entries={[
+        { id: 'new-mail', label: 'Mail', icon: <Compose20Regular />, disabled: !onNewMail, onClick: () => onNewMail?.() },
+        { id: 'new-event', label: 'Event', icon: <CalendarAdd20Regular />, disabled: !onNewEvent, onClick: () => onNewEvent?.() },
+      ]}
+    />
   );
+
+  const find = (id: string) => rows[shown].find((x) => x.id === id);
+  const home_ = (id: string) => home.find((x) => x.id === id);
+  const quickSteps = auto ? (
+    <QuickStepGallery
+      steps={auto.quickSteps.map((q) => ({ id: q.id, name: q.name }))}
+      disabled={none}
+      onRun={(id) => {
+        const q = auto.quickSteps.find((x) => x.id === id);
+        if (q) auto.runQuickStep(q, sel);
+      }}
+      more={[
+        { id: 'qs-new', label: 'Create new quick step', onClick: auto.newQuickStep },
+        { id: 'qs-manage', label: 'Manage quick steps', onClick: auto.manageQuickSteps },
+      ]}
+    />
+  ) : undefined;
+  const quickStepsSimple = auto ? (
+    <QuickStepGallery
+      simple
+      steps={auto.quickSteps.map((q) => ({ id: q.id, name: q.name }))}
+      disabled={none}
+      onRun={(id) => {
+        const q = auto.quickSteps.find((x) => x.id === id);
+        if (q) auto.runQuickStep(q, sel);
+      }}
+      more={[
+        { id: 'qs-new', label: 'Create new quick step', onClick: auto.newQuickStep },
+        { id: 'qs-manage', label: 'Manage quick steps', onClick: auto.manageQuickSteps },
+      ]}
+    />
+  ) : undefined;
+  const parts: HomeParts = {
+    find: home_,
+    moveMenu: <MoveMenu folders={moveTargets} sel={sel} onMove={onMove} onCreate={onCreateFolder} onClassify={onClassify} onPick={() => setPickFolder(true)} />,
+    blockMenu: home_('block')?.menu ?? [],
+    flagMenu: home_('flagoptions')?.menu ?? [],
+    deleteMenu: [
+      { id: 'del-delete', label: 'Delete', disabled: none, onClick: () => !none && onDelete(ids) },
+      { id: 'del-ignore', label: 'Ignore', disabled: home_('ignore')?.disabled, onClick: () => home_('ignore')?.onClick?.() },
+    ],
+    rulesMenu: [],
+    categorizeMenu: [],
+    newMenu: newMenu,
+    newMail: onNewMail,
+    quickSteps,
+    quickStepsSimple,
+    none,
+    inJunk: !!inJunk,
+    anyUnflagged,
+  };
+  const classicGroups: CGroup[] =
+    shown === 'home' ? homeGroups(parts) : shown === 'view' ? viewGroups(find) : shown === 'help' ? helpGroups(find) : composeClassic(shown, find, compose ?? null);
+  const simpleItems: CItem[] | null = shown === 'home' ? homeSimple(parts) : shown === 'view' ? viewSimple(find) : shown === 'help' ? helpSimple(find) : null;
 
   return (
     <div className={styles.root} role="region" aria-label="Ribbon" style={{ height: classic ? '136px' : '76px' }}>
@@ -817,9 +918,11 @@ export function MailRibbon({
         {!composeOnly && (
           <>
             <Tooltip content={navOpen ? 'Hide navigation pane' : 'Show navigation pane'} relationship="label">
-              <Button appearance="subtle" className={styles.hamburger} icon={<Navigation20Regular />} onClick={onToggleNav} aria-expanded={navOpen} />
+              <Button appearance="subtle" className={styles.hamburger} icon={<Navigation20Regular />} onClick={onToggleNav} aria-expanded={navOpen}>
+                <span style={{ position: 'absolute', width: 0, height: 0, overflow: 'hidden' }}>{navOpen ? 'Hide navigation pane' : 'Show navigation pane'}</span>
+              </Button>
             </Tooltip>
-            <Menu positioning="below-start">
+            <Menu positioning="below-start" hasIcons>
               <MenuTrigger disableButtonEnhancement>
                 <Button appearance="subtle" className={styles.file} aria-haspopup="menu">
                   File
@@ -827,19 +930,25 @@ export function MailRibbon({
               </MenuTrigger>
               <MenuPopover>
                 <MenuList>
-                  <MenuItem icon={<Compose20Regular />} disabled={!onNewMail} onClick={onNewMail}>
-                    New mail
+                  {/* 365's File menu starts with Account info: Settings > Account > Email account. */}
+                  <MenuItem disabled={!settingsCtx} onClick={() => settingsCtx?.open('account/accounts')}>
+                    Account info
                   </MenuItem>
-                  <MenuItem icon={<Print20Regular />} disabled={!m || !onPrint} onClick={() => m && onPrint?.(m)}>
+                  <Menu hasIcons>
+                    <MenuTrigger disableButtonEnhancement>
+                      <MenuItem disabled={!m || !extras}>Download</MenuItem>
+                    </MenuTrigger>
+                    <MenuPopover>
+                      <MenuList>
+                        <MenuItem onClick={() => m && extras?.onDownload(m)}>Download as EML</MenuItem>
+                        <MenuItem onClick={() => m && extras?.onDownload(m, 'msg')}>Download as MSG</MenuItem>
+                      </MenuList>
+                    </MenuPopover>
+                  </Menu>
+                  <MenuItem disabled={!m || !onPrint} onClick={() => m && onPrint?.(m)}>
                     Print
                   </MenuItem>
-                  <MenuItem icon={<ArrowDownload20Regular />} disabled={!m || !extras} onClick={() => m && extras?.onDownload(m)}>
-                    Save as EML
-                  </MenuItem>
-                  <MenuItem icon={<Open20Regular />} disabled={!m || !extras} onClick={() => m && extras?.onOpenWindow(m)}>
-                    Open in new window
-                  </MenuItem>
-                  <MenuItem icon={<Settings20Regular />} disabled={!onSettings} onClick={onSettings}>
+                  <MenuItem disabled={!onSettings} onClick={onSettings}>
                     Settings
                   </MenuItem>
                 </MenuList>
@@ -856,80 +965,18 @@ export function MailRibbon({
         </TabList>
       </div>
       <div className={styles.row2} style={classic ? { marginTop: '5px', height: '100px', alignItems: 'flex-start', paddingLeft: '4px' } : undefined}>
-        {!classic && shown === 'home' && (
-          <Menu positioning="below-start">
-            <MenuTrigger disableButtonEnhancement>
-              {(triggerProps: MenuButtonProps) => (
-                <SplitButton
-                  className={styles.newMail}
-                  appearance="primary"
-                  icon={<Compose20Regular />}
-                  menuButton={{ ...triggerProps, 'aria-label': 'More new items' }}
-                  primaryActionButton={{ onClick: onNewMail, disabled: !onNewMail, className: styles.newMailPrimary }}
-                >
-                  New mail
-                </SplitButton>
-              )}
-            </MenuTrigger>
-            <MenuPopover>
-              <MenuList>{newMenu}</MenuList>
-            </MenuPopover>
-          </Menu>
-        )}
         {classic ? (
-          <ClassicRow
-            key={shown}
-            commands={rows[shown]}
-            label={label}
-            groupLabels={GROUP_LABELS}
-            isLarge={(cmd) => cmd.large ?? LARGE.has(cmd.id)}
-            lead={
-              shown === 'home' ? (
-                <ClassicGroup label="New">
-                  <LargeSplit icon={<Compose20Regular />} label="New mail" onClick={onNewMail} disabled={!onNewMail} menu={newMenu} menuLabel="Expand to see more New options" />
-                </ClassicGroup>
-              ) : undefined
-            }
-          />
+          <ClassicRow key={shown} groups={classicGroups} label={label} />
         ) : (
-          <CommandRow key={shown} commands={rows[shown]} label={label} extra={shown === 'message' ? c?.importance : undefined} />
+          simpleItems ? <SimpleRow key={shown} items={simpleItems} label={label} /> : <CommandRow key={shown} commands={rows[shown]} label={label} extra={shown === 'message' ? c?.importance : undefined} />
         )}
         <Toolbar aria-label="Ribbon layout" style={{ padding: 0, flexShrink: 0, alignSelf: classic ? 'flex-end' : undefined }}>
           {switcher}
         </Toolbar>
       </div>
+      <RibbonKeytips />
+      <MoveDialog open={pickFolder} folders={moveTargets} sel={sel} onMove={onMove} onClose={() => setPickFolder(false)} />
     </div>
   );
 }
 
-/** Names of the groups of the Classic layout (the text under a group). */
-const GROUP_LABELS: Record<string, string> = {
-  delete: 'Delete',
-  report: 'Report',
-  messages: 'Messages',
-  print: 'Print',
-  undo: 'Undo',
-  respond: 'Respond',
-  move: 'Move',
-  quicksteps: 'Quick steps',
-  tags: 'Tags',
-  settings: 'Current view',
-  layout: 'Layout',
-  help: 'Help',
-  clipboard: 'Clipboard',
-  basic: 'Basic text',
-  // 365's compose Insert tab group (mail.runtime `GkqPHd`): Attach file, Link, Signature, Pictures, Table (Record, Graphics, Quick Parts, Loop, add-ins are cloud-only).
-  insert: 'Include',
-  table: 'Table',
-  font: 'Font',
-  paragraph: 'Paragraph',
-  clear: 'Editing',
-  importance: 'Importance',
-  sensitivity: 'Permissions',
-  tracking: 'Tracking',
-  delay: 'Delivery',
-  show: 'Show fields',
-};
-
-/** Commands the Classic layout shows large (Outlook's Home, Message and Options tabs). */
-const LARGE = new Set(['sweep', 'quicksteps', 'delete', 'archive', 'junk', 'phishing', 'block', 'ignore', 'meeting', 'rules', 'markallread', 'print', 'undo', 'messages', 'zoom', 'lightpane', 'density', 'preview', 'report', 'reply', 'replyall', 'forward', 'move', 'read', 'flag', 'categorize', 'viewsettings', 'attach', 'pictures', 'sensitivity', 'schedule', 'help', 'shortcuts', 'table', 'emoji']);

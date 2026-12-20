@@ -17,6 +17,7 @@ ex-core = { version = "0.1.0", path = "../ex-core" }
 ex-directory = { version = "0.1.0", path = "../ex-directory" }
 ex-ews = { version = "0.1.0", path = "../ex-ews" }
 ex-http = { version = "0.1.0", path = "../ex-http" }
+ex-mapi = { version = "0.1.0", path = "../ex-mapi" }
 ex-owa = { version = "0.1.0", path = "../ex-owa" }
 ex-rules = { version = "0.1.0", path = "../ex-rules" }
 ex-pim = { version = "0.1.0", path = "../ex-pim" }

@@ -11,8 +11,21 @@ import {
   CalendarDay20Regular,
   CalendarMonth20Regular,
   CalendarToday20Regular,
+  CalendarDay32Regular,
+  CalendarEdit32Regular,
+  CalendarMonth32Regular,
+  CalendarMultiple32Regular,
+  CalendarSettings20Regular,
+  CalendarSettings32Regular,
+  CalendarWorkWeek32Regular,
+  Clock32Regular,
+  Filter32Regular,
+  Print32Regular,
+  Share32Regular,
+  SplitHorizontal32Regular,
   CalendarWeekNumbers20Regular,
   CalendarWorkWeek20Regular,
+  Clock20Regular,
   Filter20Regular,
   Print20Regular,
   Share20Regular,
@@ -23,12 +36,13 @@ import { useApi } from '../api/context';
 import { useDebouncedLiveEvents } from '../api/live';
 import type { User } from '../api/types';
 import { useNarrow } from '../shell/media';
-import { AppRibbon, type RibbonCommand } from '../shell/Ribbon';
+import { AppRibbon } from '../shell/Ribbon';
+import type { CGroup, CItem } from '../mail/ClassicRibbon';
 import { CalendarApi } from './api';
 import { CalendarNav } from './CalendarNav';
 import { AddFromDirectoryDialog, CalendarNameDialog, FilterDialog, MessageDialog, ShareDialog } from './CalendarDialogs';
 import { ChoiceDialog } from './ChoiceDialog';
-import { eventMatches, isFiltered, loadFilter, saveFilter, type CalendarFilter } from './filter';
+import { NO_FILTER, eventMatches, isFiltered, loadFilter, saveFilter, type CalendarFilter } from './filter';
 import { sharedEvents } from './shared';
 import { useMasterCategories } from '../mail/categories/store';
 import { calendarColor, eventColor } from './colors';
@@ -43,6 +57,9 @@ import {
   rangeLabel,
   startOfDay,
   stepAnchor,
+  TIME_SCALE,
+  TIME_SCALES,
+  timeScaleLabel,
   toLocalText,
   viewDays,
   viewRange,
@@ -59,7 +76,7 @@ import { ProposeTimeDialog } from './ProposeTimeDialog';
 import { SearchResults, type SearchPeriod } from './SearchResults';
 import { calendarShortcut, isTyping } from './shortcuts';
 import { useShellSearch } from '../shell/search';
-import { useCalendarPrefsVersion } from '../settings/context';
+import { useCalendarPrefsVersion, useSettings } from '../settings/context';
 import type { Calendar, CalendarEvent, EventInput, ResponseAction, SharedCalendar, ShownEvent, ViewEvent } from './types';
 import { textToHtml, cleanHtml } from './DescriptionEditor';
 
@@ -73,6 +90,13 @@ const VIEW_ICON: Record<CalendarViewKind, ReactElement> = {
   workweek: <CalendarWorkWeek20Regular />,
   week: <CalendarWeekNumbers20Regular />,
   month: <CalendarMonth20Regular />,
+};
+// The Classic ribbon's 32px glyphs.
+const VIEW_ICON32: Record<CalendarViewKind, ReactElement> = {
+  day: <CalendarDay32Regular />,
+  workweek: <CalendarWorkWeek32Regular />,
+  week: <CalendarMultiple32Regular />,
+  month: <CalendarMonth32Regular />,
 };
 
 const useStyles = makeStyles({
@@ -389,18 +413,82 @@ export function CalendarView({ user }: { user: User }) {
     setReload((r) => r + 1);
   };
 
-  const viewCommands = (group: string): RibbonCommand[] =>
-    VIEW_KINDS.map((k) => ({ id: `view-${k}`, group, label: VIEW_LABEL[k], icon: VIEW_ICON[k], pressed: kind === k, gray: true, onClick: () => setKind(k) }));
-
-  const home: RibbonCommand[] = [
-    ...viewCommands('views'),
-    { id: 'today', group: 'go', label: 'Today', icon: <CalendarToday20Regular />, onClick: () => setAnchor(startOfDay(new Date())) },
-    { id: 'split', group: 'views', label: 'Split view', icon: <SplitHorizontal20Regular />, pressed: split, gray: true, onClick: () => setSplit(!split) },
-    { id: 'filter', group: 'filter', label: isFiltered(filter) ? 'Filter applied' : 'Filter', icon: <Filter20Regular />, pressed: isFiltered(filter), onClick: () => setDialog({ kind: 'filter' }) },
-    { id: 'share', group: 'share', label: 'Share calendar', icon: <Share20Regular />, onClick: () => setDialog({ kind: 'share', id: defaultCalendarId }) },
-    { id: 'print', group: 'share', label: 'Print', icon: <Print20Regular />, onClick: () => window.print() },
+  // The ribbon's commands as 365 has them (captures calendar-ribbon-home / -view): Day is split (its menu), the other views are
+  // toggles, Filter shows "Filter applied" while a filter is on.
+  const filtered = isFiltered(filter);
+  const settings = useSettings();
+  const viewItems = (): CItem[] =>
+    VIEW_KINDS.map((k): CItem => {
+      const item: CItem = { id: `view-${k}`, name: VIEW_LABEL[k], icon: VIEW_ICON32[k], iconSm: VIEW_ICON[k], size: 'large', pressed: kind === k, onClick: () => setKind(k) };
+      return k === 'day' ? { ...item, split: { name: 'Expand to see more Day options', menu: [{ id: 'day-1', label: '1 day', checked: kind === 'day', onClick: () => setKind('day') }] } } : item;
+    });
+  // 365's View > Time scale: a menu of the slot lengths, checked for the one in use.
+  const timeScaleItem: CItem = {
+    id: 'timescale',
+    name: 'Time scale',
+    icon: <Clock32Regular />,
+    iconSm: <Clock20Regular />,
+    size: 'large',
+    menu: TIME_SCALES.map((n) => ({ id: `scale-${n}`, label: timeScaleLabel(n), checked: TIME_SCALE === n, onClick: () => void settings?.setTimeScale(n) })),
+  };
+  const splitItem: CItem = { id: 'split', name: 'Split view', icon: <SplitHorizontal32Regular />, iconSm: <SplitHorizontal20Regular />, size: 'large', pressed: split, disabled: shownCalendars.length + shownShared.length < 2, onClick: () => setSplit(!split) };
+  const filterItem: CItem = {
+    id: 'filter',
+    name: filtered ? 'Filter applied' : 'Filter',
+    icon: <Filter32Regular />,
+    iconSm: <Filter20Regular />,
+    size: 'large',
+    menu: [
+      { id: 'filter-options', label: 'Filter options', onClick: () => setDialog({ kind: 'filter' }) },
+      { id: 'filter-clear', label: 'Clear filter', disabled: !filtered, onClick: () => setFilter(NO_FILTER) },
+    ],
+  };
+  const home: CGroup[] = [
+    {
+      id: 'new',
+      label: 'New',
+      cols: [
+        {
+          id: 'new-event',
+          name: 'New event',
+          icon: <CalendarEdit32Regular />,
+          iconSm: <CalendarAdd20Regular />,
+          size: 'large',
+          lead: true,
+          width: 45,
+          blue: true,
+          onClick: () => newEvent(false),
+          split: {
+            name: 'Expand to see more New options',
+            menu: [
+              { id: 'event', label: 'Event', onClick: () => newEvent(false) },
+              { id: 'allday', label: 'All-day event', onClick: () => newEvent(true) },
+            ],
+          },
+        },
+      ],
+    },
+    { id: 'views', label: 'Arrange', cols: [...viewItems(), splitItem] },
+    { id: 'filter', label: 'Filter', cols: [filterItem] },
+    {
+      id: 'share',
+      label: 'Share',
+      cols: [
+        { id: 'share', name: 'Share calendar', icon: <Share32Regular />, iconSm: <Share20Regular />, size: 'large', onClick: () => setDialog({ kind: 'share', id: defaultCalendarId }) },
+        { id: 'print', name: 'Print', icon: <Print32Regular />, iconSm: <Print20Regular />, size: 'large', onClick: () => window.print() },
+      ],
+    },
   ];
-  const view: RibbonCommand[] = [...viewCommands('views')];
+  const view: CGroup[] = [
+    { id: 'views', label: 'Arrange', cols: [...viewItems(), splitItem] },
+    { id: 'scale', label: 'Time scale', cols: [timeScaleItem] },
+    { id: 'filter', label: 'Filter', cols: [filterItem] },
+    {
+      id: 'settings',
+      label: 'Settings',
+      cols: [{ id: 'calendar-settings', name: 'Calendar settings', icon: <CalendarSettings32Regular />, iconSm: <CalendarSettings20Regular />, size: 'large', disabled: !settings, onClick: () => settings?.open('calendar/view') }],
+    },
+  ];
 
   const step = (dir: 1 | -1) => setAnchor((a) => stepAnchor(kind, a, dir));
   const unit = kind === 'day' ? 'day' : kind === 'month' ? 'month' : 'week';
@@ -474,24 +562,7 @@ export function CalendarView({ user }: { user: User }) {
 
   return (
     <div className={styles.root}>
-      <AppRibbon
-        navOpen={navOpen}
-        onToggleNav={() => setNavOpen(!navOpen)}
-        lead={{
-          label: 'New event',
-          icon: <CalendarAdd20Regular />,
-          onClick: () => newEvent(false),
-          menuLabel: 'More new items',
-          menu: [
-            { id: 'event', label: 'Event', onClick: () => newEvent(false) },
-            { id: 'allday', label: 'All-day event', onClick: () => newEvent(true) },
-          ],
-        }}
-        home={home}
-        view={view}
-        help={[]}
-        groupLabels={{ views: 'Arrange', go: 'Go to', filter: 'Filter', share: 'Share' }}
-      />
+      <AppRibbon navOpen={navOpen} onToggleNav={() => setNavOpen(!navOpen)} home={home} view={view} />
       <div className={styles.panes}>
         {navOpen && (
           <CalendarNav

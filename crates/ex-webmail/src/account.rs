@@ -11,6 +11,7 @@
 //! | Distribution groups | `distributionGroups` | the directory groups: `ManagedBy`, members, `MemberJoinRestriction` / `MemberDepartRestriction` |
 //! | Forwarding | `forwarding` | `ForwardingSmtpAddress`, `DeliverToMailboxAndForward` of the mailbox (`Set-Mailbox`), as OWA's SetMailbox |
 //! | Notifications | `notifications` | `OWA.UserOptions` `newitemnotify` (`NewItemNotification`: Sound 1, EMailToast 2) |
+//! | Sync email | `syncEmail` | the listeners of `[listen]` and `hostname` (as OWA's `InternalPopSettings` / `InternalImapSettings`) |
 //! | Message list | `messageList` | `OWA.UserOptions` `ConversationSortOrder`, `ShowTreeInListView`, `HideDeletedItems` |
 //!
 //! Account, storage, groups, forwarding and the notifications belong to the signed-in user's own mailbox: the same
@@ -42,7 +43,7 @@ const ORDER_NEWEST_BOTTOM: i64 = 9;
 pub fn claims(segs: &[&str]) -> bool {
     matches!(
         segs,
-        ["settings", "account" | "storage" | "sharedWithMe" | "forwarding" | "notifications" | "messageList"] | ["settings", "distributionGroups", ..]
+        ["settings", "account" | "storage" | "sharedWithMe" | "forwarding" | "notifications" | "messageList" | "syncEmail"] | ["settings", "distributionGroups", ..]
     )
 }
 
@@ -76,9 +77,10 @@ pub async fn route(state: &AppState, actor: &Account, account: &Account, segs: &
             tri!(patch_message_list(state, account, &o).await);
             message_list(state, account).await
         }
+        (["settings", "syncEmail"], _) if get => sync_email(state),
         (["settings", "forwarding" | "notifications" | "messageList"], _) => method_not_allowed("GET, PATCH"),
         (["settings", "distributionGroups", _, "join" | "leave"], _) => method_not_allowed("POST"),
-        (["settings", "account" | "storage" | "sharedWithMe" | "distributionGroups"], _) => method_not_allowed("GET"),
+        (["settings", "account" | "storage" | "sharedWithMe" | "distributionGroups" | "syncEmail"], _) => method_not_allowed("GET"),
         _ => error(StatusCode::NOT_FOUND, "ResourceNotFound", "Unknown resource."),
     }
 }
@@ -111,6 +113,29 @@ fn kind_name(k: AccountKind) -> &'static str {
         AccountKind::Equipment => "EquipmentMailbox",
         AccountKind::Public => "PublicFolder",
     }
+}
+
+// ---------------------------------------------------------------------------------------------- sync email
+
+/// POP, IMAP and SMTP as a mail app is set up: server, port, encryption.
+fn sync_email(state: &AppState) -> Response {
+    let l = &state.config.listen;
+    let host = &state.config.hostname;
+    let port = |a: Option<std::net::SocketAddr>, d: u16| a.map_or(d, |a| a.port());
+    let entry = |name: &str, port: u16, enc: &str| json!({ "name": name, "server": host, "port": port, "encryption": enc });
+    let mut value = vec![];
+    if l.pop3s.is_some() {
+        value.push(entry("POP", port(l.pop3s, 995), "SSL"));
+    }
+    if l.imaps.is_some() {
+        value.push(entry("IMAP", port(l.imaps, 993), "SSL"));
+    }
+    if l.submissions.is_some() {
+        value.push(entry("SMTP", port(l.submissions, 465), "SSL"));
+    } else if l.submission.is_some() {
+        value.push(entry("SMTP", port(l.submission, 587), "TLS"));
+    }
+    ok_json(json!({ "value": value }))
 }
 
 // ---------------------------------------------------------------------------------------------- account

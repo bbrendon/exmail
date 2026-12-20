@@ -37,3 +37,11 @@ describe('recipient text', () => {
     expect(fromRecipients(undefined)).toEqual([]);
   });
 });
+
+import { splitRecipients as splitR } from './recipients';
+describe('recipient separators setting', () => {
+  it('without commas only ";" and line breaks separate', () => {
+    expect(splitR('a@x.com, b@y.com; c@z.com', false)).toEqual(['a@x.com, b@y.com', 'c@z.com']);
+    expect(splitR('a@x.com, b@y.com; c@z.com')).toEqual(['a@x.com', 'b@y.com', 'c@z.com']);
+  });
+});

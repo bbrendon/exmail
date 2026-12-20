@@ -6,6 +6,7 @@
 // "View message source", "Open in new window". The calls are exmail's own API (crates/ex-webmail: messages copy, $value,
 // the junkEmail settings page, messageRules).
 
+import { MAX_TITLE, TodoApi } from '../todo/api';
 import { Button, Dialog, DialogActions, DialogBody, DialogContent, DialogSurface, DialogTitle, Text, makeStyles, tokens } from '@fluentui/react-components';
 import { useCallback, useMemo, useRef, useState, type ReactElement } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
@@ -14,6 +15,7 @@ import { useApi } from '../api/context';
 import type { Message, MessageSummary } from '../api/types';
 import { SettingsApi } from '../settings/api';
 import { useSettings } from '../settings/context';
+import { localPrefs, noticeDuration } from '../settings/local';
 import { FONT_FAMILY } from '../theme';
 import type { MessageAutomation } from './automation/MessageAutomation';
 import { topicOf } from './conversations';
@@ -27,7 +29,7 @@ export interface MessageExtras {
   onCopy: (ids: string[], folderId: string) => void;
   /** Block sender (`true`) / Never block sender (`false`). */
   onBlock: (ms: MessageSummary[], block: boolean) => void;
-  onDownload: (m: MessageSummary) => void;
+  onDownload: (m: MessageSummary, format?: 'eml' | 'msg') => void;
   onDownloadHeaders: (m: MessageSummary) => void;
   onFindRelated: (m: MessageSummary, by: 'sender' | 'conversation') => void;
   onViewDetails: (m: MessageSummary) => void;
@@ -37,6 +39,10 @@ export interface MessageExtras {
   onRuleMove: (m: MessageSummary, folderId: string, folderName: string) => void;
   /** Rules > Create rule (the Rules page of the settings). */
   onCreateRule: () => void;
+  /** 365 Advanced actions > Create task: a task in the default Tasks list titled with the subject. */
+  onCreateTask: (m: MessageSummary) => void;
+  /** Shows a short notice (Advanced actions > Assign policy reports its failure through it). */
+  notify: (text: string) => void;
   /** Sweep, Quick steps, the Flag submenu and Create rule from a message (automation/useAutomation.tsx). */
   automation?: MessageAutomation;
 }
@@ -70,6 +76,19 @@ export function relatedQuery(m: MessageSummary, by: 'sender' | 'conversation'): 
   }
   const t = topicOf(m.subject).replace(/["\\]/g, ' ').replace(/\s+/g, ' ').trim();
   return t ? `subject:"${t}"` : undefined;
+}
+
+/** The largest message a task carries (the server's limit per attachment). */
+const MAX_TASK_ATTACHMENT = 8 << 20;
+
+function fileNameOf(subject: string): string {
+  return (subject || 'message').replace(/[\\/:*?"<>|\u0000-\u001f]/g, '').trim().slice(0, 80) || 'message';
+}
+
+function toBase64(bytes: Uint8Array): string {
+  let s = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  return btoa(s);
 }
 
 async function rawOf(api: ApiClient, id: string): Promise<string> {
@@ -122,9 +141,12 @@ export function useMessageExtras(opts: { refresh: () => void; onCopied?: () => v
   const [notice, setNotice] = useState<string>();
   const timer = useRef<number>();
   const tell = useCallback((text: string) => {
+    // Settings > Mail > Message handling > Action confirmations, General > Accessibility > Adjust timing.
+    const ms = noticeDuration(text);
+    if (ms === null) return;
     setNotice(text);
     window.clearTimeout(timer.current);
-    timer.current = window.setTimeout(() => setNotice(undefined), 4000);
+    if (ms > 0) timer.current = window.setTimeout(() => setNotice(undefined), ms);
   }, []);
   const { refresh, onCopied } = opts;
 
@@ -151,11 +173,12 @@ export function useMessageExtras(opts: { refresh: () => void; onCopied?: () => v
             () => tell(block ? "Couldn't block sender" : "Couldn't unblock sender"),
           );
       },
-      onDownload: (m) => {
-        void fetch(api.url(`/me/messages/${encodeURIComponent(m.id)}/$value`), { credentials: 'same-origin' })
+      // Download as EML ($value) or as MSG (`?format=msg`: the Outlook file, built from the message's MAPI properties).
+      onDownload: (m, format = 'eml') => {
+        void fetch(api.url(`/me/messages/${encodeURIComponent(m.id)}/$value${format === 'msg' ? '?format=msg' : ''}`), { credentials: 'same-origin' })
           .then((r) => (r.ok ? r.blob() : Promise.reject(new Error('download'))))
           .then(
-            (b) => saveBlob(b, `${(m.subject || 'message').replace(/[\\/:*?"<>|\u0000-\u001f]/g, '').trim().slice(0, 80) || 'message'}.eml`),
+            (b) => saveBlob(b, `${(m.subject || 'message').replace(/[\\/:*?"<>|\u0000-\u001f]/g, '').trim().slice(0, 80) || 'message'}.${format}`),
             () => tell("The file couldn't be downloaded"),
           );
       },
@@ -205,6 +228,29 @@ export function useMessageExtras(opts: { refresh: () => void; onCopied?: () => v
           );
       },
       onCreateRule: () => settings?.open('mail/rules'),
+      notify: tell,
+      onCreateTask: (m) => {
+        // Outlook's drag of a message onto Tasks makes a task that carries the message as an attachment; /mail/ does the same
+        // with the message as an .eml (message/rfc822) file attachment of the task (Exchange has no cloud To Do linkedResource;
+        // `PimAttachment` in ex-pim). The Tasks folder is the default To Do list (ex-webmail tasks.rs).
+        const todo = new TodoApi(api);
+        void (async () => {
+          const lists = await todo.lists();
+          const list = lists.find((l) => l.wellknownListName === 'defaultList');
+          if (!list) throw new Error('no list');
+          const task = await todo.create(list.id, { title: (m.subject || '(No subject)').slice(0, MAX_TITLE) });
+          try {
+            const r = await fetch(api.url(`/me/messages/${encodeURIComponent(m.id)}/$value`), { credentials: 'same-origin' });
+            if (!r.ok) throw new Error('read');
+            const bytes = new Uint8Array(await r.arrayBuffer());
+            if (bytes.length > MAX_TASK_ATTACHMENT) throw new Error('large');
+            await todo.addAttachment(task, { name: `${fileNameOf(m.subject)}.eml`, contentType: 'message/rfc822', contentBytes: toBase64(bytes) });
+            tell('Task created');
+          } catch {
+            tell("Task created, but the message couldn't be attached");
+          }
+        })().catch(() => tell("Couldn't create task"));
+      },
     }),
     [api, tell, navigate, location.pathname, settings, refresh, onCopied],
   );
@@ -215,6 +261,7 @@ export function useMessageExtras(opts: { refresh: () => void; onCopied?: () => v
       {notice && (
         <div className={styles.status} role="status" data-testid="message-notice">
           <Text>{notice}</Text>
+          {localPrefs().noticesStay && <Button size="small" appearance="transparent" aria-label="Dismiss" onClick={() => setNotice(undefined)}>Dismiss</Button>}
         </div>
       )}
       <Dialog open={!!v} onOpenChange={(_, d) => !d.open && setViewer(null)}>

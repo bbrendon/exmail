@@ -112,6 +112,9 @@ pub async fn create(state: &AppState, account: &Account, parent_id: Option<&str>
 
 /// `PATCH /me/mailFolders/{id}` with `{"displayName":..}`: the renamed folder.
 pub async fn rename(state: &AppState, account: &Account, id: &str, body: Body) -> Response {
+    if crate::searchfolders::is_search_folder(state, account, id).await {
+        return crate::searchfolders::update(state, account, id, body).await;
+    }
     let o = tri!(json_body(body).await);
     let name = tri!(display_name(&o));
     let tree = tri!(api::tree(state, account).await);
@@ -180,6 +183,9 @@ fn in_deleted_items(tree: &Tree, f: &Folder) -> bool {
 
 /// `DELETE /me/mailFolders/{id}`: into Deleted Items, or for good from inside Deleted Items.
 pub async fn delete(state: &AppState, account: &Account, id: &str) -> Response {
+    if crate::searchfolders::is_search_folder(state, account, id).await {
+        return crate::searchfolders::delete(state, account, id).await;
+    }
     let tree = tri!(api::tree(state, account).await);
     let Some(f) = listed(&tree, id) else { return not_found() };
     if !is_user_folder(f) {

@@ -65,14 +65,12 @@ test('pin puts a message first with a pin icon, mark complete shows a check, ign
 
   // Ignore asks first; Cancel changes nothing, the confirmation moves the conversation to Deleted Items.
   await row(page, 'Newest note').click({ button: 'right' });
-  await page.getByTestId('message-menu').getByRole('menuitem', { name: 'Advanced actions' }).click();
   await page.getByRole('menuitem', { name: 'Ignore', exact: true }).click();
   const dialog = page.getByTestId('ignore-dialog');
   await expect(dialog).toBeVisible();
   await dialog.getByRole('button', { name: 'Cancel' }).click();
   await expect(row(page, 'Newest note')).toBeVisible();
   await row(page, 'Newest note').click({ button: 'right' });
-  await page.getByTestId('message-menu').getByRole('menuitem', { name: 'Advanced actions' }).click();
   await page.getByRole('menuitem', { name: 'Ignore', exact: true }).click();
   await page.getByTestId('ignore-dialog').getByRole('button', { name: 'Ignore conversation' }).click();
   await expect(row(page, 'Newest note')).toHaveCount(0);
@@ -83,7 +81,6 @@ test('pin puts a message first with a pin icon, mark complete shows a check, ign
   await nav.locator('[data-section="mailbox"]').getByRole('treeitem', { name: /^Deleted Items/ }).click();
   await expect(row(page, 'Newest note').first()).toBeVisible();
   await row(page, 'Newest note').first().click({ button: 'right' });
-  await page.getByTestId('message-menu').getByRole('menuitem', { name: 'Advanced actions' }).click();
   await page.getByRole('menuitem', { name: 'Stop ignoring' }).click();
   await nav.locator('[data-section="mailbox"]').getByRole('treeitem', { name: /^Inbox/ }).click();
   await expect(row(page, 'Newest note').first()).toBeVisible();

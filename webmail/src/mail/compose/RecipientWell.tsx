@@ -9,6 +9,7 @@ import { useApi } from '../../api/context';
 import type { EmailAddress } from '../../api/types';
 import { PeopleApi, personAddress, type Person } from '../../people/api';
 import { expandList, isListPerson, searchLists } from '../../people/lists/composeLists';
+import { useLocalPrefs } from '../../settings/local';
 import { addRecipients, parseRecipients, pillLabel, sameAddress } from './recipients';
 
 /** Wait after the last keystroke before asking the server (ms). */
@@ -23,6 +24,7 @@ const useStyles = makeStyles({
     minHeight: '32px',
     borderBottom: `${tokens.strokeWidthThin} solid ${tokens.colorNeutralStroke2}`,
   },
+  bare: { border: `${tokens.strokeWidthThin} solid ${tokens.colorNeutralStroke1}`, borderRadius: tokens.borderRadiusMedium, padding: '0 8px', minHeight: '30px', alignItems: 'center' },
   label: { minWidth: '44px', height: '28px', marginTop: '2px', padding: '0 6px', fontWeight: tokens.fontWeightRegular },
   well: { flex: 1, minWidth: 0, display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '4px', padding: '3px 0' },
   tags: { display: 'contents' },
@@ -57,6 +59,7 @@ const useStyles = makeStyles({
     borderRadius: tokens.borderRadiusMedium,
     boxShadow: tokens.shadow16,
   },
+  listBare: { left: 0 },
   option: { display: 'flex', alignItems: 'center', gap: tokens.spacingHorizontalS, padding: '6px 12px', cursor: 'pointer' },
   active: { backgroundColor: tokens.colorNeutralBackground1Hover },
   lines: { display: 'flex', flexDirection: 'column', minWidth: 0 },
@@ -64,7 +67,9 @@ const useStyles = makeStyles({
 });
 
 export interface RecipientWellProps {
-  label: 'To' | 'Cc' | 'Bcc';
+  label: string;
+  /** No label button (a picker on its own, as 365's search folder "Add people"); `label` is then its accessible name. */
+  hideLabel?: boolean;
   value: EmailAddress[];
   onChange: (v: EmailAddress[]) => void;
   /** Typed text not turned into a pill yet (kept by the form so Send can take it). */
@@ -73,10 +78,13 @@ export interface RecipientWellProps {
   /** Right of the field (the To row's Cc / Bcc toggles). */
   extra?: ReactNode;
   autoFocus?: boolean;
+  /** Only distribution groups of the directory can be picked (365's search folder "Add public groups"): a typed address that is no suggestion is not taken. */
+  groupsOnly?: boolean;
 }
 
-export function RecipientWell({ label, value, onChange, text, onText, extra, autoFocus }: RecipientWellProps) {
+export function RecipientWell({ label, hideLabel, value, onChange, text, onText, extra, autoFocus, groupsOnly }: RecipientWellProps) {
   const styles = useStyles();
+  const commas = useLocalPrefs().commaSeparators;
   const client = useApi();
   const people = useMemo(() => new PeopleApi(client), [client]);
   const [found, setFound] = useState<Person[]>([]);
@@ -95,19 +103,19 @@ export function RecipientWell({ label, value, onChange, text, onText, extra, aut
       return;
     }
     const t = setTimeout(() => {
-      people.search(q, 8).then(
+      people.search(q, 8, groupsOnly).then(
         (list) => {
           if (n !== seq.current) return;
           setFound(list.filter((p) => personAddress(p) && !value.some((v) => sameAddress(v.address, personAddress(p)))));
           setActive(0);
           // Contact lists (People > Your contact lists) are suggested after the people.
-          void searchLists(client, q).then((lists) => n === seq.current && lists.length && setFound((f) => [...f, ...lists]));
+          if (!groupsOnly) void searchLists(client, q).then((lists) => n === seq.current && lists.length && setFound((f) => [...f, ...lists]));
         },
         () => n === seq.current && setFound([]),
       );
     }, SEARCH_DEBOUNCE);
     return () => clearTimeout(t);
-  }, [people, client, text, value]);
+  }, [people, client, text, value, groupsOnly]);
 
   const take = (more: EmailAddress[], rest = '') => {
     if (more.length) onChange(addRecipients(value, more));
@@ -120,7 +128,11 @@ export function RecipientWell({ label, value, onChange, text, onText, extra, aut
 
   /** The typed text into pills (what is not an address stays typed). */
   const commitText = (t: string) => {
-    const { valid, invalid } = parseRecipients(t);
+    const parsed = parseRecipients(t, commas);
+    // Groups only: what is typed counts when it is the address of a suggested group.
+    const { valid, invalid } = groupsOnly
+      ? { valid: parsed.valid.filter((a) => found.some((p) => sameAddress(a.address, personAddress(p)))), invalid: [...parsed.invalid, ...parsed.valid.filter((a) => !found.some((p) => sameAddress(a.address, personAddress(p)))).map((a) => a.address)] }
+      : parsed;
     take(valid, invalid.join('; '));
   };
 
@@ -137,13 +149,13 @@ export function RecipientWell({ label, value, onChange, text, onText, extra, aut
       if (showList && found[active]) {
         e.preventDefault();
         choose(found[active]);
-      } else if (parseRecipients(text).valid.length) {
+      } else if (parseRecipients(text, commas).valid.length) {
         if (e.key === 'Enter') e.preventDefault();
         commitText(text);
       }
-    } else if ((e.key === ';' || e.key === ',') && text.trim()) {
+    } else if ((e.key === ';' || (commas && e.key === ',')) && text.trim()) {
       e.preventDefault();
-      if (showList && found[active] && !parseRecipients(text).valid.length) choose(found[active]);
+      if (showList && found[active] && !parseRecipients(text, commas).valid.length) choose(found[active]);
       else commitText(text);
     } else if (e.key === 'Backspace' && !text && value.length) {
       onChange(value.slice(0, -1));
@@ -161,10 +173,12 @@ export function RecipientWell({ label, value, onChange, text, onText, extra, aut
   };
 
   return (
-    <div className={styles.row}>
-      <Button appearance="subtle" className={styles.label} onClick={() => input.current?.focus()} aria-label={label}>
-        {label}
-      </Button>
+    <div className={mergeClasses(styles.row, hideLabel && styles.bare)}>
+      {!hideLabel && (
+        <Button appearance="subtle" className={styles.label} onClick={() => input.current?.focus()} aria-label={label}>
+          {label}
+        </Button>
+      )}
       <div className={styles.well} role="group" aria-label={`${label} recipients`}>
         {value.length > 0 && (
           <TagGroup className={styles.tags} size="small" onDismiss={(_, d) => onChange(value.filter((v) => v.address !== d.value))} aria-label={`${label} recipients`}>
@@ -196,13 +210,13 @@ export function RecipientWell({ label, value, onChange, text, onText, extra, aut
           onPaste={onPaste}
           onBlur={() => {
             setTimeout(() => setOpen(false), 150);
-            if (text.trim() && parseRecipients(text).valid.length) commitText(text);
+            if (text.trim() && parseRecipients(text, commas).valid.length) commitText(text);
           }}
         />
       </div>
       {extra && <div className={styles.extra}>{extra}</div>}
       {showList && (
-        <ul id={listId} role="listbox" className={styles.list} aria-label="Suggested contacts">
+        <ul id={listId} role="listbox" className={mergeClasses(styles.list, hideLabel && styles.listBare)} aria-label="Suggested contacts">
           {found.map((p, i) => (
             <li
               key={p.id || personAddress(p)}
