@@ -17,8 +17,6 @@ use ex_pim::{Oof, OofState};
 const MAX_RECIPIENTS: usize = 50;
 /// `MailTipsConfiguration.MailTipsLargeAudienceCap`.
 const LARGE_AUDIENCE_CAP: u32 = 1000;
-/// `MailTipsLargeAudienceThreshold` of a new organization.
-const LARGE_AUDIENCE_THRESHOLD: u32 = 25;
 /// The size a mailbox accepts (the SMTP receive limit, `ex_smtp::Limits::default`), reported by
 /// `GetServiceConfiguration` from the organization's transport settings.
 const MAX_MESSAGE_SIZE: usize = 37_748_736;
@@ -64,6 +62,9 @@ fn tip_bit(name: &str) -> Option<u32> {
     })
 }
 
+/// `ErrorMailTipsDisabled` (`CoreResources.IDs.ErrorMailTipsDisabled`).
+const MAIL_TIPS_DISABLED: &str = "MailTips aren't available for your organization.";
+
 fn invalid_argument(text: &str) -> EwsError {
     EwsError::msg("ErrorInvalidArgument", text)
 }
@@ -78,7 +79,9 @@ enum Target {
     Group(ex_store::Group),
     /// A directory object of the organization without a mailbox (public folder).
     Other,
-    /// An address of another organization, or a mail contact.
+    /// A mail contact or mail user of the directory.
+    Contact(ex_directory::Target),
+    /// An address of another organization.
     External,
     /// An address of an accepted domain that no recipient has.
     Invalid,
@@ -89,10 +92,10 @@ fn target_of(ctx: &Ctx, snap: &Snapshot, address: &str) -> Target {
         Some(Recipient::Mailbox(a)) => Target::Mailbox(a),
         Some(Recipient::Group(g)) => Target::Group(g),
         Some(Recipient::PublicFolder { .. }) => Target::Other,
-        Some(Recipient::Contact { .. }) => Target::External,
+        Some(Recipient::Contact { id, .. }) => Target::Contact(ex_directory::Target::Contact(id)),
         None => {
             let domain = address.rsplit_once('@').map_or("", |(_, d)| d);
-            if ctx.state.config.domains.iter().any(|d| d.eq_ignore_ascii_case(domain)) { Target::Invalid } else { Target::External }
+            if ctx.state.accepted_domains().is_authoritative(domain) { Target::Invalid } else { Target::External }
         }
     }
 }
@@ -191,7 +194,7 @@ fn mail_tips_xml(xml: &str, outer: bool) -> String {
 
 /// One recipient's `MailTips` (`GetMailTips.PopulateMailTipsElement`: the tips in the order of the element, only
 /// those requested and available for the kind of recipient).
-async fn write_mail_tips(ctx: &Ctx, snap: &Snapshot, sender: SenderContext, rcpt: (&str, &str, &str), want: u32, o: &mut Out) {
+async fn write_mail_tips(ctx: &Ctx, snap: &Snapshot, sender: SenderContext, rcpt: (&str, &str, &str), want: u32, org: &ex_store::MailTipsOrg, o: &mut Out) {
     let (name, routing, address) = rcpt;
     let target = target_of(ctx, snap, address);
     o.start("m:MailTips", &[("xmlns:m", crate::xml::NS_M)]);
@@ -205,15 +208,18 @@ async fn write_mail_tips(ctx: &Ctx, snap: &Snapshot, sender: SenderContext, rcpt
     o.end("t:RecipientAddress");
     // Every tip a local query can answer is answered: nothing stays pending.
     o.el("t:PendingMailTips", "");
+    // A recipient found in the directory (a mail contact too) is "resolved" (`EvaluateResolved`); the others are `EvaluateNonResolved`.
     let internal = !matches!(target, Target::External);
+    let culture = request_culture(ctx).await;
     // The recorded lab answer: out of office, mailbox full and custom tip exist for mailboxes (and what is treated like one).
     let has_mailbox_tips = matches!(target, Target::Mailbox(_) | Target::Other);
     let mailbox = match &target {
         Target::Mailbox(a) => Some(a),
         _ => None,
     };
+    let sourced = org.mailbox_sourced_tips_enabled;
     if want & OUT_OF_OFFICE != 0 && has_mailbox_tips {
-        match mailbox {
+        match mailbox.filter(|_| sourced) {
             Some(a) => {
                 if let Ok(oof) = Oof::load(ctx.store(), a.id).await {
                     write_oof(o, &oof, Utc::now());
@@ -224,7 +230,7 @@ async fn write_mail_tips(ctx: &Ctx, snap: &Snapshot, sender: SenderContext, rcpt
     }
     if want & MAILBOX_FULL != 0 && has_mailbox_tips {
         // The used size reached ProhibitSendReceive.
-        let full = match mailbox {
+        let full = match mailbox.filter(|_| sourced) {
             Some(a) => match ctx.store().check_storage_shutoff(a.id).await {
                 Ok(()) => Some(false),
                 Err(ex_store::Error::QuotaExceeded(_)) => Some(true),
@@ -236,33 +242,49 @@ async fn write_mail_tips(ctx: &Ctx, snap: &Snapshot, sender: SenderContext, rcpt
             o.bool_el("t:MailboxFull", f);
         }
     }
-    if want & CUSTOM != 0 && has_mailbox_tips {
-        o.el("t:CustomMailTip", "");
+    let restricted = match &target {
+        Target::Group(g) => snap.check_group_delivery(g.id, sender).is_err(),
+        Target::Mailbox(a) => snap.check_mailbox_delivery(a.id, sender).is_err(),
+        _ => false,
+    };
+    if want & CUSTOM != 0 && !matches!(target, Target::External | Target::Invalid) {
+        let t = match &target {
+            Target::Mailbox(a) => snap.facts(ex_directory::Target::Account(a.id)),
+            Target::Group(g) => snap.facts(ex_directory::Target::Group(g.id)),
+            Target::Contact(t) => snap.facts(*t),
+            _ => None,
+        };
+        let tip = if restricted { None } else { t.and_then(|f| ex_directory::mailtip::custom_mail_tip(&f.attrs, &culture)) };
+        o.el("t:CustomMailTip", &tip.unwrap_or_default());
     }
     let (total, external) = match &target {
-        Target::Group(g) => {
+        Target::Group(g) if org.group_metrics_enabled => {
             let e = snap.expand_group(g.id);
             ((e.accounts.len() + e.contacts.len()) as u32, Some(e.contacts.len() as u32))
         }
-        _ => (1, None),
+        Target::Group(_) | Target::Mailbox(_) | Target::Other | Target::Invalid => (1, Some(0)),
+        // A mail contact or an address outside the organization is one external recipient.
+        Target::Contact(_) | Target::External => (1, Some(1)),
     };
     if want & TOTAL_COUNT != 0 {
         o.el("t:TotalMemberCount", &total.to_string());
     }
     if want & EXTERNAL_COUNT != 0
+        && org.external_recipients_tips_enabled
         && let Some(n) = external
     {
         o.el("t:ExternalMemberCount", &n.to_string());
     }
-    if want & MAX_SIZE != 0 && !matches!(target, Target::External | Target::Invalid) {
-        o.el("t:MaxMessageSize", &MAILBOX_MAX_MESSAGE_SIZE.to_string());
+    if want & MAX_SIZE != 0 && !matches!(target, Target::External | Target::Invalid) && !restricted {
+        // `RecipientData.MaxReceiveSize`: the mailbox's own comes first.
+        let own = match &target {
+            Target::Mailbox(a) => snap.mailbox_limits(a.id).max_receive,
+            _ => None,
+        };
+        o.el("t:MaxMessageSize", &own.unwrap_or(MAILBOX_MAX_MESSAGE_SIZE as u64).to_string());
     }
     if want & DELIVERY_RESTRICTED != 0 && internal {
-        // The group's delivery restrictions (accept / reject lists, require sender authentication).
-        let restricted = match &target {
-            Target::Group(g) => snap.check_group_delivery(g.id, sender).is_err(),
-            _ => false,
-        };
+        // The recipient's delivery restrictions (accept / reject lists, require sender authentication).
         o.bool_el("t:DeliveryRestricted", restricted);
     }
     if want & MODERATED != 0 && internal {
@@ -272,13 +294,24 @@ async fn write_mail_tips(ctx: &Ctx, snap: &Snapshot, sender: SenderContext, rcpt
         o.bool_el("t:InvalidRecipient", matches!(target, Target::Invalid));
     }
     if want & SCOPE != 0 {
-        o.el("t:Scope", &(if internal { SCOPE_INTERNAL } else { SCOPE_EXTERNAL }).to_string());
+        // By the domain of the address (an internal accepted domain), whatever the recipient is.
+        let domain = address.rsplit_once('@').map_or("", |(_, d)| d);
+        let internal_domain = ctx.state.accepted_domains().best_match(domain).is_some_and(|e| e.is_internal());
+        o.el("t:Scope", &(if internal_domain { SCOPE_INTERNAL } else { SCOPE_EXTERNAL }).to_string());
     }
     // Only for RequestVersion >= V2016_11_07 (`PopulateMailTipsElement`).
     if want & PREFER_ACCESSIBLE != 0 && ctx.ver >= Ver::V2016_11_07 && matches!(target, Target::Mailbox(_)) {
         o.bool_el("t:PreferAccessibleContent", false);
     }
     o.end("m:MailTips");
+}
+
+/// The culture the custom tip is chosen for: the `MailboxCulture` header, else the caller's culture, else the invariant one.
+async fn request_culture(ctx: &Ctx) -> String {
+    if let Some(c) = &ctx.culture {
+        return c.clone();
+    }
+    ctx.store().get_config(ctx.caller.id, "owa.culture").await.ok().flatten().and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default()
 }
 
 fn parse_mailbox(n: &Node) -> (String, String, String) {
@@ -300,16 +333,20 @@ pub async fn get_mail_tips(ctx: &Ctx, req: &Node) -> R<String> {
         if recipients.len() > MAX_RECIPIENTS {
             return Err(invalid_argument("There are too many recipients."));
         }
+        let org = ctx.store().mailtips_org().await.map_err(|e| EwsError::msg("ErrorInternalServerError", e.to_string()))?;
+        if !org.all_tips_enabled {
+            return Err(EwsError::msg("ErrorMailTipsDisabled", MAIL_TIPS_DISABLED));
+        }
         let snap = ctx.snapshot().await?;
         let sending_as = req.m("SendingAs").and_then(|s| s.t_text("EmailAddress")).unwrap_or_default();
         let account = snap.account_for_address(sending_as).or(Some(ctx.caller.id));
-        let sender = SenderContext { account, authenticated: true };
+        let sender = SenderContext { account, authenticated: true, ..Default::default() };
         let mut o = Out::new();
         o.start("m:ResponseMessages", &[]);
         for n in recipients {
             let (name, routing, address) = parse_mailbox(n);
             let mut tips = Out::new();
-            write_mail_tips(ctx, &snap, sender, (&name, &routing, &address), want, &mut tips).await;
+            write_mail_tips(ctx, &snap, sender, (&name, &routing, &address), want, &org, &mut tips).await;
             let tips = tips.finish();
             o.start("m:MailTipsResponseMessageType", &[("ResponseClass", "Success")]);
             o.el("m:MessageText", &mail_tips_xml(&tips, true));
@@ -338,11 +375,14 @@ struct Wanted {
 
 fn domains(o: &mut Out, ctx: &Ctx, only: Option<&str>) {
     o.start("t:InternalDomains", &[]);
-    for d in &ctx.state.config.domains {
-        if only.is_some_and(|x| !x.eq_ignore_ascii_case(d)) {
+    // The accepted domains of the organization that are internal (`AcceptedDomainEntry.IsInternal`, not ExternalRelay), the default first.
+    let set = ctx.state.accepted_domains();
+    for d in set.names() {
+        let Some(e) = set.best_match(&d).filter(|e| e.is_internal()) else { continue };
+        if only.is_some_and(|x| !x.eq_ignore_ascii_case(&d)) {
             continue;
         }
-        o.empty("t:Domain", &[("Name", d), ("IncludeSubdomains", "false")]);
+        o.empty("t:Domain", &[("Name", &d), ("IncludeSubdomains", if e.includes_subdomains() { "true" } else { "false" })]);
     }
     o.end("t:InternalDomains");
 }
@@ -431,11 +471,12 @@ pub async fn get_service_configuration(ctx: &Ctx, req: &Node) -> R<String> {
         }
         if want.mail_tips {
             o.start("m:MailTipsConfiguration", &[]);
-            o.bool_el("t:MailTipsEnabled", true);
+            let org = ctx.store().mailtips_org().await.map_err(|e| EwsError::msg("ErrorInternalServerError", e.to_string()))?;
+            o.bool_el("t:MailTipsEnabled", org.all_tips_enabled);
             o.el("t:MaxRecipientsPerGetMailTipsRequest", &MAX_RECIPIENTS.to_string());
             o.el("t:MaxMessageSize", &MAX_MESSAGE_SIZE.to_string());
-            o.el("t:LargeAudienceThreshold", &LARGE_AUDIENCE_THRESHOLD.to_string());
-            o.bool_el("t:ShowExternalRecipientCount", false);
+            o.el("t:LargeAudienceThreshold", &org.large_audience_threshold.to_string());
+            o.bool_el("t:ShowExternalRecipientCount", org.external_recipients_tips_enabled);
             domains(&mut o, ctx, None);
             if ctx.ver >= Ver::EXCHANGE2012 {
                 o.bool_el("t:PolicyTipsEnabled", false);

@@ -16,6 +16,10 @@ pub struct Forward {
     pub notes: Option<(String, bool)>,
     /// `Importance` of the forward (0 low, 1 normal, 2 high); `None` keeps the meeting's.
     pub importance: Option<u8>,
+    /// Subject of the forward when the forwarder wrote one (the draft of the compose form); else "FW: " and the meeting's.
+    pub subject: Option<String>,
+    /// `SendOnly`: no copy in Sent Items.
+    pub no_copy: bool,
 }
 
 /// Whether `mailbox` may forward `item`.
@@ -64,7 +68,7 @@ pub async fn forward_meeting(host: &dyn Host, me: &MailboxInfo, item: &CalendarI
     // The forward comes from the forwarder; the organizer stays the ORGANIZER of the calendar object.
     msg.from = me.address.clone();
     msg.to = to.clone();
-    msg.subject = format!("FW: {}", item.subject);
+    msg.subject = fw.subject.clone().filter(|s| !s.is_empty()).unwrap_or_else(|| format!("FW: {}", item.subject));
     // The forward's body is the notes ahead of the item's body, in the format of the notes.
     let original = item.body.clone().unwrap_or_default();
     let (text, html) = match &fw.notes {
@@ -83,7 +87,11 @@ pub async fn forward_meeting(host: &dyn Host, me: &MailboxInfo, item: &CalendarI
     let raw = meeting::with_importance(raw, fw.importance);
     let raw = meeting::with_attachments(raw, &item.attachments.iter().map(meeting::Attachment::from_pim).collect::<Vec<_>>());
     host.send(me.id, raw.clone(), to).await.map_err(Error::Send)?;
-    meeting::save_sent_copy(host.store(), me.id, &raw, &msg).await?;
+    if fw.no_copy {
+        meeting::keep_unsaved(host.store(), me.id, &raw, &msg).await;
+    } else {
+        meeting::save_sent_copy(host.store(), me.id, &raw, &msg).await?;
+    }
     notify_organizer(host, me, item, &fw.forwardees, now).await
 }
 

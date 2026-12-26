@@ -33,6 +33,7 @@ tracing = "0.1.44"
 x509-parser = "0.18"
 
 [dev-dependencies]
+chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
 rcgen = "0.14.11"
 tempfile = "3.27.0"
 tokio = { version = "1.54.1", features = ["full"] }

@@ -2,7 +2,7 @@
 
 use crate::{antispam::junk, dsn::{self, DsnRcpt, Envelope, Kind, RcptDsn, Report}, mime, queue};
 use ex_http::AppState;
-use ex_directory::{SendPermission, SenderContext};
+use ex_directory::{SendPermission, SenderContext, RestrictionSender};
 pub use ex_directory::transport::remotedomain::MsgType;
 use ex_store::{Account, Flags, FolderRole};
 use std::{collections::BTreeMap, net::IpAddr};
@@ -98,6 +98,29 @@ pub struct Forwarding {
     pub msg_type: Option<MsgType>,
     /// The stamps of a message the Mailbox Rules Agent generated (see [`crate::agent_loop`]).
     pub agent: crate::agent_loop::AgentStamp,
+    /// The voting properties of a reply a MAPI client submitted (see [`Vote`]); only the arbitration branch reads them.
+    pub vote: Option<Vote>,
+    /// The journal agent's memory of the message ([`crate::journal`]).
+    pub journal: crate::journal::State,
+    /// The message is one an inbox rule generated (tracking: `RECEIVE` of source `MAILBOXRULE` instead of `SUBMIT`).
+    pub rule: Option<InboxRule>,
+}
+
+/// What the message tracking row of a rule-generated message says about the rule.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InboxRule {
+    pub id: i64,
+    pub forward_rule: Option<String>,
+    pub original_message_id: String,
+}
+
+/// `PidLidVerbResponse` and `PidTagReportTag` of a message submitted through MAPI.
+// exmail submits and delivers in one
+// process: the properties travel next to the MIME instead of in a TNEF part (a store property never leaves the server).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Vote {
+    pub response: String,
+    pub report_tag: Vec<u8>,
 }
 
 impl Inbound {
@@ -290,7 +313,7 @@ fn field_is(f: &[u8], name: &str) -> bool {
 /// `X-MS-Exchange-Organization-Recipient-P2-Type` of a copy the resolver forwarded (see `deliver`).
 pub fn stamp(state: &AppState, inb: &Inbound, sender: &str, raw: &[u8], local: bool, net_id: &str, p2: Option<&str>) -> Vec<u8> {
     if inb.system {
-        return stamp_system(state, inb, raw, local, net_id, p2);
+        return stamp_system(state, inb, sender, raw, local, net_id, p2);
     }
     let raw = header_firewall(raw);
     let (end, _) = mime::header_block(&raw);
@@ -417,7 +440,7 @@ pub fn stamp(state: &AppState, inb: &Inbound, sender: &str, raw: &[u8], local: b
 /// organization headers ahead of the report's own last header, `MIME-Version`: AuthSource, AuthAs Internal,
 /// AuthMechanism 05, Network-Message-Id, `Return-Path: <>`, the latency and BccFoldering stamps (lab capture
 /// analysis/live/dsn-lab.txt, the stored "Delivered:" report). The queued copy gets no hop: no receive connector took it.
-fn stamp_system(state: &AppState, inb: &Inbound, raw: &[u8], local: bool, net_id: &str, p2: Option<&str>) -> Vec<u8> {
+fn stamp_system(state: &AppState, inb: &Inbound, sender: &str, raw: &[u8], local: bool, net_id: &str, p2: Option<&str>) -> Vec<u8> {
     let (end, _) = mime::header_block(raw);
     let (head, rest) = raw.split_at(end);
     let fields: Vec<&[u8]> = split_fields(head).into_iter().filter(|f| !(local && field_is(f, "return-path"))).collect();
@@ -433,7 +456,12 @@ fn stamp_system(state: &AppState, inb: &Inbound, raw: &[u8], local: bool, net_id
             tail.push_str(&format!("X-MS-Exchange-Organization-Recipient-P2-Type: {p2}\r\n"));
         }
         tail.push_str(&loop_lines);
-        tail.push_str("Return-Path: <>\r\n");
+        // A journal report is sent from the JournalingReportNdrTo address (lab: `Return-Path: <address>`, no angle brackets).
+        if inb.forwarding.journal.report && !sender.is_empty() {
+            tail.push_str(&format!("Return-Path: {sender}\r\n"));
+        } else {
+            tail.push_str("Return-Path: <>\r\n");
+        }
         if let Some(t) = inb.arrived {
             tail.push_str(&format!("X-MS-Exchange-Transport-EndToEndLatency: {}\r\n", timespan(t.elapsed())));
         }
@@ -609,8 +637,37 @@ pub async fn deliver(
     rcpts: &[Rcpt],
     raw: &[u8],
 ) -> anyhow::Result<()> {
-    let ids = crate::track::current(raw);
+    let mut ids = crate::track::current(raw);
+    // A copy resubmitted outside its session (a moderator's release) keeps the direction of its submission.
+    ids.originating |= inb.auth_as.is_some() || inb.store_submit || inb.system;
     let snap = crate::route::directory(state).snapshot().await?;
+    // Mail to the arbitration mailbox is a moderator's
+    // decision (only from internal, authenticated senders); it is consumed here, never stored.
+    if rcpts.iter().any(|r| crate::moderation::is_arbitration(state, &r.addr)) {
+        let (arb, rest): (Vec<&Rcpt>, Vec<&Rcpt>) = rcpts.iter().partition(|r| crate::moderation::is_arbitration(state, &r.addr));
+        // `MultilevelAuth.IsInternalMail`: a mailbox's own submission, or the transport's own report.
+        let internal = inb.auth_as.is_some() && (sender_account.is_some() || inb.system);
+        let incoming = crate::moderation::Incoming { vote: inb.forwarding.vote.as_ref(), msg_type: inb.forwarding.msg_type };
+        if let crate::moderation::Verdict::Refused(response) = crate::moderation::decision(state, &snap, sender, internal, &incoming, raw).await {
+            let failed: Vec<(String, String)> = arb.iter().map(|r| (r.addr.clone(), response.to_owned())).collect();
+            queue::send_failure_ndr(state, sender, sender_account, &failed, raw, &inb.dsn, &[]).await;
+        }
+        if rest.is_empty() {
+            return Ok(());
+        }
+        let rest: Vec<Rcpt> = rest.into_iter().cloned().collect();
+        return Box::pin(deliver(state, inb, sender, sender_account, &rest, raw)).await;
+    }
+    let journal_inb;
+    let (mut inb, mut sender, mut sender_account) = (inb, sender, sender_account);
+    if let Some((next, null_sender)) = crate::journal::submitted(state, inb, sender, rcpts, raw).await {
+        journal_inb = next;
+        inb = &journal_inb;
+        if null_sender {
+            sender = "";
+            sender_account = None;
+        }
+    }
     if let Some(plan) = crate::transport_rules::run(state, inb, sender, sender_account, rcpts, raw, &snap).await {
         for (copy_rcpts, copy_raw, stamps) in plan.copies {
             let mut copy = inb.clone();
@@ -620,9 +677,11 @@ pub async fn deliver(
         }
         return Ok(());
     }
+    let authenticated = inb.auth_as.is_some();
     let ctx = SenderContext {
         account: if sender.is_empty() { None } else { snap.account_for_address(sender) },
-        authenticated: inb.auth_as.is_some(),
+        authenticated,
+        check: restriction_sender(state, &snap, inb, authenticated, raw).await,
     };
     let addrs: Vec<&str> = rcpts.iter().map(|r| r.addr.as_str()).collect();
     let mut cat = snap.categorize_with(ctx, &addrs, &inb.forwarding.state);
@@ -635,6 +694,34 @@ pub async fn deliver(
         cat.delivery.accounts.clear();
         cat.delivery.folders.clear();
         cat.redirects.clear();
+    }
+    // A moderated recipient is held; the moderators get the request
+    // (`250 2.1.5 Resolver.MT.StartModeration`, no report), or the recipient fails.
+    let mut moderation_failed: Vec<(String, String)> = vec![];
+    for m in &cat.moderated {
+        if let Err(response) = crate::moderation::start(state, &snap, m, sender, raw).await {
+            // A loop fails the recipient with DsnRequested Never.
+            if response == crate::moderation::LOOP {
+                tracing::info!(recipient = %m.address, "moderation loop: recipient failed without a report");
+                continue;
+            }
+            moderation_failed.push((m.address.clone(), response.to_owned()));
+        }
+    }
+    // Message tracking: the resolver's rows.
+    for (&account, used) in &cat.emails {
+        if let Some(primary) = snap.account(account).map(|a| a.address.clone()).filter(|p| !p.eq_ignore_ascii_case(used) && rcpts.iter().any(|r| r.addr.eq_ignore_ascii_case(used))) {
+            crate::track::related(state, "RESOLVE", &ids, raw, sender, used, &[primary], "");
+        }
+    }
+    for (group, members) in &cat.expansions {
+        crate::track::related(state, "EXPAND", &ids, raw, sender, group, members, "250 2.1.5 RESOLVER.GRP.Expanded; distribution list expanded");
+    }
+    for rd in &cat.redirects {
+        crate::track::related(state, "REDIRECT", &ids, raw, sender, &rd.original, std::slice::from_ref(&rd.target), "");
+        if rd.deliver_and_forward {
+            crate::track::related(state, "REDIRECT", &ids, raw, sender, &rd.original, std::slice::from_ref(&rd.original), "");
+        }
     }
     // One Network-Message-Id for every copy of this message, the forwarded ones included (lab capture).
     let net_id = inb.forwarding.network_message_id.clone().unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
@@ -655,10 +742,34 @@ pub async fn deliver(
         }
     }
     let redirects = redirection_agent(&snap, &cat, inb, raw, rcpts);
-    // Organization limits the categorizer enforces on the whole message; every recipient is refused with one report.
-    if !sender.is_empty() && let Some(reason) = Box::pin(organization_limit(state, rcpts.len(), raw.len())).await {
+    // Size and recipient limits (the categorizer's). A limit on the whole message refuses every recipient with one report.
+    // The sender's size limit is asked of every message but journal reports and the transport's own, the null reverse
+    // path included; the others of a message with a sender only.
+    let sized = !inb.system && !inb.forwarding.journal.skip_limits();
+    let limited = !sender.is_empty() && !inb.forwarding.journal.skip_limits();
+    let own = ctx.account.map(|id| snap.mailbox_limits(id)).unwrap_or_default();
+    // A recipient mailbox with its own `MaxReceiveSize` is judged by it, the others by the organization's.
+    let own_receive = cat.delivery.accounts.iter().any(|&id| snap.mailbox_limits(id).max_receive.is_some());
+    let checks = Checks { recipients: limited.then_some(rcpts.len()), sender: sized, receive: limited && !own_receive };
+    if let Some(reason) = Box::pin(message_limit(state, own, authenticated, raw.len(), checks)).await {
         Box::pin(refuse_all(state, inb, sender, sender_account, rcpts, raw, reason, &req)).await;
         return Ok(());
+    }
+    let mut too_large: Vec<(String, String)> = vec![];
+    if limited && own_receive {
+        let org = ex_directory::transport::config::load(&state.store).await?.max_receive_size;
+        let over = |max: Option<u64>| max.is_some_and(|max| (raw.len() as u64).div_ceil(1024) > max / 1024);
+        cat.delivery.accounts.retain(|&id| {
+            let refused = over(snap.mailbox_limits(id).max_receive.or(org));
+            if refused {
+                too_large.push((snap.account(id).map(|a| a.address.clone()).unwrap_or_default(), format!("550 {RECIPIENT_TOO_LARGE}")));
+            }
+            !refused
+        });
+        // Recipients outside the organization and public folders have no limit of their own.
+        if over(org) {
+            too_large.extend(cat.delivery.external.drain(..).map(|a| (a, format!("550 {RECIPIENT_TOO_LARGE}"))));
+        }
     }
     let mut failed_accounts: Vec<i64> = vec![];
     let mut failed: Vec<(String, String)> = cat
@@ -671,6 +782,8 @@ pub async fn deliver(
         .collect();
     // Recipients the anti-spam agents refused one by one are reported with the rest.
     failed.extend(inb.refused.iter().cloned());
+    failed.extend(moderation_failed);
+    failed.extend(too_large);
     let mut remote: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut add_remote = |a: &str| {
         let list = remote.entry(domain_of(a).to_ascii_lowercase()).or_default();
@@ -702,7 +815,7 @@ pub async fn deliver(
         add_remote(a);
     }
     for a in &cat.unresolved {
-        if state.config.domains.iter().any(|d| d.eq_ignore_ascii_case(domain_of(a))) {
+        if state.accepted_domains().is_authoritative(domain_of(a)) {
             failed.push((a.clone(), format!("{} {}", crate::route::NOT_FOUND.0, crate::route::NOT_FOUND.1)));
         } else if let Some(reason) = block(a) {
             dropped.push((a, reason));
@@ -712,6 +825,31 @@ pub async fn deliver(
     }
     for (a, reason) in &dropped {
         tracing::info!(recipient = %a, reason, "message to an external recipient dropped by the remote domain");
+    }
+    // The recipients that go on are journaled.
+    {
+        let mut routed: Vec<crate::journal::Routed> = vec![];
+        let hist = |id: i64| cat.histories.get(&id).and_then(|h| h.first()).map(|r| (r.kind, r.address.clone()));
+        for &id in &cat.delivery.accounts {
+            if let Some(a) = snap.account(id) {
+                routed.push(crate::journal::Routed { addr: cat.emails.get(&id).cloned().unwrap_or_else(|| a.address.clone()), history: hist(id) });
+            }
+        }
+        let skip: Vec<&str> = dropped.iter().map(|(a, _)| *a).collect();
+        for a in cat.delivery.external.iter().chain(cat.unresolved.iter().filter(|a| !state.accepted_domains().is_authoritative(domain_of(a)))) {
+            if !skip.contains(&a.as_str()) {
+                routed.push(crate::journal::Routed { addr: a.clone(), history: None });
+            }
+        }
+        for r in rcpts {
+            if matches!(snap.resolve(&r.addr), Some(ex_directory::Recipient::PublicFolder { .. })) {
+                routed.push(crate::journal::Routed { addr: r.addr.clone(), history: None });
+            }
+        }
+        if !routed.is_empty() && inb.forwarding.journal.original.is_some() {
+            let original = stamp(state, inb, sender, raw, false, &net_id, None);
+            crate::journal::report(state, inb, &snap, sender, raw, &original, &routed).await;
+        }
     }
     // Queue remote mail first: it is the durable step; a retried SMTP transaction can then at worst
     // duplicate a local copy, never lose a remote one.
@@ -729,6 +867,7 @@ pub async fn deliver(
         // The store driver's Junk E-mail rule (`JunkEmailRule`): SCL, sender and recipients against the mailbox's lists.
         let (scl, junk_sender, p2) = (junk::scl_of(&copy), junk::sender_of(raw, sender), junk::p2_recipients(raw));
         let threshold = state.config.antispam.scl_junk_threshold;
+        let multiple_from = mime::multiple_from_without_sender(raw);
         for &id in &locals {
             // The copy of a recipient the resolver forwarded carries the recipient type of the mailbox it came from.
             let copy = match recipient_p2_type(&cat, id, raw) {
@@ -740,6 +879,11 @@ pub async fn deliver(
                 }
                 None => copy.clone(),
             };
+            if multiple_from {
+                failed_accounts.push(id);
+                failed.push((state.store.account(id).await.map(|a| a.primary_address).unwrap_or_default(), crate::route::MULTIPLE_FROM.to_owned()));
+                continue;
+            }
             // The store driver maps the exception to a permanent 5.2.2 (MailboxTransportExceptionMapping).
             if matches!(state.store.check_deliver_quota(id, delivery_kind(&copy)).await, Err(ex_store::Error::QuotaExceeded(_))) {
                 let addr = state.store.account(id).await.map(|a| a.primary_address).unwrap_or_default();
@@ -753,7 +897,8 @@ pub async fn deliver(
                 if deliver_to(state, id, FolderRole::JunkEmail, &copy).await.is_err() {
                     deliver_inbox(state, id, &copy).await?;
                 }
-                crate::track::delivered(state, &ids, raw, sender, id).await;
+                let junk_folder = state.store.folder_by_role(id, FolderRole::JunkEmail).await.ok().map(|f| f.id);
+                crate::track::delivered(state, &ids, raw, sender, id, junk_folder).await;
                 continue;
             }
             // The Inbox rules of the mailbox. choose the folder and what else happens.
@@ -769,7 +914,7 @@ pub async fn deliver(
                 continue;
             }
             if plan.dropped {
-                crate::track::delivered(state, &ids, raw, sender, id).await;
+                crate::track::delivered(state, &ids, raw, sender, id, None).await;
                 Box::pin(crate::inbox_rules::execute(state, &account, sender, &copy, &plan, &inb.forwarding.agent.chain)).await;
                 continue;
             }
@@ -777,7 +922,7 @@ pub async fn deliver(
             // always move, always categorize) overrides where the message is stored (`ShouldSkipMoveRule`).
             apply_conversation_action(state, id, &mut plan).await;
             let item = deliver_planned(state, id, &plan).await?;
-            crate::track::delivered(state, &ids, raw, sender, id).await;
+            crate::track::delivered(state, &ids, raw, sender, id, Some(plan.folder)).await;
             Box::pin(crate::inbox_rules::execute(state, &account, sender, &copy, &plan, &inb.forwarding.agent.chain)).await;
             // Calendar Attendant for meeting messages; Resource Booking Attendant for room and equipment mailboxes
             // (The store driver's MeetingMessageProcessing and the Resource Booking Assistant).
@@ -788,9 +933,28 @@ pub async fn deliver(
             }
         }
         // Mail-enabled public folders: the sender's permission was checked when the recipients were resolved.
-        if let Some(public) = snap.public_account_id() {
+        if multiple_from {
+            // A mail-enabled public folder is delivered to by the same service.
+            failed.extend(rcpts.iter().filter(|r| matches!(snap.resolve(&r.addr), Some(ex_directory::Recipient::PublicFolder { .. }))).map(|r| (r.addr.clone(), crate::route::MULTIPLE_FROM.to_owned())));
+        } else if let Some(public) = snap.public_account_id() {
             for &folder in &cat.delivery.folders {
-                state.store.append_message(public, folder, &copy, Flags::default(), &[], None).await?;
+                match state.store.append_message(public, folder, &copy, Flags::default(), &[], None).await {
+                    Err(ex_store::Error::QuotaExceeded(kind)) => {
+                        let (code, text) = if kind == ex_store::QuotaKind::PublicFolderItemSize {
+                            ("5.2.0", "STOREDRV.Deliver.Exception:MessageSubmissionExceededException; Failed to process message due to a permanent exception with message The message exceeds the maximum size of the public folder")
+                        } else {
+                            ("5.2.2", "mailbox full; STOREDRV.Deliver.Exception:QuotaExceededException.MapiExceptionQuotaExceeded; Failed to process message due to a permanent exception with message The public folder is over its quota")
+                        };
+                        for r in rcpts {
+                            if matches!(snap.resolve(&r.addr), Some(ex_directory::Recipient::PublicFolder { folder_id, .. }) if folder_id == folder) {
+                                failed.push((r.addr.clone(), format!("{code} {text}")));
+                            }
+                        }
+                    }
+                    other => {
+                        other?;
+                    }
+                }
             }
         }
     }
@@ -802,7 +966,7 @@ pub async fn deliver(
         cat.redirects.iter().any(|rd| !rd.deliver_and_forward && rd.original.eq_ignore_ascii_case(addr))
             || redirects.iter().any(|rd| rd.email.eq_ignore_ascii_case(addr))
     };
-    let mut wanted: Vec<Rcpt> = rcpts.iter().filter(|r| !forwarded_away(&r.addr)).cloned().collect();
+    let mut wanted: Vec<Rcpt> = rcpts.iter().filter(|r| !forwarded_away(&r.addr) && !cat.moderated.iter().any(|m| m.address.eq_ignore_ascii_case(&r.addr))).cloned().collect();
     for rd in &cat.redirects {
         if !forwarded_away(&rd.target) && let Some(d) = request_for(&req, &rd.target) {
             wanted.push(Rcpt { addr: rd.target.clone(), dsn: d.clone() });
@@ -838,12 +1002,14 @@ pub async fn deliver(
         let mut forwarding = inb.forwarding.clone();
         forwarding.loop_addresses.push(rd.email.clone());
         forwarding.auto_forwarded = true;
+        forwarding.journal.done = forwarding.journal.original.is_some();
         forwarding.network_message_id = Some(net_id.clone());
         // Lab T7: Exchange's resolver forwards the kept mailbox again on the resubmitted copy and the store driver
         // drops the second copy (DUPLICATEDELIVER); marking the copy handled gives the same single copy here.
         forwarding.state = ex_directory::MessageState {
             history: cat.histories.get(&rd.account).cloned().unwrap_or_default(),
             redirect_handled: inb.forwarding.state.redirect_handled || cat.redirect_handled.contains(&rd.account),
+            approved: inb.forwarding.state.approved.clone(),
         };
         let (mut next_sender, mut next_account) = (sender.to_owned(), sender_account);
         if rewrites_sender(state, &forwarding, raw, &rd.target) {
@@ -855,6 +1021,10 @@ pub async fn deliver(
             forwarding.resent_from = Some(rd.email.clone());
         }
         let next = Inbound { refused: vec![], forwarding, ..inb.clone() };
+        crate::track::related(state, "REDIRECT", &ids, raw, sender, &rd.email, std::slice::from_ref(&rd.target), "");
+        if rd.deliver_and_forward {
+            crate::track::related(state, "REDIRECT", &ids, raw, sender, &rd.email, std::slice::from_ref(&rd.email), "");
+        }
         let mut to = vec![Rcpt::new(&rd.target)];
         if rd.deliver_and_forward {
             to.push(Rcpt::new(&rd.email));
@@ -928,7 +1098,7 @@ fn redirection_agent(
 /// the organization, when the purported responsible address (RFC 4407: Resent-Sender, Resent-From, Sender, From) is
 /// not one of ours.
 fn rewrites_sender(state: &AppState, forwarding: &Forwarding, raw: &[u8], target: &str) -> bool {
-    let ours = |a: &str| state.config.domains.iter().any(|d| d.eq_ignore_ascii_case(domain_of(a)));
+    let ours = |a: &str| state.accepted_domains().is_internal(domain_of(a));
     if ours(target) {
         return false;
     }
@@ -971,23 +1141,65 @@ async fn refuse_all(state: &AppState, inb: &Inbound, sender: &str, sender_accoun
     queue::send_failure_ndr(state, sender, sender_account, &failed, raw, &inb.dsn, req).await;
 }
 
-/// `TransportConfig.MaxRecipientEnvelopeLimit` and `MaxReceiveSize` against a message: `"<enhanced> <text>"` of the
-/// refusal. The categorizer checks them after the message was accepted, so the sender gets a report, not an SMTP reply.
-async fn organization_limit(state: &AppState, recipients: usize, size: usize) -> Option<&'static str> {
+/// Whom the delivery restrictions of the recipients judge: the P2 sender (`Sender`, else `From`), looked up by any of its
+/// addresses. A journal report is exempt, and so is an authenticated message of the Exchange recipient or of a postmaster
+/// address (`ResolverTenantConfiguration.GetPrivilegedSenders`).
+async fn restriction_sender(state: &AppState, snap: &ex_directory::Snapshot, inb: &Inbound, authenticated: bool, raw: &[u8]) -> RestrictionSender {
+    if inb.forwarding.journal.report {
+        return RestrictionSender::Exempt;
+    }
+    let Some(from) = crate::autoreply::message_sender(raw) else {
+        return RestrictionSender::Resolved(None);
+    };
+    if authenticated {
+        let (local, domain) = (from.split('@').next().unwrap_or_default(), domain_of(&from));
+        let ours = state.accepted_domains().is_internal(domain);
+        let postmaster = local.eq_ignore_ascii_case("postmaster") && state.default_domain().is_some_and(|d| d.eq_ignore_ascii_case(domain));
+        let external = match ex_directory::transport::config::load(&state.store).await {
+            Ok(c) => c.external_postmaster_address.is_some_and(|a| a.eq_ignore_ascii_case(&from)),
+            Err(_) => false,
+        };
+        if postmaster || external || (ours && local.eq_ignore_ascii_case(crate::dsn::SYSTEM_MAILBOX)) {
+            return RestrictionSender::Exempt;
+        }
+    }
+    RestrictionSender::Resolved(snap.recipient_of(&from))
+}
+
+const RECIPIENT_TOO_LARGE: &str = "5.2.3 RESOLVER.RST.RecipSizeLimit; message too large for this recipient";
+
+/// Which of the limits on a whole message apply.
+struct Checks {
+    /// The number of recipients of the envelope.
+    recipients: Option<usize>,
+    sender: bool,
+    receive: bool,
+}
+
+/// The limits on a whole message: `"<enhanced> <text>"` of the refusal. The categorizer checks them after the message
+/// was accepted, so the sender gets a report, not an SMTP reply.
+/// Sizes are rounded up to KB against the limit in KB.
+async fn message_limit(state: &AppState, sender: ex_directory::mailboxlimits::MailboxLimits, authenticated: bool, size: usize, checks: Checks) -> Option<&'static str> {
     let c = match ex_directory::transport::config::load(&state.store).await {
         Ok(c) => c,
         Err(e) => {
             tracing::warn!(error = %e, "transport config unreadable, no organization limits");
-            return None;
+            ex_directory::transport::config::TransportConfig { max_recipient_envelope_limit: None, max_receive_size: None, max_send_size: None, ..Default::default() }
         }
     };
-    if c.max_recipient_envelope_limit.is_some_and(|m| recipients as u64 > u64::from(m)) {
+    if checks.recipients.is_some_and(|n| sender.recipients.or(c.max_recipient_envelope_limit).is_some_and(|m| n as u64 > u64::from(m))) {
         return Some("5.5.3 RESOLVER.ADR.RecipLimit; too many recipients");
     }
-    if let Some(max) = c.max_receive_size
-        && (size as u64).div_ceil(1024) > max / 1024
-    {
-        return Some("5.2.3 RESOLVER.RST.RecipSizeLimit; message too large for this recipient");
+    let over = |max: Option<u64>| max.is_some_and(|max| (size as u64).div_ceil(1024) > max / 1024);
+    if checks.sender {
+        match sender.max_send.filter(|_| authenticated) {
+            Some(own) if over(Some(own)) => return Some("5.2.11 RESOLVER.RST.SendSizeLimit.Sender; message too large for this sender"),
+            None if over(c.max_send_size) => return Some("5.2.12 RESOLVER.RST.SendSizeLimit.Org; message too large for this organization"),
+            _ => {}
+        }
+    }
+    if checks.receive && over(c.max_receive_size) {
+        return Some(RECIPIENT_TOO_LARGE);
     }
     None
 }
@@ -1124,10 +1336,14 @@ pub async fn submit_with_history(
     rule_history: Vec<u8>,
     forwarding: Forwarding,
 ) -> Result<Vec<u8>, SubmitError> {
-    let max_send = match ex_directory::transport::config::load(&state.store).await {
-        Ok(c) => c.max_send_size.map_or(usize::MAX, |n| usize::try_from(n).unwrap_or(usize::MAX)),
-        Err(_) => usize::MAX,
+    // The submission limit is the mailbox's `MaxSendSize`, else `TransportConfig.MaxSendSize` (10 MB unless
+    // changed): `Directory.cs` of the managed store, `DeliveryRestriction.CheckSenderSizeRestriction`.
+    let own = crate::route::directory(state).snapshot().await.map_err(|e| SubmitError::Temporary(e.to_string()))?.mailbox_limits(account.id).max_send;
+    let max_send = match own {
+        Some(n) => Some(n),
+        None => ex_directory::transport::config::load(&state.store).await.ok().and_then(|c| c.max_send_size),
     };
+    let max_send = max_send.map_or(usize::MAX, |n| usize::try_from(n).unwrap_or(usize::MAX));
     if raw.len() > crate::Limits::default().max_message_size.min(max_send) {
         return Err(SubmitError::MessageTooLarge);
     }
@@ -1135,11 +1351,17 @@ pub async fn submit_with_history(
     if !String::from_utf8_lossy(&raw[..head_end]).lines().next().is_some_and(|l| l.contains(':') && !l.starts_with([' ', '\t'])) {
         return Err(SubmitError::InvalidMessage("no header block".into()));
     }
+    // The one From of the message: what the client's From header names; with no From header, its Sender header;
+    // else the account. The client's Sender header is not carried: the store writes its own or none.
+    // Lab (2026-12-24, EWS CreateItem with MimeContent): a Sender naming another user is dropped;
+    // alone, without a From, it is refused (ErrorSendAsDenied); of two From headers the last is taken; of two
+    // addresses in one From the first.
+    let originator = match crate::outbound::originators(raw) {
+        (Some(from), _) => from,
+        (None, sender) if mime::header_value(raw, "from").is_none() => sender.unwrap_or_else(|| (Some(account.display_name.clone()), account.primary_address.clone())),
+        _ => return Err(SubmitError::InvalidMessage("no valid From address".into())),
+    };
     let mut add = String::new();
-    if mime::header_value(raw, "from").is_none() {
-        let name = account.display_name.replace(['"', '\\', '\r', '\n'], "");
-        add.push_str(&format!("From: \"{name}\" <{}>\r\n", account.primary_address));
-    }
     if mime::header_value(raw, "date").is_none() {
         add.push_str(&format!("Date: {}\r\n", rfc2822_now()));
     }
@@ -1147,41 +1369,30 @@ pub async fn submit_with_history(
         // The store names a submitted item `<32 hex digits@domain of the sender>`.
         add.push_str(&format!("Message-ID: <{}@{}>\r\n", uuid::Uuid::new_v4().simple(), domain_of(&account.primary_address)));
     }
-    let full: Vec<u8> = if add.is_empty() { raw.to_vec() } else { [add.as_bytes(), raw].concat() };
-    let raw = full.as_slice();
-
-    let from = mime::header_value(raw, "from").map(|v| mime::addresses_in(&v)).unwrap_or_default();
-    if from.is_empty() {
-        return Err(SubmitError::InvalidMessage("no valid From address".into()));
-    }
+    let mut full = crate::outbound::with_originator(&[add.as_bytes(), raw].concat(), &originator);
+    let from = originator.1;
     // Who may be the From, as the store decides at submit time: an own address, SendAs (From unchanged) or, failing
     // that, SendOnBehalf (the Sender header names the submitting user).
     let snap = crate::route::directory(state).snapshot().await.map_err(|e| SubmitError::Temporary(e.to_string()))?;
     let mut on_behalf = false;
     let mut represented: Vec<(i64, bool)> = Vec::new();
-    for f in &from {
-        match snap.send_permission(account.id, f) {
-            SendPermission::Own => {}
-            SendPermission::SendAs => represented.extend(snap.account_for_address(f).map(|a| (a, false))),
-            SendPermission::SendOnBehalf => {
-                on_behalf = true;
-                represented.extend(snap.account_for_address(f).map(|a| (a, true)));
-            }
-            SendPermission::Denied => return Err(SubmitError::SendAsDenied),
+    match snap.send_permission(account.id, &from) {
+        SendPermission::Own => {}
+        SendPermission::SendAs => represented.extend(snap.account_for_address(&from).map(|a| (a, false))),
+        SendPermission::SendOnBehalf => {
+            on_behalf = true;
+            represented.extend(snap.account_for_address(&from).map(|a| (a, true)));
         }
+        SendPermission::Denied => return Err(SubmitError::SendAsDenied),
     }
-    let full: Vec<u8> = if on_behalf {
+    if on_behalf {
         let name = account.display_name.replace(['"', '\\', '\r', '\n'], "");
         let sender_header = format!("Sender: \"{name}\" <{}>\r\n", account.primary_address);
-        let mut v = sender_header.into_bytes();
-        v.extend_from_slice(&mime::remove_header(&full, "sender"));
-        v
-    } else {
-        full
-    };
+        full.splice(0..0, sender_header.into_bytes());
+    }
     let raw = full.as_slice();
     // The envelope sender: the represented mailbox for SendAs, the user for SendOnBehalf.
-    let sender = if on_behalf { account.primary_address.clone() } else { from[0].clone() };
+    let sender = if on_behalf { account.primary_address.clone() } else { from.clone() };
     let mut addrs: Vec<String> = recipients.iter().map(|r| r.trim().to_owned()).filter(|r| !r.is_empty()).collect();
     if addrs.is_empty() {
         for h in ["to", "cc", "bcc"] {
@@ -1231,6 +1442,7 @@ pub async fn submit_with_history(
         crate::outbound::render(raw, &ctx)
     };
     let cleaned = mime::remove_header(&copy, "bcc");
+    let rule = forwarding.rule.clone();
     let inb = Inbound {
         helo: state.config.hostname.clone(),
         peer: Some(IpAddr::from([127, 0, 0, 1])),
@@ -1250,15 +1462,38 @@ pub async fn submit_with_history(
         forwarding,
     };
     // Message tracking: a mailbox client submitted the message.
-    let ids = crate::track::Ids::of(raw);
+    // The store driver hands the message to the transport over SMTP, which logs its `RECEIVE` under the new mail
+    // item's id; the `SUBMIT` row has none.
+    // A rule's message has no `SUBMIT`: the delivery service that generated it logs `RECEIVE` (source `MAILBOXRULE`).
+    let ids = crate::track::Ids { originating: true, ..crate::track::Ids::next() };
+    if let Some(rule) = &rule {
+        let rcpts: Vec<String> = rcpts.iter().map(|r| r.addr.clone()).collect();
+        crate::track::mailbox_rule(state, &ids, &cleaned, &copy, &sender, &rcpts, rule);
+    }
     {
-        let mut e = crate::track::base(state, "SUBMIT", "STOREDRIVER", &ids, &cleaned);
-        e.sender = sender.clone();
-        e.return_path = sender.clone();
-        e.recipients = rcpts.iter().map(|r| r.addr.clone()).collect();
-        e.recipient_count = Some(e.recipients.len() as i64);
-        e.directionality = "Originating".into();
-        crate::track::log(state).record(&e);
+        let mut r = crate::track::base(state, "RECEIVE", "SMTP", &ids, &cleaned);
+        r.client_hostname = state.config.hostname.clone();
+        r.sender = crate::track::p2_sender(&cleaned);
+        r.return_path = sender.clone();
+        r.recipients = rcpts.iter().map(|r| r.addr.clone()).collect();
+        r.recipient_count = Some(r.recipients.len() as i64);
+        r.directionality = "Originating".into();
+        crate::track::log(state).record(&r);
+        if rule.is_none() {
+            let mut e = crate::track::base(state, "SUBMIT", "STOREDRIVER", &ids, &cleaned);
+            e.internal_message_id = String::new();
+            e.client_hostname = crate::track::short_name(state);
+            // `TrackClientSubmission` has no return path.
+            e.sender = crate::track::p2_sender(&cleaned);
+            // `SetPurportedSender`: the From, when the message was sent on somebody's behalf.
+            if !from.eq_ignore_ascii_case(&e.sender) {
+                e.custom_data = crate::track::custom_data_member(&format!("S:PurportedSender={from}"));
+            }
+            e.recipients = rcpts.iter().map(|r| r.addr.clone()).collect();
+            e.recipient_count = Some(e.recipients.len() as i64);
+            e.directionality = "Originating".into();
+            crate::track::log(state).record(&e);
+        }
     }
     crate::track::CURRENT
         .scope(ids, deliver(state, &inb, &sender, Some(account.id), &rcpts, &cleaned))

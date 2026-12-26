@@ -167,6 +167,12 @@ impl Access {
         Self { user, mailbox: user, full: true, send_as: true, send_on_behalf: true, user_name, user_entry_id, snapshot: None }
     }
 
+    /// The owner's logon on the owner's In-Place Archive mailbox: full rights there, none to send (an archive session lacks
+    /// `CanSend`: `SessionCapabilities.ArchiveSessionCapabilities`).
+    pub fn archive_owner(user: i64, archive: i64, user_name: String, user_entry_id: Vec<u8>) -> Self {
+        Self { user, mailbox: archive, full: true, send_as: false, send_on_behalf: false, user_name, user_entry_id, snapshot: None }
+    }
+
     /// A logon on another mailbox (or the public folder store): rights come from the directory snapshot.
     pub fn delegate(user: i64, mailbox: i64, user_name: String, user_entry_id: Vec<u8>, snapshot: Arc<Snapshot>) -> Self {
         let m = snapshot.mailbox_access(user, mailbox);

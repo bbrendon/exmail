@@ -413,23 +413,29 @@ pub fn with_importance(raw: Vec<u8>, importance: Option<u8>) -> Vec<u8> {
     out
 }
 
-/// Keeps a copy of a sent meeting message in Sent Items, as a meeting message item.
-pub async fn save_sent_copy(store: &Store, account: i64, raw: &[u8], msg: &itip::Message) -> ex_store::Result<Item> {
-    let folder = store.folder_by_role(account, FolderRole::SentItems).await?;
+/// A meeting message sent without a copy in Sent Items: a hold keeps it in Recoverable Items\\Purges, with its class
+/// as the copy would have it. It has been sent, so a failure here is only logged.
+pub async fn keep_unsaved(store: &Store, account: i64, raw: &[u8], msg: &itip::Message) {
+    if let Err(e) = store.keep_typed_without_copy(account, sent_message(raw, msg)).await {
+        tracing::error!("keeping a sent meeting message of a held mailbox: {e}");
+    }
+}
+
+fn sent_message(raw: &[u8], msg: &itip::Message) -> NewMessage {
     let mut info = MeetingInfo::from_props(&msg.props);
     info.calendar_processed = true;
     info.organizer = msg.from.clone();
-    store
-        .create_message(
-            account,
-            folder.id,
-            NewMessage {
-                item_class: msg.class.class_name().to_owned(),
-                flags: Flags::SEEN,
-                raw: Some(raw.to_vec()),
-                props: json!({ KEY: info }),
-                ..Default::default()
-            },
-        )
-        .await
+    NewMessage {
+        item_class: msg.class.class_name().to_owned(),
+        flags: Flags::SEEN,
+        raw: Some(raw.to_vec()),
+        props: json!({ KEY: info }),
+        ..Default::default()
+    }
+}
+
+/// Keeps a copy of a sent meeting message in Sent Items, as a meeting message item.
+pub async fn save_sent_copy(store: &Store, account: i64, raw: &[u8], msg: &itip::Message) -> ex_store::Result<Item> {
+    let folder = store.folder_by_role(account, FolderRole::SentItems).await?;
+    store.create_message(account, folder.id, sent_message(raw, msg)).await
 }

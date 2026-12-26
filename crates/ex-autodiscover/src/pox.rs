@@ -10,7 +10,7 @@ use axum::{
 };
 use ex_core::ids;
 use ex_http::AppState;
-use ex_store::Account;
+use ex_store::{Account, VdirSide, VdirSide::{External, Internal}};
 
 const NS_RESP: &str = "http://schemas.microsoft.com/exchange/autodiscover/responseschema/2006";
 const NS_OL_REQ: &str = "http://schemas.microsoft.com/exchange/autodiscover/outlook/requestschema/2006";
@@ -105,23 +105,43 @@ pub async fn post(state: &AppState, headers: &HeaderMap, body: &[u8]) -> Respons
 
     // Resolve the requested recipient: the caller when it matches, otherwise a directory lookup
     // (Exchange answers for any recipient the caller asks about).
-    let target = resolve(state, &caller, &req).await;
-    let urls = Urls::new(state);
+    let mut target = resolve(state, &caller, &req).await;
+    let mut archive_request = false;
+    if matches!(target, Found::None)
+        && let Some((local, _)) = req.email.split_once('@')
+        && let Ok(g) = uuid::Uuid::parse_str(local.strip_prefix("ExchangeGuid+").unwrap_or(local))
+        && let Ok(Some(link)) = state.store.archive_by_guid(g).await
+        && link.primary_id == caller.id
+    {
+        target = Found::Mailbox(caller.clone());
+        archive_request = true;
+    }
+    let urls = Urls::new(state).await;
     let host = state.config.hostname.as_str();
     let body = match (req.provider, target) {
         (Provider::Outlook, Found::Mailbox(acct)) => {
+            let access = match ex_directory::casmailbox::load(&state.store, acct.id).await {
+                Ok(s) => s.mapi,
+                Err(e) => {
+                    tracing::error!(error = %e, "protocol switches");
+                    return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                }
+            };
             // The client announces MAPI/HTTP support
             // (X-MapiHttpCapability) and the organization's MapiHttpEnabled setting is on (default True).
             let org_enabled = state.store.org_mapi_http_enabled().await.unwrap_or(true);
             let mapi = org_enabled && mapi_capability(headers) > 0;
             let extras = Extras {
                 delegates: crate::dir::delegates(state, acct.id).await,
+                archive: crate::dir::archive(state, &acct).await,
+                as_archive: if archive_request { crate::dir::archive(state, &acct).await } else { None },
                 public_folder_smtp: crate::dir::public_folder_smtp(state).await,
-                oab_url: state.store.oab_guid().await.ok().map(|g| urls.oab(g)),
+                oab_guid: state.store.oab_guid().await.ok().map(|g| g.to_string()),
                 exhttp: can_handle_exhttp(headers),
                 owa: crate::owa::enabled(state),
                 auth: crate::auth::Capabilities::from_headers(headers),
                 caller: Some(crate::owa::Caller::from_headers(headers)),
+                access,
             };
             outlook_doc(state, &urls, &acct, is_outlook_windows(headers), mapi.then(|| mapi_capability(headers)), &extras)
         }
@@ -261,10 +281,14 @@ fn server_version_hex() -> String {
 struct Extras {
     /// Automapped mailboxes (`AlternativeMailbox`).
     delegates: Vec<crate::dir::Delegate>,
+    /// The In-Place Archive (`AlternativeMailbox` Type Archive, first).
+    archive: Option<crate::dir::ArchiveAlt>,
+    /// The request names the archive itself (`<archiveGuid>@domain`): the answer describes that mailbox.
+    as_archive: Option<crate::dir::ArchiveAlt>,
     /// The public folder mailbox (`PublicFolderInformation`).
     public_folder_smtp: Option<String>,
     /// `https://<host>/OAB/<guid>/` (`OABUrl` of the protocol blocks).
-    oab_url: Option<String>,
+    oab_guid: Option<String>,
     /// The caller reads EXHTTP blocks (CallerRequestedCapabilities.CanHandleExHttpNodesInAutoDiscResponse).
     exhttp: bool,
     /// OWA is served: `OWAUrl` and the `EcpUrl*` links.
@@ -272,27 +296,31 @@ struct Extras {
     /// What the caller can do with Negotiate: decides the external `AuthPackage`.
     auth: crate::auth::Capabilities,
     caller: Option<crate::owa::Caller>,
+    /// The mailbox has client access (`MAPIEnabled`): without it there is only the `WEB` protocol, without `ASUrl`.
+    access: bool,
 }
 
 /// The success document for the Outlook provider (OutlookAutoDiscoverProvider.WriteConfigXml).
 fn outlook_doc(state: &AppState, urls: &Urls, acct: &Account, outlook_ua: bool, mapi: Option<i32>, extras: &Extras) -> String {
     let addr = &acct.primary_address;
-    let personalized = ids::personalized_server(addr);
+    let personalized = match &extras.as_archive {
+        Some(a) => a.server.clone(),
+        None => ids::personalized_server(addr),
+    };
     let server_dn = format!(
         "/o={}/ou={}/cn=Configuration/cn=Servers/cn={personalized}",
         ids::ORG_NAME,
         ids::ADMIN_GROUP
     );
     let mdb_dn = format!("{server_dn}/cn=Microsoft Private MDB");
-    let ews = urls.ews();
     let external_auth = extras.auth.external_auth_package();
 
     let mut w = Writer::new();
     w.open_attrs("Autodiscover", &[("xmlns", NS_RESP)]);
     w.open_attrs("Response", &[("xmlns", NS_OL)]);
     w.open("User")
-        .leaf("DisplayName", &acct.display_name)
-        .leaf("LegacyDN", &ids::legacy_dn(addr))
+        .leaf("DisplayName", extras.as_archive.as_ref().map_or(acct.display_name.as_str(), |a| a.display_name.as_str()))
+        .leaf("LegacyDN", &extras.as_archive.as_ref().map_or_else(|| ids::legacy_dn(addr), |a| a.legacy_dn.clone()))
         .leaf("AutoDiscoverSMTPAddress", addr)
         .leaf("DeploymentId", &ids::deployment_id(&state.config.hostname).to_string())
         .close();
@@ -303,19 +331,23 @@ fn outlook_doc(state: &AppState, urls: &Urls, acct: &Account, outlook_ua: bool, 
     if outlook_ua {
         w.leaf("ConsumerMailbox", "False");
     }
-    if let Some(cap) = mapi {
+    // Each URL only when the directory has one for that side; no mapiHttp node when it
+    // has neither (the EXCH and EXPR blocks are written then).
+    let mapi_hosts = mapi.filter(|_| extras.access).map(|cap| (cap, urls.mapi_host(Internal), urls.mapi_host(External))).filter(|(_, i, e)| i.is_some() || e.is_some());
+    if let Some((cap, internal, external)) = &mapi_hosts {
         let id = personalized.as_str();
-        w.open_attrs("Protocol", &[("Type", "mapiHttp"), ("Version", &cap.min(1).to_string())]);
-        w.open("MailStore")
-            .leaf("InternalUrl", &format!("https://{}/mapi/emsmdb/?MailboxId={id}", urls.host))
-            .leaf("ExternalUrl", &format!("https://{}/mapi/emsmdb/?MailboxId={id}", urls.host))
-            .close();
-        w.open("AddressBook")
-            .leaf("InternalUrl", &format!("https://{}/mapi/nspi/?MailboxId={id}", urls.host))
-            .leaf("ExternalUrl", &format!("https://{}/mapi/nspi/?MailboxId={id}", urls.host))
-            .close();
+        w.open_attrs("Protocol", &[("Type", "mapiHttp"), ("Version", &cap.min(&1).to_string())]);
+        for (element, path) in [("MailStore", "emsmdb"), ("AddressBook", "nspi")] {
+            w.open(element);
+            for (name, host) in [("InternalUrl", internal), ("ExternalUrl", external)] {
+                if let Some(host) = host {
+                    w.leaf(name, &format!("https://{host}/mapi/{path}/?MailboxId={id}"));
+                }
+            }
+            w.close();
+        }
         w.close();
-    } else {
+    } else if extras.access {
         // EXCH (internal) then EXPR (external). We have no RPC; EWS clients (Outlook for Mac,
         // Thunderbird, Evolution) only read the URLs from these blocks.
         w.open("Protocol")
@@ -326,21 +358,27 @@ fn outlook_doc(state: &AppState, urls: &Urls, acct: &Account, outlook_ua: bool, 
             .leaf("MdbDN", &mdb_dn)
             .leaf("PublicFolderServer", &urls.host);
         let internal_auth = crate::auth::internal_mailbox_server_authentication_methods(crate::auth::INTERNAL_AUTH_PACKAGE, external_auth);
-        write_common(&mut w, urls, addr, extras, None, internal_auth, "off");
+        write_common(&mut w, &Side::of(urls, Internal, extras), addr, extras, None, internal_auth, "off");
         w.close();
         w.open("Protocol").leaf("Type", "EXPR").leaf("Server", &urls.host);
-        write_common(&mut w, urls, addr, extras, Some("On"), Some(external_auth), "on");
+        let external = Side::of(urls, External, extras);
+        write_common(&mut w, &external, addr, extras, Some("On"), Some(external_auth), "on");
         // After the common part an external block carries EwsPartnerUrl (GroupingInformation, the AD site
         // name, does not exist here).
-        w.leaf("EwsPartnerUrl", &ews).close();
+        if let Some(ews) = &external.ews {
+            w.leaf("EwsPartnerUrl", ews);
+        }
+        w.close();
     }
     w.open("Protocol").leaf("Type", "WEB");
     if extras.owa {
-        let owa = crate::owa::owa_url(&urls.host);
-        for (side, kind) in [("Internal", "EXCH"), ("External", "EXPR")] {
+        for (side, access, kind) in [("Internal", Internal, "EXCH"), ("External", External, "EXPR")] {
+            let Some(owa) = urls.owa(access) else { continue };
             w.open(side);
             w.leaf_attrs("OWAUrl", &[("AuthenticationMethod", crate::owa::OWA_AUTH)], &owa);
-            w.open("Protocol").leaf("Type", kind).leaf("ASUrl", &ews).close();
+            if let Some(ews) = urls.ews(access).filter(|_| extras.access) {
+                w.open("Protocol").leaf("Type", kind).leaf("ASUrl", &ews).close();
+            }
             w.close();
         }
     }
@@ -348,14 +386,30 @@ fn outlook_doc(state: &AppState, urls: &Urls, acct: &Account, outlook_ua: bool, 
     // One EXHTTP block per access mode (internal, then external), after the others; a
     // MAPI/HTTP answer has no EXCH/EXPR, so this is where Outlook finds the OAB URL.
     // The internal block carries InternalRpcHttpAuthenticationMethod, the external one ExternalMailboxServerAuthenticationMethods.
-    if extras.exhttp {
-        for auth in [crate::auth::INTERNAL_AUTH_PACKAGE, external_auth] {
+    if extras.exhttp && extras.access {
+        // The internal block takes the internal URL, else the external one, which is then used
+        // up; the external block gets what is left.
+        let (internal, external) = (Side::of(urls, Internal, extras), Side::of(urls, External, extras));
+        let inner = Side::merge(&internal, &external);
+        let outer = Side::left(&internal, &external);
+        for (side, auth) in [(inner, crate::auth::INTERNAL_AUTH_PACKAGE), (outer, external_auth)] {
             w.open("Protocol").leaf("Type", "EXHTTP").leaf("Server", &urls.host);
-            write_common(&mut w, urls, addr, extras, Some("On"), Some(auth), "On");
+            write_common(&mut w, &side, addr, extras, Some("On"), Some(auth), "On");
             w.close();
         }
     }
-    // Still inside <Account>: one AlternativeMailbox per automapped mailbox, then the public folder mailbox.
+    // Still inside <Account>: the archive, one AlternativeMailbox per automapped mailbox, then the public folder mailbox.
+    // The archive's own answer carries no AlternativeMailbox.
+    if let Some(a) = extras.archive.as_ref().filter(|_| extras.as_archive.is_none()) {
+        w.open("AlternativeMailbox").leaf("Type", "Archive").leaf("DisplayName", &a.display_name);
+        // SmtpAddress when the client reads MAPI/HTTP, else LegacyDN and Server (never both).
+        if mapi.is_some() {
+            w.leaf("SmtpAddress", &a.smtp);
+        } else {
+            w.leaf("LegacyDN", &a.legacy_dn).leaf("Server", &a.server);
+        }
+        w.leaf("OwnerSmtpAddress", &a.owner_smtp).close();
+    }
     for d in &extras.delegates {
         w.open("AlternativeMailbox")
             .leaf("Type", "Delegate")
@@ -372,31 +426,71 @@ fn outlook_doc(state: &AppState, urls: &Urls, acct: &Account, outlook_ua: bool, 
 
 /// There is no
 /// unified messaging, so no `UMUrl`; `CertPrincipalName` is the provider's, which is unset by default.
-fn write_common(w: &mut Writer, urls: &Urls, address: &str, extras: &Extras, ssl: Option<&str>, auth: Option<&str>, exclusive: &str) {
+fn write_common(w: &mut Writer, urls: &Side, address: &str, extras: &Extras, ssl: Option<&str>, auth: Option<&str>, exclusive: &str) {
     if let Some(ssl) = ssl {
         w.leaf("SSL", ssl);
     }
     if let Some(auth) = auth {
         w.leaf("AuthPackage", auth);
     }
-    let ews = urls.ews();
-    w.leaf("ASUrl", &ews).leaf("EwsUrl", &ews).leaf("EmwsUrl", &ews);
-    if extras.owa {
-        w.leaf("EcpUrl", &crate::owa::owa_url(&urls.host));
+    if let Some(ews) = &urls.ews {
+        w.leaf("ASUrl", ews).leaf("EwsUrl", ews).leaf("EmwsUrl", ews);
+    }
+    // `ecpUrl != null` gates `EcpUrl` and every `EcpUrl-*`; the ECP links are those of the OWA directory.
+    if let Some(owa) = &urls.owa {
+        w.leaf("EcpUrl", owa);
         let caller = extras.caller.as_ref().unwrap_or(&crate::owa::Caller { outlook_major: None });
         for (element, value) in crate::owa::pox_elements(caller, address) {
             w.leaf(element, &value);
         }
     }
-    w.leaf("OOFUrl", &ews);
-    if let Some(oab) = &extras.oab_url {
+    if let Some(ews) = &urls.ews {
+        w.leaf("OOFUrl", ews);
+    }
+    if let Some(oab) = &urls.oab {
         w.leaf("OABUrl", oab);
     }
     w.leaf("ServerExclusiveConnect", exclusive);
 }
 
+/// The URLs one protocol block carries.
+#[derive(Clone)]
+struct Side {
+    ews: Option<String>,
+    /// The OWA URL, only when OWA is served.
+    owa: Option<String>,
+    oab: Option<String>,
+}
+
+impl Side {
+    fn of(urls: &Urls, side: VdirSide, extras: &Extras) -> Side {
+        Side {
+            ews: urls.ews(side),
+            owa: if extras.owa { urls.owa(side) } else { None },
+            oab: extras.oab_guid.as_deref().and_then(|g| urls.oab(side, g)),
+        }
+    }
+    fn merge(internal: &Side, external: &Side) -> Side {
+        let pick = |i: &Option<String>, e: &Option<String>| i.clone().or_else(|| e.clone());
+        Side { ews: pick(&internal.ews, &external.ews), owa: pick(&internal.owa, &external.owa), oab: pick(&internal.oab, &external.oab) }
+    }
+    fn left(internal: &Side, external: &Side) -> Side {
+        let pick = |i: &Option<String>, e: &Option<String>| if i.is_some() { e.clone() } else { None };
+        Side { ews: pick(&internal.ews, &external.ews), owa: pick(&internal.owa, &external.owa), oab: pick(&internal.oab, &external.oab) }
+    }
+}
+
 fn mobilesync_doc(urls: &Urls, acct: &Account) -> String {
-    let url = urls.activesync();
+    // Error 1 when no external ActiveSync URL exists.
+    let Some(url) = urls.activesync() else {
+        return mobilesync_error(
+            &acct.primary_address,
+            Some(&acct.display_name),
+            1,
+            "No external URL is available to access this mailbox with Exchange ActiveSync. Your Exchange server configuration needs to be changed to allow access.",
+            "UserMailbox",
+        );
+    };
     let mut w = Writer::new();
     w.open_attrs("Autodiscover", &[("xmlns", NS_RESP)]);
     w.open_attrs("Response", &[("xmlns", NS_MS)]).leaf("Culture", "en:us");

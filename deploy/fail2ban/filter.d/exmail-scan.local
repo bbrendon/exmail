@@ -1,0 +1,20 @@
+# Fail2Ban filter: path enumeration (directory busting) in exmail's HTTP access log ([logging] http_access).
+# Counts 404 answers for paths outside the virtual directories Exchange and exmail serve. Real clients stay inside
+# them; the exceptions seen from real browsers (OWA asking for /prem/..., /sessiondata.ashx, /plt1.ashx,
+# /favicon.ico, the site root /) are not counted. Complements exmail-probe, which knows specific exploit patterns:
+# this one catches scanners that try many unknown paths.
+# client= is the first field of the line, so a client can only get its own address reported.
+# No {n,m} in the regexes: fail2ban reads braces as its own tags.
+
+[Definition]
+_pre = ^\s*(?:\S+\s+)?(?:\S+\s+)?(?:\S+\s+)?INFO\s+exmail::access: request client=<ADDR> https=\S+ method=\S+
+
+_vdirs = owa|ecp|ews|mapi|autodiscover|microsoft-server-activesync|oab|rpc|mail|powershell|api|prem|ows|healthcheck
+_known = favicon\.ico|sessiondata\.ashx|plt1\.ashx
+
+failregex = %(_pre)s path=/(?!(?i:%(_vdirs)s)(?:/|\.|\s)|(?i:%(_known)s)\s|\s)\S* query=\S* host=.* status=404\s
+
+ignoreregex =
+
+[Init]
+journalmatch = _SYSTEMD_UNIT=exmail.service

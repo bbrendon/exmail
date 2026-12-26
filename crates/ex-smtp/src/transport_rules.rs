@@ -51,6 +51,8 @@ pub struct Plan {
 
 enum Outcome {
     Keep,
+    /// `ModerateMessageByUser` / `ModerateMessageByManager`: held for these moderators (the message is dropped).
+    Moderate(Vec<String>),
     Reject(String, String),
     Delete,
 }
@@ -107,12 +109,32 @@ pub async fn run(state: &AppState, inb: &Inbound, sender: &str, sender_account: 
             }
             tracing::info!(rule = %rule.name, recipients = matched.len(), "transport rule matched");
             changed = true;
+            // `AddEnvelopeRecipient` (BlindCopyTo) is
+            // `NonRecipientRelated` and acts on the whole message; redirect, reject and delete are `RecipientRelated` and take
+            // the matched recipients, while anything else the rule does still sees all of them.
+            let forks = rule.actions.iter().any(|a| !matches!(a, Act::BlindCopyTo(_) | Act::RedirectMessageTo(_) | Act::RejectMessage { .. } | Act::DeleteMessage));
+            let by_recipient = rule.actions.iter().any(|a| matches!(a, Act::RedirectMessageTo(_) | Act::RejectMessage { .. } | Act::DeleteMessage));
+            let (matched, rest) = if forks || by_recipient { (matched, rest) } else { (g.rcpts.clone(), vec![]) };
+            let others: Vec<String> = if forks { vec![] } else { rest.iter().map(|r| r.addr.clone()).collect() };
             if !rest.is_empty() {
                 next.push(Group { rcpts: rest, ..g.clone() });
             }
             let mut mg = Group { rcpts: matched, ..g };
-            match apply_actions(state, rule, &mut mg, &view, snap) {
+            let mut added = vec![];
+            let outcome = apply_actions(state, rule, &mut mg, &view, snap, &others, &mut added);
+            if !added.is_empty() {
+                crate::track::recipients_added(state, &crate::track::current(raw), raw, sender, if inb.auth_as.is_some() { "Originating" } else { "Incoming" }, &added);
+            }
+            match outcome {
                 Outcome::Keep => next.push(mg),
+                Outcome::Moderate(moderators) => {
+                    // The initiation takes the message of this copy; what it answers with the reject of a failure.
+                    let to: Vec<String> = mg.rcpts.iter().map(|r| r.addr.clone()).collect();
+                    if crate::moderation::start_rule(state, snap, &moderators, to, sender, &mg.raw).await.is_err() {
+                        let failed: Vec<(String, String)> = mg.rcpts.iter().map(|r| (r.addr.clone(), "554 5.6.0 Rules.MT.Content; invalid message content".to_owned())).collect();
+                        crate::queue::send_failure_ndr(state, sender, sender_account, &failed, raw, &inb.dsn, &req).await;
+                    }
+                }
                 Outcome::Delete => {
                     tracing::info!(rule = %rule.name, "message deleted by a transport rule");
                 }
@@ -203,7 +225,7 @@ fn domain_of(a: &str) -> &str {
 }
 
 fn in_organization(state: &AppState, snap: &Snapshot, addr: &str) -> bool {
-    state.config.domains.iter().any(|d| d.eq_ignore_ascii_case(domain_of(addr))) || matches!(snap.resolve(addr), Some(r) if !matches!(r, Recipient::Contact { .. }))
+    state.accepted_domains().is_internal(domain_of(addr)) || matches!(snap.resolve(addr), Some(r) if !matches!(r, Recipient::Contact { .. }))
 }
 
 fn scope_matches(scope: Scope, in_org: bool) -> bool {
@@ -311,7 +333,8 @@ fn rcpt_matches(rule: &Rule, addr: &str, _v: &View, snap: &Snapshot, state: &App
 
 // ------------------------------------------------------------------------------------------------ the actions
 
-fn apply_actions(state: &AppState, rule: &Rule, g: &mut Group, v: &View, snap: &Snapshot) -> Outcome {
+/// `added`: the recipients the rule put on the message, with their `RecipientP2Type`.
+fn apply_actions(state: &AppState, rule: &Rule, g: &mut Group, v: &View, snap: &Snapshot, others: &[String], added: &mut Vec<(String, &'static str)>) -> Outcome {
     for act in &rule.actions {
         match act {
             Act::PrependSubject(prefix) => g.raw = prepend_subject(&g.raw, prefix),
@@ -345,12 +368,26 @@ fn apply_actions(state: &AppState, rule: &Rule, g: &mut Group, v: &View, snap: &
                 g.raw = mime::remove_header(&g.raw, name);
                 remove_stamp(&mut g.stamps, name);
             }
-            Act::AddToRecipients(l) => add_rcpts(g, l, Some("To")),
-            Act::CopyTo(l) => add_rcpts(g, l, Some("Cc")),
-            Act::BlindCopyTo(l) => add_rcpts(g, l, None),
+            Act::AddToRecipients(l) => added.extend(add_rcpts(snap, g, others, l, Some("To")).into_iter().map(|a| (a, "To"))),
+            Act::CopyTo(l) => added.extend(add_rcpts(snap, g, others, l, Some("Cc")).into_iter().map(|a| (a, "Cc"))),
+            Act::BlindCopyTo(l) => added.extend(add_rcpts(snap, g, others, l, None).into_iter().map(|a| (a, "Bcc"))),
             Act::RedirectMessageTo(l) => {
                 // The recipients are replaced; the message is not changed.
                 g.rcpts = l.iter().map(|a| Rcpt::new(a)).collect();
+                added.extend(l.iter().map(|a| (a.clone(), "Redirect")));
+            }
+            // An empty moderator list does nothing; ModerateMessageByManager
+            // takes the sender's manager (`TransportUtils.GetSenderManagerAddress`), none: nothing to do.
+            Act::ModerateMessageByUser(l) => {
+                if !l.is_empty() {
+                    return Outcome::Moderate(l.clone());
+                }
+            }
+            Act::ModerateMessageByManager => {
+                let manager = snap.account_for_address(&v.sender).and_then(|id| snap.account(id)).and_then(|a| a.attr(ex_store::attrs::MANAGER)).map(str::to_owned).filter(|m| !m.is_empty());
+                if let Some(m) = manager {
+                    return Outcome::Moderate(vec![m]);
+                }
             }
             Act::RejectMessage { status, text } => return Outcome::Reject(status.clone(), text.clone()),
             Act::DeleteMessage => return Outcome::Delete,
@@ -362,15 +399,38 @@ fn apply_actions(state: &AppState, rule: &Rule, g: &mut Group, v: &View, snap: &
     Outcome::Keep
 }
 
-fn add_rcpts(g: &mut Group, list: &[String], header: Option<&str>) {
-    let new: Vec<String> = list.iter().filter(|a| !g.rcpts.iter().any(|r| r.addr.eq_ignore_ascii_case(a))).cloned().collect();
+/// The address a recipient is known by once resolved: its primary SMTP address.
+fn resolved(snap: &Snapshot, addr: &str) -> String {
+    match snap.resolve(addr) {
+        Some(Recipient::Mailbox(a)) => a.address,
+        Some(Recipient::Group(g)) => g.address.unwrap_or_else(|| addr.to_owned()),
+        Some(Recipient::Contact { address, .. }) => address,
+        _ => addr.to_owned(),
+    }
+    .to_ascii_lowercase()
+}
+
+/// `others`: recipients of the same message that are not in this group (the rule did not fork).
+fn add_rcpts(snap: &Snapshot, g: &mut Group, others: &[String], list: &[String], header: Option<&str>) -> Vec<String> {
+    let mut have: Vec<String> = g.rcpts.iter().map(|r| r.addr.as_str()).chain(others.iter().map(String::as_str)).map(|a| resolved(snap, a)).collect();
+    let new: Vec<String> = list
+        .iter()
+        .filter(|a| {
+            let k = resolved(snap, a);
+            let fresh = !have.contains(&k);
+            have.push(k);
+            fresh
+        })
+        .cloned()
+        .collect();
     if new.is_empty() {
-        return;
+        return new;
     }
     if let Some(h) = header {
         g.raw = append_addresses(&g.raw, h, &new);
     }
     g.rcpts.extend(new.iter().map(|a| Rcpt::new(a)));
+    new
 }
 
 fn fnv_hex(s: &str) -> String {

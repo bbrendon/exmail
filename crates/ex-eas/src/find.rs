@@ -2,7 +2,7 @@
 
 use crate::{
     Class, Ctx, Fail, Reply, Res,
-    email::{self, display_names, format_addresses},
+    email::{self, display_names, format_from},
     misc::gal_matches,
     search::{self, Status},
     take_root,
@@ -139,7 +139,7 @@ async fn mailbox(ctx: &Ctx, m: &Element) -> Result<Reply, MbxErr> {
                 p.push(Element::text(fi::PREVIEW, body.chars().take(255).collect::<String>()));
             }
             p.push(Element::text(fi::HAS_ATTACHMENTS, i32::from(m.attachments().next().is_some())));
-            if let Some(v) = format_addresses(m.from(), &names) {
+            if let Some(v) = format_from(m.from(), &names) {
                 p.push(Element::text(em::FROM, v));
             }
         }

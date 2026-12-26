@@ -30,6 +30,8 @@ pub async fn apply_conversation_action(ctx: &Ctx, req: &Node) -> R<String> {
                 o.el("m:ResponseCode", "NoError");
                 o.end("m:ApplyConversationActionResponseMessage");
             }
+            // Lab: the refused null tag fails the whole request (a fault), not the one action.
+            Err(e) if e.code == "ErrorInternalServerError" => return Err(e),
             Err(e) => error_message(&mut o, "ApplyConversationActionResponseMessage", &e),
         }
     }
@@ -64,11 +66,39 @@ async fn apply_one(ctx: &Ctx, a: &Node) -> R<()> {
     match action.as_str() {
         "SetReadState" => {
             let read = a.t_text("IsRead").map(|v| v.trim() == "true").ok_or_else(|| invalid("The IsRead value is required for the SetReadState conversation action."))?;
+            // One transaction for the conversation, not a turn at the write lock for every message.
+            let changes: Vec<(i64, Flags)> = members
+                .iter()
+                .filter_map(|it| {
+                    let want = if read { it.flags.with(Flags::SEEN) } else { it.flags.without(Flags::SEEN) };
+                    (want != it.flags).then_some((it.id, want))
+                })
+                .collect();
+            // A message deleted meanwhile is answered as when each was set by itself.
+            if tctx.store().set_flags_many(tctx.aid(), &changes).await? < changes.len() {
+                return Err(ex_store::Error::NotFound.into());
+            }
+        }
+        "SetRetentionPolicy" => {
+            let kind = a.t_text("RetentionPolicyType").map(str::trim).ok_or_else(|| {
+                invalid("The RetentionPolicyType value is required for the SetRetentionPolicy conversation action.")
+            })?;
+            // Archive tags are not put on items yet (see analysis/125, a known difference): Outlook on the web still draws
+            // "use parent folder policy" for archiving, and clearing what cannot be set is already done. Setting one is
+            // refused. (Exchange refuses the clearing too, `PolicyTagSetter`'s null tag; lab.)
+            if kind == "Archive" && a.t_text("RetentionPolicyTagId").map(str::trim).is_none_or(str::is_empty) {
+                return Ok(());
+            }
+            if kind != "Delete" {
+                return Err(invalid("The conversation action SetRetentionPolicy is not supported for archive tags by this server."));
+            }
+            let id = a.t_text("RetentionPolicyTagId").map(str::trim).filter(|v| !v.is_empty());
+            // Without a tag `PolicyTagSetter` refuses the null tag (`ArgumentValidator.ThrowIfNull`).
+            let id = id.ok_or_else(|| EwsError::new("ErrorInternalServerError"))?;
+            let tag = uuid::Uuid::parse_str(id).ok().filter(|g| !g.is_nil()).ok_or_else(|| EwsError::new("ErrorInvalidRetentionTagIdGuid"))?;
+            super::retention_tag::check(tctx.store(), tctx.aid(), tag).await?;
             for it in &members {
-                let want = if read { it.flags.with(Flags::SEEN) } else { it.flags.without(Flags::SEEN) };
-                if want != it.flags {
-                    tctx.store().set_flags(tctx.aid(), it.id, want, None).await?;
-                }
+                ex_directory::mrm::assign_item_tag(tctx.store(), tctx.aid(), it.id, Some(tag)).await?;
             }
         }
         "Delete" => {
@@ -99,7 +129,7 @@ async fn apply_one(ctx: &Ctx, a: &Node) -> R<()> {
         }
         "Flag" => {
             let f = a.t("Flag").ok_or_else(|| invalid("The Flag value is required for the Flag conversation action."))?;
-            let follow = super::items::parse_flag(f).ok_or_else(|| invalid("The Flag value is required for the Flag conversation action."))?;
+            let follow = super::items::parse_flag(f, &ctx.tz.zone()).ok_or_else(|| invalid("The Flag value is required for the Flag conversation action."))?;
             for it in &members {
                 tctx.store().set_follow_up(tctx.aid(), it.id, follow.clone()).await?;
             }

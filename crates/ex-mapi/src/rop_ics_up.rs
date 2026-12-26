@@ -276,7 +276,7 @@ impl EmsmdbSession {
                     }
                 fid
             }
-            None => match store.create_folder(account, parent, &name, &class).await {
+            None => match store.create_client_folder(account, parent, &name, &class, env.access.user).await {
                 Ok(f) => f.id,
                 Err(ex_store::Error::Conflict(_)) => {
                     // A sibling of that name exists: the client's folder is that one.

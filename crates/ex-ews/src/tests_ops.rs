@@ -109,7 +109,7 @@ async fn mail_tips_for_mailboxes_groups_and_strangers() {
     // A group counts its members and has no mailbox tips.
     let gt = first(msgs[1], "MailTips");
     assert_eq!(gt.t_text("TotalMemberCount"), Some("2"));
-    assert_eq!(gt.t_text("ExternalMemberCount"), Some("0"));
+    assert!(gt.t("ExternalMemberCount").is_none());
     assert!(gt.t("OutOfOffice").is_none() && gt.t("MailboxFull").is_none());
     // An address of an accepted domain without a recipient, and an external one.
     assert_eq!(first(msgs[2], "MailTips").t_text("InvalidRecipient"), Some("true"));

@@ -145,8 +145,19 @@ fn mailbox_account(ctx: &Ctx<'_>, snap: &Snapshot, m: &str) -> Result<i64, Error
     }
 }
 
-/// The mailbox of a call and the rule it names, when an `-Identity` is given.
-fn target(ctx: &Ctx<'_>, snap: &Snapshot, b: &Bound) -> Result<(i64, Option<RuleRef>), Error> {
+/// Is the caller (`Ctx::caller`) limited to her own mailbox for this cmdlet? Every role entry that allows the cmdlet has a recipient
+/// scope of `Self` (the end user's `MyBaseOptions`); the local operator and an organization-wide role are not limited.
+pub(super) fn self_only(ctx: &Ctx<'_>, cmdlet: &str, params: &[String], read: bool) -> Option<i64> {
+    use crate::rbac_model::{DEFAULT_SNAPIN, ScopeType};
+    let c = ctx.caller?;
+    let lists = c.parameter_scopes(&format!("{DEFAULT_SNAPIN}\\{cmdlet}"), params);
+    let unrestricted = lists.iter().all(|l| l.iter().any(|s| if read { super::invoke::is_wide(s.recipient_read) && s.recipient_read != ScopeType::NotApplicable } else { super::invoke::is_wide(s.recipient_write) }));
+    (!unrestricted).then_some(c.account)
+}
+
+/// The mailbox of a call and the rule it names, when an `-Identity` is given. A caller whose role is scoped to `Self` always works on
+/// her own mailbox: without `-Mailbox` and a mailbox in the identity it is hers, and another mailbox is out of scope.
+fn target(ctx: &Ctx<'_>, snap: &Snapshot, b: &Bound, cmdlet: &str) -> Result<(i64, Option<RuleRef>), Error> {
     let rule = match b.str("Identity") {
         Some(i) => Some(parse_ref(i)?),
         None => None,
@@ -157,12 +168,27 @@ fn target(ctx: &Ctx<'_>, snap: &Snapshot, b: &Bound) -> Result<(i64, Option<Rule
             "You can't use both the Identity and Mailbox parameters to specify a mailbox.",
         ));
     }
+    let read = cmdlet.starts_with("Get-");
+    let own = self_only(ctx, cmdlet, &b.names().map(str::to_owned).collect::<Vec<_>>(), read);
     let Some(m) = from_ident.or_else(|| b.str("Mailbox").map(str::to_owned)) else {
+        if let Some(me) = ctx.caller.map(|c| c.account) {
+            return Ok((me, rule));
+        }
         return Err(Error::new(
             "The mailbox of the user running the command can't be determined. Specify the Mailbox parameter.",
         ));
     };
-    Ok((mailbox_account(ctx, snap, &m)?, rule))
+    let account = mailbox_account(ctx, snap, &m)?;
+    if let Some(me) = own
+        && account != me
+    {
+        let id = ctx.env.identity(&owner_name(snap, account));
+        let (scope, hint) = if read { ("read", " You may need elevated permissions.") } else { ("write", "") };
+        return Err(Error::new(format!(
+            "The operation on mailbox \"{id}\" failed because it's out of the current user's {scope} scope.{hint} The object '{id}' must be within the read scope before and after it's modified. Can't perform the save operation."
+        )));
+    }
+    Ok((account, rule))
 }
 
 // ---------------------------------------------------------------------------------------------- members
@@ -464,7 +490,7 @@ fn owner_name(snap: &Snapshot, account: i64) -> String {
 
 pub(crate) async fn get_inbox_rule(ctx: &mut Ctx<'_>, b: Bound) -> Result<Out, Error> {
     let snap = ctx.snapshot().await?;
-    let (account, rule) = target(ctx, &snap, &b)?;
+    let (account, rule) = target(ctx, &snap, &b, "Get-InboxRule")?;
     // With -SweepRules the sweep rules list is converted and, when the mailbox
     // has none, the enumeration ends (`yield break`) before any Inbox rule is returned. Nothing here keeps sweep rules.
     let rules = if b.switch("SweepRules") {
@@ -586,6 +612,32 @@ const FLAGGED: [(&str, &str); 11] = [
     ("Review", "Review"),
 ];
 
+/// The en-US date formats a `DateTime` parameter takes without an offset; a date alone is midnight.
+pub(super) fn naive_date_time(t: &str) -> Option<chrono::NaiveDateTime> {
+    [
+        "%Y-%m-%dT%H:%M:%S%.f",
+        "%Y-%m-%dT%H:%M",
+        "%m/%d/%Y %I:%M:%S %p",
+        "%m/%d/%Y %I:%M %p",
+        "%m/%d/%Y %H:%M:%S",
+        "%m/%d/%Y %H:%M",
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%d %H:%M",
+        "%m/%d/%Y",
+        "%Y-%m-%d",
+    ]
+    .iter()
+    .find_map(|f| {
+        chrono::NaiveDateTime::parse_from_str(t, f)
+            .ok()
+            .or_else(|| {
+                chrono::NaiveDate::parse_from_str(t, f)
+                    .ok()
+                    .and_then(|d| d.and_hms_opt(0, 0, 0))
+            })
+    })
+}
+
 /// `ExDateTime` of a `-ReceivedAfterDate` value: a date and time with an offset or `Z`, or the formats of the en-US culture
 /// (no offset: UTC, the time zone of this server's mailboxes).
 fn parse_date(param: &str, text: &str) -> Result<String, Error> {
@@ -593,35 +645,12 @@ fn parse_date(param: &str, text: &str) -> Result<String, Error> {
     let parsed = chrono::DateTime::parse_from_rfc3339(t)
         .map(|d| d.with_timezone(&chrono::Utc))
         .ok()
-        .or_else(|| {
-            [
-                "%Y-%m-%dT%H:%M:%S%.f",
-                "%Y-%m-%dT%H:%M",
-                "%m/%d/%Y %I:%M:%S %p",
-                "%m/%d/%Y %I:%M %p",
-                "%m/%d/%Y %H:%M:%S",
-                "%m/%d/%Y %H:%M",
-                "%Y-%m-%d %H:%M:%S",
-                "%Y-%m-%d %H:%M",
-                "%m/%d/%Y",
-                "%Y-%m-%d",
-            ]
-            .iter()
-            .find_map(|f| {
-                chrono::NaiveDateTime::parse_from_str(t, f)
-                    .ok()
-                    .or_else(|| {
-                        chrono::NaiveDate::parse_from_str(t, f)
-                            .ok()
-                            .and_then(|d| d.and_hms_opt(0, 0, 0))
-                    })
-            })
-            .map(|d| d.and_utc())
-        });
+        .or_else(|| naive_date_time(t).map(|d| d.and_utc()));
     match parsed {
         Some(d) => Ok(d.format("%Y-%m-%dT%H:%M:%SZ").to_string()),
         None => Err(Error::new(format!(
-            "Cannot process argument transformation on parameter '{param}'. Cannot convert value \"{text}\" to type \"Microsoft.Exchange.ExDateTime\". Error: \"String was not recognized as a valid DateTime.\""
+            "Cannot process argument transformation on parameter '{param}'. Cannot convert value \"{text}\" to type \"Microsoft.Exchange.ExchangeSystem.ExDateTime\". Error: \"{}\"",
+            super::args::date_reason(text)
         ))),
     }
 }
@@ -731,7 +760,7 @@ pub(crate) fn parse_size(param: &str, text: &str) -> Result<u64, Error> {
 
 fn size_error(param: &str, text: &str) -> Error {
     Error::new(format!(
-        "Cannot process argument transformation on parameter '{param}'. Cannot convert value \"{text}\" to type \"Microsoft.Exchange.Data.ByteQuantifiedSize\". Error: \"Unable to convert the value {text} to ByteQuantifiedSize. Use a value like 1048576 or 1.5GB.\""
+        "Cannot process argument transformation on parameter '{param}'. Cannot convert value \"{text}\" to type \"Microsoft.Exchange.Data.ByteQuantifiedSize\". Error: \"The string '{text}' isn't correctly formatted. It can contain a number with an optional unit specifier or the long ByteQuantifiedSize format. Examples include \"12345\", \"104 MB\", and \"1 KB\". Using the short format limits the string to 15 digits. However, the long format supports strings up to the maximum ByteQuantifiedSize value.\""
     ))
 }
 
@@ -980,14 +1009,7 @@ fn priority_of(b: &Bound) -> Result<Option<i64>, Error> {
 
 pub(crate) async fn new_inbox_rule(ctx: &mut Ctx<'_>, b: Bound) -> Result<Out, Error> {
     let snap = ctx.snapshot().await?;
-    let account = match b.str("Mailbox") {
-        Some(m) => mailbox_account(ctx, &snap, m)?,
-        None => {
-            return Err(Error::new(
-                "The mailbox of the user running the command can't be determined. Specify the Mailbox parameter.",
-            ));
-        }
-    };
+    let (account, _) = target(ctx, &snap, &b, "New-InboxRule")?;
     let owner = owner_name(&snap, account);
     if b.has("FromMessageId") {
         return Err(Error::new(
@@ -1013,7 +1035,7 @@ pub(crate) async fn new_inbox_rule(ctx: &mut Ctx<'_>, b: Bound) -> Result<Out, E
 
 pub(crate) async fn set_inbox_rule(ctx: &mut Ctx<'_>, b: Bound) -> Result<Out, Error> {
     let snap = ctx.snapshot().await?;
-    let (account, rule) = target(ctx, &snap, &b)?;
+    let (account, rule) = target(ctx, &snap, &b, "Set-InboxRule")?;
     let rule = rule.ok_or_else(|| {
         Error::new("Cannot bind argument to parameter 'Identity' because it is null.")
     })?;
@@ -1055,7 +1077,7 @@ pub(crate) async fn set_inbox_rule(ctx: &mut Ctx<'_>, b: Bound) -> Result<Out, E
 
 pub(crate) async fn remove_inbox_rule(ctx: &mut Ctx<'_>, b: Bound) -> Result<Out, Error> {
     let snap = ctx.snapshot().await?;
-    let (account, rule) = target(ctx, &snap, &b)?;
+    let (account, rule) = target(ctx, &snap, &b, "Remove-InboxRule")?;
     let rule = rule.ok_or_else(|| {
         Error::new("Cannot bind argument to parameter 'Identity' because it is null.")
     })?;
@@ -1071,7 +1093,7 @@ pub(crate) async fn remove_inbox_rule(ctx: &mut Ctx<'_>, b: Bound) -> Result<Out
 
 pub(crate) async fn enable_inbox_rule(ctx: &mut Ctx<'_>, b: Bound, on: bool) -> Result<Out, Error> {
     let snap = ctx.snapshot().await?;
-    let (account, rule) = target(ctx, &snap, &b)?;
+    let (account, rule) = target(ctx, &snap, &b, if on { "Enable-InboxRule" } else { "Disable-InboxRule" })?;
     let rule = rule.ok_or_else(|| {
         Error::new("Cannot bind argument to parameter 'Identity' because it is null.")
     })?;
@@ -1086,4 +1108,21 @@ pub(crate) async fn enable_inbox_rule(ctx: &mut Ctx<'_>, b: Bound, on: bool) -> 
         return Err(not_found(ctx, &owner, &rule));
     }
     Ok(Out::none())
+}
+
+#[cfg(test)]
+mod lab_parser_texts {
+    /// `Set-InboxRule -<P> zz -WhatIf` on the lab (`crates/ex-directory/tests/data/binding-lab-parsers.txt`): the converters' texts.
+    #[test]
+    fn dates_and_sizes_answer_like_the_lab() {
+        for line in include_str!("../../tests/data/binding-lab-parsers.txt").lines() {
+            let f: Vec<&str> = line.splitn(5, '|').collect();
+            let [cmdlet, param, _, value, answer] = f[..] else { continue };
+            if cmdlet != "Set-InboxRule" {
+                continue;
+            }
+            let got = if param.ends_with("Date") { super::parse_date(param, value).err() } else { super::parse_size(param, value).err() };
+            assert_eq!(got.map(|e| e.0).as_deref(), Some(answer), "{param}");
+        }
+    }
 }

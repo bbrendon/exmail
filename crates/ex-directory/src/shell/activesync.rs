@@ -107,7 +107,7 @@ pub(crate) async fn set_org_settings(ctx: &mut Ctx<'_>, b: Bound) -> Result<Out,
     {
         return Err(not_found(ctx, i));
     }
-    let mut o = activesync::load_org(ctx.store).await.map_err(store_err)?;
+    let mut o = activesync::edit_org(ctx.store).await.map_err(store_err)?;
     if let Some(l) = b.str("DefaultAccessLevel").and_then(AccessLevel::parse) {
         o.default_access_level = l;
     }
@@ -133,6 +133,7 @@ pub(crate) async fn set_org_settings(ctx: &mut Ctx<'_>, b: Bound) -> Result<Out,
         }
         o.admin_mail_recipients = apply_multi(std::mem::take(&mut o.admin_mail_recipients), m);
     }
+    super::common::mark_replaced(&b, &mut o, &[("AdminMailRecipients", "/admin_mail_recipients".into())]);
     activesync::save_org(ctx.store, &o)
         .await
         .map_err(store_err)?;
@@ -255,7 +256,7 @@ pub(crate) async fn new_rule(ctx: &mut Ctx<'_>, b: Bound) -> Result<Out, Error> 
         .unwrap_or(Characteristic::DeviceType);
     let query = b.str("QueryString").unwrap_or_default().to_owned();
     let name = rule_name(&query, characteristic);
-    let mut rules = activesync::load_rules(ctx.store).await.map_err(store_err)?;
+    let mut rules = activesync::edit_rules(ctx.store).await.map_err(store_err)?;
     if rules.iter().any(|r| r.name.eq_ignore_ascii_case(&name)) {
         return Err(Error::new(format!(
             "Active Directory operation failed on {}. The object '{}' already exists.",
@@ -292,7 +293,7 @@ pub(crate) async fn get_rule(ctx: &mut Ctx<'_>, b: Bound) -> Result<Out, Error> 
 
 pub(crate) async fn set_rule(ctx: &mut Ctx<'_>, b: Bound) -> Result<Out, Error> {
     let ident = b.str("Identity").unwrap_or_default().to_owned();
-    let mut rules = activesync::load_rules(ctx.store).await.map_err(store_err)?;
+    let mut rules = activesync::edit_rules(ctx.store).await.map_err(store_err)?;
     let at = rules
         .iter()
         .position(|r| find_rule(std::slice::from_ref(r), &ident).is_some())
@@ -308,7 +309,7 @@ pub(crate) async fn set_rule(ctx: &mut Ctx<'_>, b: Bound) -> Result<Out, Error> 
 
 pub(crate) async fn remove_rule(ctx: &mut Ctx<'_>, b: Bound) -> Result<Out, Error> {
     let ident = b.str("Identity").unwrap_or_default().to_owned();
-    let mut rules = activesync::load_rules(ctx.store).await.map_err(store_err)?;
+    let mut rules = activesync::edit_rules(ctx.store).await.map_err(store_err)?;
     let at = rules
         .iter()
         .position(|r| find_rule(std::slice::from_ref(r), &ident).is_some())

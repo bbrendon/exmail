@@ -308,14 +308,20 @@ async fn shared_add(state: &AppState, actor: &Account, account: &Account, body: 
         return bad("ErrorInvalidRequest", "This is your own calendar.");
     }
     let Some(target) = snap.account(id) else { return bad("ErrorInvalidRequest", "The person was not found.") };
-    let mut list = addresses(state, account).await;
+    let list = addresses(state, account).await;
     let canonical = target.address.to_ascii_lowercase();
     if !list.iter().any(|a| a.eq_ignore_ascii_case(&canonical)) {
         if list.len() >= MAX_SHARED {
             return bad("ErrorInvalidRequest", "The list of calendars is full.");
         }
-        list.push(canonical.clone());
-        if let Err(e) = state.store.set_config(account.id, SHARED_KEY, Some(&json!(list))).await {
+        let added = state.store.update_config(account.id, SHARED_KEY, |current| {
+            let mut list = current.and_then(|v| v.as_array().cloned()).unwrap_or_default();
+            if !list.iter().any(|a| a.as_str().is_some_and(|a| a.eq_ignore_ascii_case(&canonical))) && list.len() < MAX_SHARED {
+                list.push(json!(canonical));
+            }
+            Ok(Some(Some(Value::Array(list))))
+        });
+        if let Err(e) = added.await {
             return store_error(e);
         }
     }
@@ -326,13 +332,15 @@ async fn shared_add(state: &AppState, actor: &Account, account: &Account, body: 
 
 async fn shared_remove(state: &AppState, account: &Account, address: &str) -> Response {
     let address = decode(address);
-    let mut list = addresses(state, account).await;
-    let before = list.len();
-    list.retain(|a| !a.eq_ignore_ascii_case(&address));
-    if list.len() == before {
+    if !addresses(state, account).await.iter().any(|a| a.eq_ignore_ascii_case(&address)) {
         return error(StatusCode::NOT_FOUND, "ErrorItemNotFound", "The calendar is not in the list.");
     }
-    match state.store.set_config(account.id, SHARED_KEY, Some(&json!(list))).await {
+    let removed = state.store.update_config(account.id, SHARED_KEY, |current| {
+        let mut list = current.and_then(|v| v.as_array().cloned()).unwrap_or_default();
+        list.retain(|a| !a.as_str().is_some_and(|a| a.eq_ignore_ascii_case(&address)));
+        Ok(Some(Some(Value::Array(list))))
+    });
+    match removed.await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => store_error(e),
     }
@@ -448,6 +456,8 @@ fn trustee_id(t: Trustee, user: Option<&Account>) -> String {
     match t {
         Trustee::Account(_) => user.map(|u| u.primary_address.clone()).unwrap_or_default(),
         Trustee::Group(id) => format!("group:{id}"),
+        // a folder ACL never holds a contact (it owns groups only)
+        Trustee::Contact(id) => format!("contact:{id}"),
         Trustee::Default => "default".into(),
         Trustee::Anonymous => "anonymous".into(),
     }
@@ -457,6 +467,7 @@ async fn mail_entry(state: &AppState, owner: &Account, ace: &ex_store::FolderAce
     let r = ace.rights;
     let (kind, name, address, removable) = match ace.trustee {
         Trustee::Account(id) if id == owner.id => return None,
+        Trustee::Contact(_) => return None,
         Trustee::Account(id) => {
             let u = state.store.account(id).await.ok()?;
             ("user", u.display_name.clone(), Some(u.primary_address.clone()), true)

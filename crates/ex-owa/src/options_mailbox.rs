@@ -25,8 +25,6 @@ const COUNTRIES: &str = include_str!("data/options_countries.json");
 const CMDLET_ERROR: i32 = 2;
 const PERMISSION_DENIED: i32 = 3;
 const INSUFFICIENT_PERMISSIONS: &str = "Insufficient permissions.";
-/// The longest password accepted (a bound on client input; AD's own limit is 256 characters).
-const MAX_PASSWORD: usize = 256;
 
 /// The shell environment of an OWA request (no device or rule back ends: these cmdlets need none).
 pub(crate) fn env(r: &Req) -> Env {
@@ -131,7 +129,7 @@ pub(crate) async fn set_mailbox(r: &Req, acct: &Account, req: &Value) -> Answer 
         return cmdlet_error("In order to change a password both the OldPassword and NewPassword parameters are required.");
     }
     if let (Some(old), Some(new), true) = (old, new, has_old)
-        && let Err(text) = change_password(r, target.id, old, new).await
+        && let Err(text) = ex_auth::change_password(&r.state.store, target.id, old, new).await
     {
         return cmdlet_error(text);
     }
@@ -141,39 +139,6 @@ pub(crate) async fn set_mailbox(r: &Req, acct: &Account, req: &Value) -> Answer 
         return cmdlet_error(&e.0);
     }
     Answer::Json(success(VERSION, json!({})))
-}
-
-const CHANGE_PASSWORD_INVALID_CREDENTIALS: &str = "The old password isn't correct. Please retype it. You have to type letters in passwords using the correct case.";
-const CHANGE_PASSWORD_INVALID_NEW_PASSWORD: &str = "The password you entered doesn't meet the minimum security requirements.";
-const CHANGE_PASSWORD_FAILED: &str =
-    "Your password couldn't be changed. Make sure the old password you typed is correct and that the new password meets the minimum security requirements.";
-
-/// `SetMailbox.ChangePassword`: the user's own password change, the old one checked first (`NetUserChangePassword`). A
-/// mailbox that signs in against Active Directory cannot change its password here: the generic failure.
-async fn change_password(r: &Req, account_id: i64, old: &str, new: &str) -> Result<(), &'static str> {
-    if old.chars().count() > MAX_PASSWORD {
-        return Err(CHANGE_PASSWORD_INVALID_CREDENTIALS);
-    }
-    if new.chars().count() > MAX_PASSWORD {
-        return Err(CHANGE_PASSWORD_INVALID_NEW_PASSWORD);
-    }
-    let store = &r.state.store;
-    let setting = ex_auth::auth_setting(store, account_id).await.map_err(|_| CHANGE_PASSWORD_FAILED)?;
-    let default = ex_auth::ldap().map(|l| l.config().default_auth).unwrap_or_default();
-    if ex_auth::effective_source(setting.as_ref(), default) != ex_core::config::AuthSource::Local {
-        return Err(CHANGE_PASSWORD_FAILED);
-    }
-    let account = store.account(account_id).await.map_err(|_| CHANGE_PASSWORD_FAILED)?;
-    let Some(hash) = account.password_hash else { return Err(CHANGE_PASSWORD_INVALID_CREDENTIALS) };
-    let pw = old.to_owned();
-    // Argon2 is slow on purpose: off the async workers.
-    let ok = tokio::task::spawn_blocking(move || ex_auth::verify_password(&pw, &hash)).await.unwrap_or(false);
-    if !ok {
-        return Err(CHANGE_PASSWORD_INVALID_CREDENTIALS);
-    }
-    ex_auth::set_password(store, account_id, new).await.map_err(|_| CHANGE_PASSWORD_FAILED)?;
-    tracing::info!(account_id, "mailbox password changed by its owner (OWA options)");
-    Ok(())
 }
 
 /// `CountryInfo.Parse`: the ISO 3166 two-letter name or the friendly name; the stored value is the two-letter name.

@@ -613,7 +613,7 @@ fn calendar_parts_of_itip_messages_are_hidden() {
 }
 
 fn forward_to(addr: &str) -> crate::forward::Forward {
-    crate::forward::Forward { forwardees: vec![(String::new(), addr.into())], notes: Some(("Please join".into(), false)), importance: None }
+    crate::forward::Forward { forwardees: vec![(String::new(), addr.into())], notes: Some(("Please join".into(), false)), ..Default::default() }
 }
 
 // An attendee's forward is a meeting request to the forwardee and

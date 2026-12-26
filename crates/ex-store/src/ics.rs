@@ -432,7 +432,7 @@ impl Store {
             .bind(pcl)
             .bind(account_id)
             .bind(item_id)
-            .execute(self.pool())
+            .execute(self.writer())
             .await?
             .rows_affected();
         if n == 0 { Err(Error::NotFound) } else { Ok(()) }
@@ -453,7 +453,7 @@ impl Store {
             .bind(pcl)
             .bind(account_id)
             .bind(folder_id)
-            .execute(self.pool())
+            .execute(self.writer())
             .await?
             .rows_affected();
         if n == 0 { Err(Error::NotFound) } else { Ok(()) }
@@ -470,7 +470,7 @@ impl Store {
             .bind(creator)
             .bind(account_id)
             .bind(item_id)
-            .execute(self.pool())
+            .execute(self.writer())
             .await?
             .rows_affected();
         if n == 0 { Err(Error::NotFound) } else { Ok(()) }
@@ -544,7 +544,7 @@ impl Store {
             .bind(modified_ms)
             .bind(account_id)
             .bind(item_id)
-            .execute(self.pool())
+            .execute(self.writer())
             .await?
             .rows_affected();
         if n == 0 { Err(Error::NotFound) } else { Ok(()) }
@@ -563,7 +563,7 @@ impl Store {
             .bind(modified_ms)
             .bind(account_id)
             .bind(folder_id)
-            .execute(self.pool())
+            .execute(self.writer())
             .await?
             .rows_affected();
         if n == 0 { Err(Error::NotFound) } else { Ok(()) }
@@ -651,7 +651,7 @@ fn parse_ics_lite(text: &str) -> Option<Vec<(IcsLite, Option<Vec<u8>>)>> {
 /// The plan rows of a folder as one JSON text (the columns are the narrow [`IcsLite`] ones). `floor`: only messages
 /// with a modseq at or above it; `None`: every message. `None` means the text was not one this reader understands.
 async fn ics_rows_json(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut sqlx::SqliteConnection,
     folder_id: i64,
     account_id: i64,
     floor: Option<i64>,
@@ -664,7 +664,7 @@ async fn ics_rows_json(
             )
             .bind(folder_id)
             .bind(account_id)
-            .fetch_one(&mut **tx)
+            .fetch_one(&mut *tx)
             .await?
         }
         Some(floor) => {
@@ -675,7 +675,7 @@ async fn ics_rows_json(
             .bind(folder_id)
             .bind(floor)
             .bind(account_id)
-            .fetch_one(&mut **tx)
+            .fetch_one(&mut *tx)
             .await?
         }
     };
@@ -684,12 +684,12 @@ async fn ics_rows_json(
 
 /// The ids of every message of a folder, folded into one JSON text (the order is not the plan's; it sorts anyway).
 async fn ics_ids_json(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut sqlx::SqliteConnection,
     folder_id: i64,
 ) -> Result<Option<Vec<i64>>> {
     let text: String = sqlx::query_scalar("SELECT COALESCE(json_group_array(id), '[]') FROM (SELECT id FROM item WHERE folder_id = ?)")
         .bind(folder_id)
-        .fetch_one(&mut **tx)
+        .fetch_one(&mut *tx)
         .await?;
     Ok(serde_json::from_str(&text).ok())
 }
@@ -697,7 +697,7 @@ async fn ics_ids_json(
 /// The imported SourceKeys of a folder, folded into one JSON text with their ids. An empty list means no message
 /// carries one (the common case); `None` means the text was not one this reader understands.
 async fn ics_keys_json(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut sqlx::SqliteConnection,
     folder_id: i64,
     account_id: i64,
 ) -> Result<Option<Vec<(i64, Option<Vec<u8>>)>>> {
@@ -707,7 +707,7 @@ async fn ics_keys_json(
     )
     .bind(account_id)
     .bind(folder_id)
-    .fetch_one(&mut **tx)
+    .fetch_one(&mut *tx)
     .await?;
     let Some(rows): Option<Vec<(i64, Option<String>)>> = serde_json::from_str(&text).ok() else {
         return Ok(None);

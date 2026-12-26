@@ -322,6 +322,7 @@ fn human_readable(state: &AppState, r: &Report<'_>, subject: &str, diagnostics: 
             _ => None,
         };
         if let Some(e) = expl {
+            let e = e.replace("{server}", &state.config.hostname);
             let _ = write!(text, "{e}\r\n");
             let _ = write!(html, "<br>\r\n</font>\r\n<font color=\"#000000\" size=\"3\" face=\"Arial\">{}<br>\r\n</font>\r\n<font color=\"#000000\" size=\"2\" face=\"Tahoma\">", html_escape(&e));
         }
@@ -441,13 +442,13 @@ fn full_body(kind: Kind, ret: Ret, size: usize, internal: bool) -> bool {
 /// Whether the address belongs to one of our accepted domains (the report is then addressed as the system
 /// mailbox, otherwise as the postmaster).
 pub fn is_internal(state: &AppState, addr: &str) -> bool {
-    state.config.domains.iter().any(|d| d.eq_ignore_ascii_case(delivery::domain_of(addr)))
+    state.accepted_domains().is_internal(delivery::domain_of(addr))
 }
 
 /// Builds the report message.
 pub fn build(state: &AppState, r: &Report<'_>, diagnostics: bool) -> Vec<u8> {
     let host = &state.config.hostname;
-    let domain = state.config.domains.first().cloned().unwrap_or_else(|| host.clone());
+    let domain = state.default_domain().unwrap_or_else(|| host.clone());
     let internal = is_internal(state, r.to);
     let subject = mime::header_value(r.original, "subject").unwrap_or_default();
     let mid = mime::header_value(r.original, "message-id");
@@ -619,18 +620,27 @@ pub async fn send(state: &AppState, account_id: Option<i64>, r: &Report<'_>) {
         .unwrap_or(true);
     let bytes = build(state, &r, diagnostics);
     // The report is a message of its own: its events and its Network-Message-Id are its own.
-    let ids = crate::track::Ids::of(&bytes);
+    let ids = crate::track::Ids { originating: true, ..crate::track::Ids::of(&bytes) };
     // Message tracking: a delivery status notification was generated.
     {
         let mut e = crate::track::base(state, "DSN", "DSN", &ids, &bytes);
         e.recipients = vec![to.clone()];
         e.recipient_count = Some(1);
-        e.sender = "postmaster".into();
+        e.sender = crate::track::p2_sender(&bytes);
+        e.source_context = match r.kind {
+            Kind::Failed => "Failure",
+            Kind::Delayed => "Delay",
+            Kind::Relayed => "Relay",
+            Kind::Delivered => "Delivery",
+            Kind::Expanded => "Expansion",
+        }
+        .into();
+        e.reference = mime::header_value(r.original, "message-id").into_iter().collect();
         e.directionality = "Originating".into();
-        e.message_info = format!("{:?}", r.kind);
+        e.message_info = r.rcpts.iter().take(500).map(|c| format!("<{}>:<{}>", c.address, c.diagnostic.replace(['\r', '\n'], " "))).collect::<Vec<_>>().join("|");
         crate::track::log(state).record(&e);
     }
-    let domain = state.config.domains.first().cloned().unwrap_or_else(|| state.config.hostname.clone());
+    let domain = state.default_domain().unwrap_or_else(|| state.config.hostname.clone());
     let loopback = Some(std::net::IpAddr::from([127, 0, 0, 1]));
     let inb = delivery::Inbound {
         helo: state.config.hostname.clone(),

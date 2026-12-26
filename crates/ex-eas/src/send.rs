@@ -463,6 +463,7 @@ async fn send_inner(ctx: &Ctx, cmd: Cmd, sub: &Submission) -> Result<(), (i64, S
         mime = compose_smart(&sub.mime, &original, cmd == Cmd::SmartForward, sub.replace_mime).ok_or((107, "unparsable MIME".to_owned()))?;
         source_item = Some(item);
     }
+    let mime = ex_smtp::sender_as_from(&mime);
     // Anything that is not a message simply has no recipients.
     if MessageParser::new().parse(&mime).is_none() {
         return Err((119, "no recipient".into()));
@@ -484,6 +485,8 @@ async fn send_inner(ctx: &Ctx, cmd: Cmd, sub: &Submission) -> Result<(), (i64, S
             }
             Err(e) => tracing::warn!(error = %e, "no Sent Items folder"),
         }
+    } else if let Err(e) = ctx.store().keep_sent_without_copy(ctx.aid(), &mime).await {
+        tracing::warn!(error = %e, "a sent message of a held mailbox was not kept");
     }
     if let Some(item) = source_item {
         // A calendar original is left alone.

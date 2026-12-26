@@ -48,8 +48,6 @@ IGNORED = [
     r"appsforoffice\.microsoft\.com",
     r"resources/locale/en/owa-(calendar|groups|extensibility)-strings\.json",
     r"Failed to execute 'json' on 'Response': Unexpected end of JSON input",
-    # Not implemented yet (analysis/90-owa.md, open items): the lab answers this call; the client ignores the failure.
-    r"action=CreatePersona",
 ]
 
 
@@ -105,10 +103,11 @@ def logon(page, args, base, user, password):
         shot(page, args, f"{user}-2-language")
         page.select_option("select[name=lcid]", index=0) if page.locator("select[name=lcid]").count() else None
         page.select_option("select[name=localeName]", "en-US") if page.locator("select[name=localeName]").count() else None
-        page.select_option("select[name=tzid]", "UTC")
+        page.select_option("select[name=tzid]", getattr(args, "zone", "UTC"))
         with page.expect_navigation(timeout=args.timeout * 1000):
             page.click("input[type=button], input[type=submit], .btn")
-    page.wait_for_url(re.compile(r"/owa/?(\?.*)?$"), timeout=args.timeout * 1000)
+    # The client writes its place into the fragment (`#path=/mail`) as soon as it runs.
+    page.wait_for_url(re.compile(r"/owa/?([?#].*)?$"), timeout=args.timeout * 1000)
 
 
 def wait_inbox(page, args, user):

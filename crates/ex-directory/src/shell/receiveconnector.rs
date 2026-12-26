@@ -116,6 +116,11 @@ fn range_text(s: &str) -> Result<String, String> {
     receive::parse_range(s).map(|r| r.3)
 }
 
+/// `ADObjectId.ObjectGuid` of a connector (stable from its server and name; the control panel identifies a connector by it).
+pub(crate) fn guid(c: &ReceiveConnector, fqdn: &str) -> String {
+    crate::rbac_model::name_guid("ReceiveConnector", &identity(c, fqdn))
+}
+
 pub(crate) fn identity(c: &ReceiveConnector, fqdn: &str) -> String {
     format!("{}\\{}", receive::machine_name(fqdn), c.name)
 }
@@ -165,7 +170,7 @@ pub(crate) fn find(ctx: &Ctx<'_>, all: &[ReceiveConnector], ident: &str) -> Resu
     }
     let name = parts[parts.len() - 1];
     all.iter()
-        .position(|c| c.name.eq_ignore_ascii_case(name))
+        .position(|c| c.name.eq_ignore_ascii_case(name) || (parts.len() == 1 && guid(c, &ctx.env.hostname).eq_ignore_ascii_case(name)))
         .ok_or_else(|| not_found(ctx, ident))
 }
 
@@ -455,6 +460,8 @@ fn object(ctx: &Ctx<'_>, c: &ReceiveConnector) -> Obj {
     };
     let mut o = Obj::new()
         .with("Identity", Cell::text(identity(c, fqdn)))
+        .with("Guid", Cell::text(guid(c, fqdn)))
+        .with("WhenChanged", super::remotedomain::time(c.changed, false))
         .with("Name", Cell::text(&c.name))
         .with("Server", Cell::text(receive::machine_name(fqdn)))
         .with("TransportRole", Cell::text(&c.transport_role))
@@ -584,7 +591,7 @@ pub(crate) async fn new_receive_connector(ctx: &mut Ctx<'_>, b: Bound) -> Result
         }
         _ => {}
     }
-    let mut all = receive::load(ctx.store, &ctx.env.hostname).await?;
+    let mut all = receive::edit(ctx.store, &ctx.env.hostname).await?;
     let mut c = ReceiveConnector::new(&name, &ctx.env.hostname);
     // `InitializeDefaults`: the defaults that depend on the usage, applied before the parameters win.
     let (perms, mech) = match usage {
@@ -633,7 +640,7 @@ pub(crate) async fn new_receive_connector(ctx: &mut Ctx<'_>, b: Bound) -> Result
         }
     }
     if let Some(d) = b.str("DefaultDomain") {
-        match ctx.env.domains.iter().find(|x| x.eq_ignore_ascii_case(d)) {
+        match ctx.accepted_names().iter().find(|x| x.eq_ignore_ascii_case(d)) {
             Some(x) => c.default_domain = Some(x.clone()),
             None => {
                 return Err(Error::new(format!(
@@ -650,8 +657,9 @@ pub(crate) async fn new_receive_connector(ctx: &mut Ctx<'_>, b: Bound) -> Result
             dn(ctx, &name)
         )));
     }
+    c.changed = chrono::Utc::now().timestamp();
     all.push(c.clone());
-    receive::save(ctx.store, &all).await?;
+    receive::save_changes(ctx.store, &all).await?;
     Ok(Out::table(vec![object(ctx, &c)], VIEW))
 }
 
@@ -659,7 +667,12 @@ pub(crate) async fn get_receive_connector(ctx: &mut Ctx<'_>, b: Bound) -> Result
     if let Some(s) = b.str("Server") {
         check_server(ctx, s)?;
     }
-    let all = receive::load(ctx.store, &ctx.env.hostname).await?;
+    let mut all = receive::load(ctx.store, &ctx.env.hostname).await?;
+    // the default connectors, which nothing stamped
+    let installed = ctx.store.server_installed().await?;
+    for c in all.iter_mut().filter(|c| c.changed == 0) {
+        c.changed = installed;
+    }
     let out: Vec<&ReceiveConnector> = match b.str("Identity") {
         Some(i) => vec![&all[find(ctx, &all, i)?]],
         None => all.iter().collect(),
@@ -672,14 +685,14 @@ pub(crate) async fn get_receive_connector(ctx: &mut Ctx<'_>, b: Bound) -> Result
 
 pub(crate) async fn set_receive_connector(ctx: &mut Ctx<'_>, b: Bound) -> Result<Out, Error> {
     let ident = b.str("Identity").unwrap_or_default().to_owned();
-    let mut all = receive::load(ctx.store, &ctx.env.hostname).await?;
+    let mut all = receive::edit(ctx.store, &ctx.env.hostname).await?;
     let pos = find(ctx, &all, &ident)?;
     let mut c = all[pos].clone();
     let g = apply(&mut c, &b)?;
     if b.has("DefaultDomain") {
         match b.str("DefaultDomain") {
             None => c.default_domain = None,
-            Some(d) => match ctx.env.domains.iter().find(|x| x.eq_ignore_ascii_case(d)) {
+            Some(d) => match ctx.accepted_names().iter().find(|x| x.eq_ignore_ascii_case(d)) {
                 Some(x) => c.default_domain = Some(x.clone()),
                 None => {
                     return Err(Error::new(format!(
@@ -699,16 +712,18 @@ pub(crate) async fn set_receive_connector(ctx: &mut Ctx<'_>, b: Bound) -> Result
     if g.perms {
         c.strip_group_rights();
     }
+    c.changed = chrono::Utc::now().timestamp();
     all[pos] = c;
-    receive::save(ctx.store, &all).await?;
+    super::common::mark_replaced(&b, &mut all, &[("Bindings", format!("/{pos}/bindings")), ("RemoteIPRanges", format!("/{pos}/remote_ip_ranges"))]);
+    receive::save_changes(ctx.store, &all).await?;
     Ok(Out::none())
 }
 
 pub(crate) async fn remove_receive_connector(ctx: &mut Ctx<'_>, b: Bound) -> Result<Out, Error> {
     let ident = b.str("Identity").unwrap_or_default().to_owned();
-    let mut all = receive::load(ctx.store, &ctx.env.hostname).await?;
+    let mut all = receive::edit(ctx.store, &ctx.env.hostname).await?;
     let pos = find(ctx, &all, &ident)?;
     all.remove(pos);
-    receive::save(ctx.store, &all).await?;
+    receive::save_changes(ctx.store, &all).await?;
     Ok(Out::none())
 }

@@ -186,11 +186,18 @@ pub async fn add_shared_folders(r: &Req, acct: &Account, req: &Value) -> Answer 
     if other.id == acct.id {
         return Answer::Fault("OwaInvalidOperationException", "Cannot open own folder");
     }
-    let mut list = other_mailboxes(&r.state, acct).await;
+    let list = other_mailboxes(&r.state, acct).await;
     if !list.iter().any(|e| e["PrincipalSMTPAddress"].as_str().is_some_and(|a| a.eq_ignore_ascii_case(address))) && list.len() < OTHER_MAILBOX_MAX {
         let name = req["displayName"].as_str().unwrap_or_default().chars().take(256).collect::<String>();
-        list.push(json!({"DisplayName": name, "PrincipalSMTPAddress": address}));
-        if r.state.store.set_config(acct.id, OTHER_MAILBOX_KEY, Some(&Value::Array(list))).await.is_err() {
+        let entry = json!({"DisplayName": name, "PrincipalSMTPAddress": address});
+        let added = r.state.store.update_config(acct.id, OTHER_MAILBOX_KEY, |current| {
+            let mut list = current.and_then(|v| v.as_array().cloned()).unwrap_or_default();
+            if !list.iter().any(|e| e["PrincipalSMTPAddress"].as_str().is_some_and(|a| a.eq_ignore_ascii_case(address))) && list.len() < OTHER_MAILBOX_MAX {
+                list.push(entry);
+            }
+            Ok(Some(Some(Value::Array(list))))
+        });
+        if added.await.is_err() {
             return store_error();
         }
     }
@@ -203,10 +210,13 @@ pub async fn remove_shared_folders(r: &Req, acct: &Account, req: &Value) -> Answ
     if address.trim().is_empty() {
         return boolean(false);
     }
-    let mut list = other_mailboxes(&r.state, acct).await;
-    let before = list.len();
-    list.retain(|e| !e["PrincipalSMTPAddress"].as_str().is_some_and(|a| a.eq_ignore_ascii_case(address)));
-    if list.len() != before && r.state.store.set_config(acct.id, OTHER_MAILBOX_KEY, Some(&Value::Array(list))).await.is_err() {
+    let removed = r.state.store.update_config(acct.id, OTHER_MAILBOX_KEY, |current| {
+        let Some(mut list) = current.and_then(|v| v.as_array().cloned()) else { return Ok(None) };
+        let before = list.len();
+        list.retain(|e| !e["PrincipalSMTPAddress"].as_str().is_some_and(|a| a.eq_ignore_ascii_case(address)));
+        Ok((list.len() != before).then_some(Some(Value::Array(list))))
+    });
+    if removed.await.is_err() {
         return store_error();
     }
     boolean(true)

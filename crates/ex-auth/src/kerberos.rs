@@ -559,8 +559,10 @@ pub async fn account_for(
 ) -> Result<ex_store::Account, AuthError> {
     let upn = format!("{user}@{}", realm.to_ascii_lowercase());
     if domains.iter().any(|d| upn.ends_with(&format!("@{}", d.to_ascii_lowercase()))) {
-        match login_account(store, &upn, default_domain).await {
+        // A refused account is not passed over for another one of the same user name.
+        match crate::find_login(store, &upn, default_domain).await {
             Err(AuthError::BadCredentials) => {}
+            Ok(a) => return crate::refuse_blocked(store, a).await,
             other => return other,
         }
     }

@@ -371,7 +371,7 @@ async fn series_master_shows_occurrence_lists_and_time_zone_definition() {
     let w = world().await;
     let m = seed_calendar(&w, &berlin_series_with_exceptions()).await;
     let id = crate::ids::encode_item(&crate::ids::IdCtx { guid: ex_core::ids::mailbox_guid("alice@example.test"), address: "alice@example.test".into(), smtp_based: false }, m.id);
-    let get = format!(r#"<m:GetItem><m:ItemShape><t:BaseShape>AllProperties</t:BaseShape></m:ItemShape><m:ItemIds><t:ItemId Id="{id}"/></m:ItemIds></m:GetItem>"#);
+    let get = format!(r#"<m:GetItem><m:ItemShape><t:BaseShape>AllProperties</t:BaseShape><t:AdditionalProperties><t:FieldURI FieldURI="calendar:StartTimeZone"/></t:AdditionalProperties></m:ItemShape><m:ItemIds><t:ItemId Id="{id}"/></m:ItemIds></m:GetItem>"#);
     let (_, _, d) = call_as(&w.e, "alice@example.test", &get).await;
     assert_eq!(first(&d, "CalendarItemType").trimmed(), "RecurringMaster");
     let modified = first(&d, "ModifiedOccurrences");

@@ -56,7 +56,7 @@ impl Store {
         removes: &[i64],
     ) -> Result<Vec<i64>> {
         self.folder(account_id, folder_id).await?;
-        let mut tx = self.pool().begin().await?;
+        let mut tx = self.begin_write().await?;
         if replace {
             sqlx::query("DELETE FROM rule WHERE account_id = ? AND folder_id = ?")
                 .bind(account_id)
@@ -143,7 +143,7 @@ impl Store {
             .bind(account_id)
             .bind(folder_id)
             .bind(rule_id)
-            .execute(self.pool())
+            .execute(self.writer())
             .await?;
         Ok(())
     }

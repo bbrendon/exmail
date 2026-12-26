@@ -139,6 +139,7 @@ pub(crate) async fn get_mobile_device_statistics(r: &Req, acct: &Account, req: &
     } else {
         Vec::new()
     };
+    let policy_name = ex_directory::mobilepolicy::effective(&r.state.store, acct.id).await.ok().flatten().map_or_else(|| "Default".to_owned(), |p| p.name);
     let devices: Vec<Value> = stats
         .iter()
         .map(|s| {
@@ -178,7 +179,7 @@ pub(crate) async fn get_mobile_device_statistics(r: &Req, acct: &Account, req: &
             put("IsRemoteWipeSupported", json!(d.remote_wipe_supported));
             put("Status", json!(s.status));
             put("StatusNote", json!(s.status_note));
-            put("DevicePolicyApplied", ident("Default"));
+            put("DevicePolicyApplied", ident(&policy_name));
             put("NumberOfFoldersSynced", json!(d.folders_synced));
             put("DevicePolicyApplicationStatus", json!(d.policy_application_status));
             Value::Object(m)

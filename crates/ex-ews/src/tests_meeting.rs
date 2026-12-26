@@ -592,3 +592,19 @@ async fn a_counter_proposal_shows_on_the_organizers_attendee() {
     assert!(text_of(att, "ProposedStart").starts_with("2026-12-20T09:00:00"), "{text}");
     assert!(text_of(att, "ProposedEnd").starts_with("2026-12-20T10:00:00"));
 }
+
+/// A response sent without a copy (`SendOnly`) is kept in Recoverable Items\Purges under a hold, and nowhere else.
+#[tokio::test]
+async fn a_hold_keeps_a_meeting_response_sent_without_a_copy() {
+    let e = world().await;
+    let st = &e.state.store;
+    let bob = st.account_by_address("bob@example.test").await.unwrap().unwrap().id;
+    st.set_attr(bob, ex_store::quota::attrs::LITIGATION_HOLD, "true", ex_store::Source::Local).await.unwrap();
+    call_as(&e, "alice@example.test", &create(r#"SendMeetingInvitations="SendOnlyToAll""#, "Plan", 3, 10, &attendee("RequiredAttendees", "bob@example.test"))).await;
+    let item = listing(&e, "bob@example.test", "calendar").await.remove(0).0;
+    let (_, text, d) = call_as(&e, "bob@example.test", &respond("DeclineItem", "SendOnly", &item, "no")).await;
+    assert_eq!(codes(&d), vec!["NoError"], "{text}");
+    let kept = st.dumpster_items(bob, ex_store::DumpsterFolder::Purges).await.unwrap();
+    assert_eq!(kept.iter().filter(|i| i.item.item_class == "IPM.Schedule.Meeting.Resp.Neg").count(), 1, "{kept:?}");
+    assert!(listing(&e, "bob@example.test", "sentitems").await.is_empty());
+}

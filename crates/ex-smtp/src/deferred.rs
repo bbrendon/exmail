@@ -117,7 +117,9 @@ async fn send_one(state: &AppState, account: &ex_store::Account, item_id: i64, n
     let Ok(raw) = state.store.item_content(&item).await else { return false };
     // Dated when it goes out (Exchange stamps the client submit time at submission): `submit` adds the Date.
     let raw = crate::mime::remove_header(&raw, "date");
-    match delivery::submit(state, account, &raw, &envelope.recipients).await {
+    // A held vote still carries its properties when it goes out (`SubmissionItemBase.CopyContentTo`).
+    let vote = crate::moderation::item_vote(state, account.id, item_id).await;
+    match delivery::submit_with_history(state, account, &raw, &envelope.recipients, Vec::new(), delivery::Forwarding { vote, ..Default::default() }).await {
         Ok(copy) => {
             if envelope.save
                 && let Some(kept) = sent_copy(state, account, &envelope, &copy).await

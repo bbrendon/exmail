@@ -112,6 +112,13 @@ fn write_transition(o: &mut Out, t: &EwsTransition) {
 /// Writes `<t:{tag} Id=".." Name="..">` with periods and transitions. `id` is whatever the item stores (a
 /// Windows or IANA name); an unknown name renders as UTC rules with that id. `rules` are the item's own rules
 /// for a zone no database knows.
+/// The id and display name a zone of an item is answered with (`StartTimeZoneId`, `TimeZone`).
+pub fn id_and_name(id: &str) -> (String, String) {
+    let win = Zone::resolve(id).and_then(|z| z.windows_name()).unwrap_or_else(|| id.to_owned());
+    let name = display_name(&win);
+    (win, name)
+}
+
 pub fn write_definition(o: &mut Out, tag: &str, id: &str, rules: Option<&ZoneRules>) {
     // Lab: the definition of a UTC item is the UTC rule (`Id` tzone://Microsoft/Utc, one period tzrule://Microsoft/UtcRule).
     if id.eq_ignore_ascii_case("UTC") || id.eq_ignore_ascii_case("tzone://Microsoft/Utc") {

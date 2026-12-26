@@ -369,32 +369,59 @@ impl LdapAuth {
         up
     }
 
+    /// One connection to `url`, TLS or StartTLS as configured.
+    async fn open(&self, url: &str) -> Result<ldap3::Ldap, String> {
+        let starttls = url.starts_with("ldap://") && !self.cfg.allow_plaintext;
+        let timeout = Duration::from_secs(self.cfg.connect_timeout_secs);
+        let settings = LdapConnSettings::new()
+            .set_conn_timeout(timeout)
+            .set_connector(self.tls.clone())
+            .set_starttls(starttls);
+        match tokio::time::timeout(timeout * 2, LdapConnAsync::with_settings(settings, url)).await {
+            Ok(Ok((conn, ldap))) => {
+                tokio::spawn(async move {
+                    if let Err(e) = conn.drive().await {
+                        debug!(error = %e, "LDAP connection ended");
+                    }
+                });
+                Ok(ldap)
+            }
+            Ok(Err(e)) => Err(format!("{url}: {e}")),
+            Err(_) => Err(format!("{url}: connect timed out")),
+        }
+    }
+
+    /// The global catalog servers: `gc_urls`, or the domain controllers on the catalog's ports.
+    fn catalog_urls(&self) -> Vec<String> {
+        if !self.cfg.gc_urls.is_empty() {
+            return self.cfg.gc_urls.clone();
+        }
+        self.cfg.urls.iter().filter_map(|u| catalog_url(u)).collect()
+    }
+
+    /// A connection to a global catalog server, bound as the service account.
+    pub(crate) async fn catalog_connection(&self) -> Result<ldap3::Ldap, Failure> {
+        let mut last = String::from("no global catalog server configured");
+        for url in self.catalog_urls() {
+            match self.open(&url).await {
+                Ok(ldap) => return self.bind_service(ldap).await,
+                Err(e) => last = e,
+            }
+        }
+        Err(self.unavailable(last))
+    }
+
     /// Opens a connection to the first reachable domain controller (TLS or StartTLS as configured).
     async fn connect(&self) -> Result<ldap3::Ldap, Failure> {
         let mut last = String::from("no domain controller configured");
         for i in self.url_order() {
             let url = &self.cfg.urls[i];
-            let starttls = url.starts_with("ldap://") && !self.cfg.allow_plaintext;
-            let timeout = Duration::from_secs(self.cfg.connect_timeout_secs);
-            let settings = LdapConnSettings::new()
-                .set_conn_timeout(timeout)
-                .set_connector(self.tls.clone())
-                .set_starttls(starttls);
-            let attempt =
-                tokio::time::timeout(timeout * 2, LdapConnAsync::with_settings(settings, url))
-                    .await;
-            match attempt {
-                Ok(Ok((conn, ldap))) => {
-                    tokio::spawn(async move {
-                        if let Err(e) = conn.drive().await {
-                            debug!(error = %e, "LDAP connection ended");
-                        }
-                    });
+            match self.open(url).await {
+                Ok(ldap) => {
                     self.down.lock().unwrap_or_else(|e| e.into_inner())[i] = None;
                     return Ok(ldap);
                 }
-                Ok(Err(e)) => last = format!("{url}: {e}"),
-                Err(_) => last = format!("{url}: connect timed out"),
+                Err(e) => last = e,
             }
             warn!(%url, error = %last, "LDAP connection failed");
             self.down.lock().unwrap_or_else(|e| e.into_inner())[i] =
@@ -428,10 +455,14 @@ impl LdapAuth {
                 }
             }
         }
+        let ldap = self.connect().await?;
+        self.bind_service(ldap).await
+    }
+
+    async fn bind_service(&self, mut ldap: ldap3::Ldap) -> Result<ldap3::Ldap, Failure> {
         let (Some(dn), Some(pw)) = (&self.cfg.bind_dn, &self.service_password) else {
             return Err(self.unavailable("service account not configured"));
         };
-        let mut ldap = self.connect().await?;
         match ldap
             .with_timeout(self.op_timeout())
             .simple_bind(dn, &pw.0)
@@ -530,8 +561,36 @@ impl LdapAuth {
     }
 }
 
+/// The global catalog on the host of the domain controller URL `url`.
+fn catalog_url(url: &str) -> Option<String> {
+    let (scheme, port, host) = match (url.strip_prefix("ldaps://"), url.strip_prefix("ldap://")) {
+        (Some(h), _) => ("ldaps", 3269, h),
+        (None, Some(h)) => ("ldap", 3268, h),
+        _ => return None,
+    };
+    let host = host.trim_end_matches('/');
+    let host = match host.rsplit_once(':') {
+        Some((h, p)) if !p.contains(']') && !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => h,
+        _ => host,
+    };
+    Some(format!("{scheme}://{host}:{port}"))
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_catalog_is_the_same_host_on_its_own_port() {
+        for (url, gc) in [
+            ("ldaps://dc1.contoso.com", "ldaps://dc1.contoso.com:3269"),
+            ("ldaps://dc1:636/", "ldaps://dc1:3269"),
+            ("ldap://192.0.2.1:389", "ldap://192.0.2.1:3268"),
+            ("ldap://[::1]", "ldap://[::1]:3268"),
+            ("ldap://[fe80::1]:389", "ldap://[fe80::1]:3268"),
+        ] {
+            assert_eq!(super::catalog_url(url).as_deref(), Some(gc), "{url}");
+        }
+    }
+
     use super::*;
 
     const ERR_52E: &str =

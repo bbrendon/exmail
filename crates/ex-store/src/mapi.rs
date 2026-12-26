@@ -23,7 +23,7 @@ use crate::store::{
 };
 use crate::{Error, Flags, Folder, Item, Result, Store};
 use chrono::{DateTime, Utc};
-use sqlx::{Sqlite, Transaction};
+
 use std::collections::HashMap;
 use uuid::Uuid;
 
@@ -438,13 +438,13 @@ pub const PEOPLE_DISTINGUISHED: &[&str] = &[
 /// Creates the missing internal folders of an account inside `tx`. They get the account's current modseq
 /// (no change number is consumed: they are part of the mailbox's initial state).
 pub(crate) async fn ensure_special_folders_tx(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut sqlx::SqliteConnection,
     account_id: i64,
 ) -> Result<()> {
     let existing: Vec<(i64, Option<String>, Option<String>)> =
         sqlx::query_as("SELECT id, special, role FROM folder WHERE account_id = ? AND deleted = 0 AND (special IS NOT NULL OR role IN ('root', 'msgfolderroot', 'contacts'))")
             .bind(account_id)
-            .fetch_all(&mut **tx)
+            .fetch_all(&mut *tx)
             .await?;
     let mut ids: HashMap<String, i64> = HashMap::new();
     for (id, special, role) in existing {
@@ -457,7 +457,7 @@ pub(crate) async fn ensure_special_folders_tx(
     for key in RELEASED_SPECIAL_FOLDERS {
         if let Some(id) = ids.remove(*key) {
             let modseq = next_modseq(tx, account_id).await?;
-            sqlx::query("UPDATE folder SET special = NULL, hidden = 0, folder_class = '', modseq = ? WHERE id = ?").bind(modseq).bind(id).execute(&mut **tx).await?;
+            sqlx::query("UPDATE folder SET special = NULL, hidden = 0, folder_class = '', modseq = ? WHERE id = ?").bind(modseq).bind(id).execute(&mut *tx).await?;
         }
     }
     // A folder a client hid with PidTagAttributeHidden before the folder row followed that property (Outlook hides the
@@ -468,7 +468,7 @@ pub(crate) async fn ensure_special_folders_tx(
     )
     .bind(account_id)
     .bind(ATTR_HIDDEN as i64)
-    .execute(&mut **tx)
+    .execute(&mut *tx)
     .await?;
     // Folders of an earlier build whose container class differed from Exchange's (lab: Common Views, Finder, Views, Shortcuts,
     // Schedule, Deferred Action and Spooler Queue have none; `DefaultFolderValidator.MessageFolderGenericTypeValidator` gives
@@ -479,7 +479,7 @@ pub(crate) async fn ensure_special_folders_tx(
                 .bind(new_class)
                 .bind(id)
                 .bind(old_class)
-                .execute(&mut **tx)
+                .execute(&mut *tx)
                 .await?;
         }
     }
@@ -509,7 +509,7 @@ pub(crate) async fn ensure_special_folders_tx(
             .bind(id)
             .bind(*tag as i64)
             .bind(*value)
-            .execute(&mut **tx)
+            .execute(&mut *tx)
             .await?;
         }
         ids.insert((*key).to_owned(), id);
@@ -545,7 +545,7 @@ const MAX_NAME_SUFFIX: usize = 100;
 /// and ActiveSync, so adopting a folder a user made would hide it from them: it is left alone and the default folder gets
 /// the next free name. `None` when every candidate name is taken.
 async fn place_default_folder(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut sqlx::SqliteConnection,
     account_id: i64,
     parent_id: i64,
     name: &str,
@@ -563,7 +563,7 @@ async fn place_default_folder(
             .bind(account_id)
             .bind(parent_id)
             .bind(&candidate)
-            .fetch_optional(&mut **tx)
+            .fetch_optional(&mut *tx)
             .await?;
         if taken.is_none() {
             return Ok(Some(
@@ -637,7 +637,7 @@ pub struct MessageUpdate {
 }
 
 pub(crate) async fn set_overlay_tx(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut sqlx::SqliteConnection,
     table: Table,
     owner: i64,
     set: &[PropBlob],
@@ -657,20 +657,20 @@ pub(crate) async fn set_overlay_tx(
         sqlx::query(del)
             .bind(owner)
             .bind(*id as i64)
-            .execute(&mut **tx)
+            .execute(&mut *tx)
             .await?;
     }
     for p in set {
         sqlx::query(del)
             .bind(owner)
             .bind((p.tag >> 16) as i64)
-            .execute(&mut **tx)
+            .execute(&mut *tx)
             .await?;
         sqlx::query(ins)
             .bind(owner)
             .bind(p.tag as i64)
             .bind(&p.value)
-            .execute(&mut **tx)
+            .execute(&mut *tx)
             .await?;
     }
     Ok(())
@@ -1359,6 +1359,7 @@ impl Store {
             Some(s) => self.index_text(&s.subject, &s.from, &s.to, new.raw.as_deref()),
             None => self.index_text(&new.subject, "", "", None),
         };
+        self.check_public_save(folder_id, &class, size.max(0) as u64).await?;
         let msg_size = match &new.raw {
             Some(raw) => crate::msgsize::mime_base(raw, &class),
             None => crate::msgsize::props_base(&new.subject, &new.props),
@@ -1470,10 +1471,33 @@ impl Store {
         } else {
             None
         };
+        if dirty {
+            let size = match (&up.raw, &up.props) {
+                (Some(raw), _) => raw.len() as u64,
+                (None, Some(p)) if item.blob.is_none() => p.to_string().len() as u64,
+                _ => item.size.max(0) as u64,
+            };
+            self.check_public_item_size(item.folder_id, up.item_class.as_deref().unwrap_or(&item.item_class), size).await?;
+        }
+        let change = crate::versions::Proposed {
+            subject: up.subject.as_deref(),
+            raw: up.raw.as_deref(),
+            props: up.props.as_ref(),
+            overlay_set: &up.overlay_set,
+            overlay_delete: &up.overlay_delete,
+            dates: up.sent_at.is_some_and(|t| Some(t) != item.sent_at) || up.received_at.is_some_and(|t| t != item.received_at),
+            untracked: up.item_class.as_ref().is_some_and(|c| *c != item.item_class)
+                || up.keywords.as_ref().is_some_and(|k| *k != item.keywords)
+                || up.flags.is_some_and(|f| (f.0 ^ item.flags.0) & !(Flags::SEEN.0 | Flags::ASSOCIATED.0) != 0),
+        };
+        let version = self.hold_change(&item, &change).await?;
         let mut tx = self.begin_write().await?;
         let modseq = next_modseq(&mut tx, account_id).await?;
         if let Some(plan) = &plan {
             Self::calendar_log_before_tx(&mut tx, &item, plan, modseq).await?;
+        }
+        if let Some(v) = version {
+            Self::save_version_tx(&mut tx, &item, v, modseq).await?;
         }
         let prev_change_cn: i64 = sqlx::query_scalar("SELECT change_cn FROM item WHERE id = ?")
             .bind(item_id)
@@ -1625,6 +1649,9 @@ impl Store {
         let item = self.item(account_id, item_id).await?;
         if !item.flags.contains(Flags::ASSOCIATED) {
             return self.delete_item(account_id, item_id).await;
+        }
+        if self.hold(account_id).await?.any() {
+            return self.purge_item(account_id, item_id).await;
         }
         let mut tx = self.begin_write().await?;
         let modseq = next_modseq(&mut tx, account_id).await?;

@@ -31,6 +31,10 @@
 //!   (ForwardingSmtpAddress) and `deliverAndRedirect` (DeliverToMailboxAndForward), stored as `Set-Mailbox` stores them.
 //!   A dry run lists every mailbox AD gives forwarding.
 //!
+//! * A mailbox whose AD user is gone (no object with its `objectGUID` anywhere in its domain) is disconnected, its
+//!   archive with it, and connected again when that user is back within the database's `MailboxRetention`; after it
+//!   the mailbox is destroyed. A disabled, moved, renamed or filtered-out user is not gone (analysis/124).
+//!
 //! Everything is read first; nothing is written unless the whole read succeeded, so an unreachable or misbehaving
 //! directory leaves the last synchronised state untouched. Only objects with source `ad` are changed or removed.
 
@@ -41,7 +45,7 @@ use ex_directory::{
     shell::{DELIVER_TO_MAILBOX_AND_FORWARD, FORWARDING_ADDRESS, FORWARDING_SMTP_ADDRESS},
 };
 use ex_store::{
-    AccountKind, GroupList, GroupUpdate, Member, NewGroup, Source, Store, Trustee, attrs,
+    AccountKind, Disconnect, GroupList, GroupUpdate, Member, NewGroup, Source, Store, Trustee, attrs,
 };
 use ldap3::{Scope, SearchEntry, adapters::PagedResults};
 use std::{
@@ -108,7 +112,19 @@ pub struct SyncSummary {
     pub accounts_adopted: usize,
     pub accounts_created: usize,
     pub accounts_updated: usize,
+    /// AD mailboxes disconnected because their user is gone.
     pub accounts_missing: usize,
+    /// AD mailboxes whose user looks deleted but that were not disconnected, because too many did at once.
+    pub missing_held: usize,
+    /// Mailboxes whose user is not in its domain, where the rest of the forest could not be asked, and why.
+    pub missing_undecided: Undecided,
+    /// Disconnected mailboxes connected again because their user is back, and destroyed because it is not and
+    /// `MailboxRetention` has passed.
+    pub accounts_reconnected: usize,
+    pub accounts_purged: usize,
+    /// Dry run only: the addresses of the mailboxes that would be disconnected, and of those held back.
+    pub missing: Vec<String>,
+    pub missing_held_addresses: Vec<String>,
     pub attrs_set: usize,
     pub attrs_cleared: usize,
     /// Values an administrator pinned locally (not touched).
@@ -202,12 +218,21 @@ impl fmt::Display for SyncSummary {
         )?;
         writeln!(
             f,
-            "mailboxes:         {} created, {} adopted, {} updated, {} gone from AD",
+            "mailboxes:         {} created, {} adopted, {} updated, {} disconnected (gone from AD){}, {} connected again, {} purged",
             self.accounts_created,
             self.accounts_adopted,
             self.accounts_updated,
-            self.accounts_missing
+            self.accounts_missing,
+            match self.missing_held {
+                0 => String::new(),
+                n => format!(", {n} looking deleted but NOT disconnected (too many at once)"),
+            },
+            self.accounts_reconnected,
+            self.accounts_purged
         )?;
+        if let Some((n, why)) = &self.missing_undecided {
+            writeln!(f, "not decided:       {n} mailboxes stay as they are: {why}")?;
+        }
         writeln!(
             f,
             "attributes:        {} set, {} cleared, {} pinned locally",
@@ -233,6 +258,12 @@ impl fmt::Display for SyncSummary {
         writeln!(f, "unresolved forwarding targets: {}", self.forwarding_unresolved)?;
         write!(f, "conflicts:         {}", self.conflicts)?;
         if self.dry_run {
+            for a in &self.missing {
+                write!(f, "\nwould disconnect:  {a}")?;
+            }
+            for a in &self.missing_held_addresses {
+                write!(f, "\nlooks deleted, held back:  {a}")?;
+            }
             write!(f, "\nmailboxes with forwarding in AD: {}", self.forwarding.len())?;
             for p in &self.forwarding {
                 write!(f, "\n  {p}")?;
@@ -727,6 +758,188 @@ struct Fetched {
     groups: Vec<GroupRec>,
     /// Normalised DN -> primary address, for users, mail users and contacts.
     dn_address: HashMap<String, String>,
+    /// Account -> what AD says about its user, for AD mailboxes the searches above did not return. An account that
+    /// is not in here could not be asked about.
+    elsewhere: HashMap<i64, Elsewhere>,
+}
+
+/// An AD mailbox's user, looked up by `objectGUID` in its whole domain.
+#[derive(Debug, Clone, Copy)]
+enum Elsewhere {
+    /// Still there: outside `base_dn`, or `user_filter` leaves it out.
+    Present { disabled: Option<bool> },
+    Gone,
+}
+
+/// `objectGUID` values per lookup search.
+const GUID_BATCH: usize = 100;
+
+/// The naming context a DN lies in: its `DC=` components.
+fn domain_of(dn: &str) -> Option<&str> {
+    let low = dn.to_ascii_lowercase();
+    let at = if low.starts_with("dc=") { 0 } else { low.find(",dc=")? + 1 };
+    dn.get(at..)
+}
+
+/// `(|(objectGUID=\..)...)` for GUIDs as [`Entry::guid`] writes them.
+fn guid_filter<'a>(guids: impl Iterator<Item = &'a str>) -> String {
+    let mut f = String::from("(|");
+    for g in guids {
+        f.push_str("(objectGUID=");
+        for pair in g.as_bytes().chunks(2) {
+            f.push('\\');
+            f.extend(pair.iter().map(|b| *b as char));
+        }
+        f.push(')');
+    }
+    f.push(')');
+    f
+}
+
+/// Mailboxes whose user the domain does not have but the forest might: how many, and why it cannot be told.
+pub type Undecided = Option<(usize, String)>;
+
+/// Asks AD about the AD mailboxes whose user the configured searches did not return, so that a changed `base_dn` or
+/// `user_filter` is not taken for a deleted user. Only a search that succeeds says anything: a failed one leaves its
+/// accounts out.
+///
+/// A user moved to another domain of the forest keeps its `objectGUID`: those not in their domain are looked for in
+/// the global catalog. Without it "gone" holds only in a forest of one domain; else they are left out too.
+async fn look_up_absent(
+    auth: &LdapAuth,
+    store: &Store,
+    sync: &LdapSync,
+    users: &[UserRec],
+) -> Result<(HashMap<i64, Elsewhere>, Undecided), SyncError> {
+    let found: HashSet<&str> = users.iter().filter_map(|u| u.guid.as_deref()).collect();
+    let base = sync.base_dn.as_deref().or(auth.config().base_dn.as_deref());
+    let mut wanted: BTreeMap<String, Vec<(i64, String)>> = BTreeMap::new();
+    let connected = store
+        .account_profiles()
+        .await?
+        .into_iter()
+        .filter(|p| p.source == Source::Ad && p.kind != AccountKind::Public)
+        .map(|p| (p.id, p.ad_guid, p.ad_dn));
+    let disconnected = store.disconnected_mailboxes().await?.into_iter().filter(|m| m.missing).map(|m| (m.id, m.ad_guid, m.ad_dn));
+    for (id, guid, dn) in connected.chain(disconnected) {
+        let Some(guid) = guid.filter(|g| g.len() == 32 && g.bytes().all(|b| b.is_ascii_hexdigit()))
+        else {
+            continue;
+        };
+        if found.contains(guid.as_str()) {
+            continue;
+        }
+        let Some(domain) = dn.as_deref().and_then(domain_of).or_else(|| base.and_then(domain_of))
+        else {
+            continue;
+        };
+        wanted.entry(domain.to_ascii_lowercase()).or_default().push((id, guid));
+    }
+    let mut out = HashMap::new();
+    if wanted.is_empty() {
+        return Ok((out, None));
+    }
+    let mut ldap = match auth.sync_connection().await {
+        Ok(l) => l,
+        Err(e) => {
+            warn!(error = %e, "AD sync: cannot look up the users not returned; no mailbox is disconnected or purged");
+            return Ok((out, None));
+        }
+    };
+    for (domain, accounts) in &wanted {
+        for chunk in accounts.chunks(GUID_BATCH) {
+            let filter = guid_filter(chunk.iter().map(|(_, g)| g.as_str()));
+            let attrs = ["objectGUID", "userAccountControl"].map(str::to_owned).to_vec();
+            match search_paged(&mut ldap, domain, &filter, attrs, sync.page_size).await {
+                Ok(entries) => {
+                    let there: HashMap<String, Option<bool>> = entries
+                        .iter()
+                        .filter_map(|e| Some((e.guid()?, account_disabled(e.first("useraccountcontrol")))))
+                        .collect();
+                    for (id, guid) in chunk {
+                        let state = match there.get(guid) {
+                            Some(d) => Elsewhere::Present { disabled: *d },
+                            None => Elsewhere::Gone,
+                        };
+                        out.insert(*id, state);
+                    }
+                }
+                Err(e) => warn!(%domain, error = %e, "AD sync: looking up users not returned failed; they stay as they are"),
+            }
+        }
+    }
+    let gone: Vec<(i64, &str)> = wanted
+        .values()
+        .flatten()
+        .filter(|(id, _)| matches!(out.get(id), Some(Elsewhere::Gone)))
+        .map(|(id, guid)| (*id, guid.as_str()))
+        .collect();
+    let mut undecided = None;
+    if !gone.is_empty() {
+        match search_catalog(auth, sync, &gone).await {
+            Ok(there) => {
+                for (id, guid) in &gone {
+                    if let Some(d) = there.get(*guid) {
+                        out.insert(*id, Elsewhere::Present { disabled: *d });
+                    }
+                }
+            }
+            Err(catalog) => {
+                let why = match forest_domains(&mut ldap, sync).await {
+                    Ok(1) => None,
+                    Ok(n) => Some(format!("the forest has {n} domains and the global catalog cannot be searched ({catalog})")),
+                    Err(e) => Some(format!("the global catalog cannot be searched ({catalog}) and the domains of the forest cannot be read ({e})")),
+                };
+                if let Some(why) = why {
+                    for (id, _) in &gone {
+                        out.remove(id);
+                    }
+                    warn!(mailboxes = gone.len(), "AD sync: cannot tell whether users not found in their domain are gone, so no mailbox is disconnected or purged: {why}");
+                    undecided = Some((gone.len(), why));
+                }
+            }
+        }
+    }
+    let _ = ldap.unbind().await;
+    Ok((out, undecided))
+}
+
+/// The users among `wanted` that the global catalog has: `objectGUID` and whether the account is disabled.
+async fn search_catalog(auth: &LdapAuth, sync: &LdapSync, wanted: &[(i64, &str)]) -> Result<HashMap<String, Option<bool>>, String> {
+    let mut gc = auth.catalog_connection().await.map_err(|e| e.to_string())?;
+    let mut there = HashMap::new();
+    for chunk in wanted.chunks(GUID_BATCH) {
+        let filter = guid_filter(chunk.iter().map(|(_, g)| *g));
+        let attrs = ["objectGUID", "userAccountControl"].map(str::to_owned).to_vec();
+        // The empty base: every domain the catalog holds.
+        for e in search_paged(&mut gc, "", &filter, attrs, sync.page_size).await? {
+            if let Some(guid) = e.guid() {
+                there.insert(guid, account_disabled(e.first("useraccountcontrol")));
+            }
+        }
+    }
+    let _ = gc.unbind().await;
+    Ok(there)
+}
+
+/// How many domains the forest has: the `crossRef` objects with a NetBIOS name in the configuration partition.
+async fn forest_domains(ldap: &mut ldap3::Ldap, sync: &LdapSync) -> Result<usize, String> {
+    let root = tokio::time::timeout(SEARCH_TIMEOUT, ldap.search("", Scope::Base, "(objectClass=*)", vec!["configurationNamingContext"]))
+        .await
+        .map_err(|_| "search timed out".to_owned())?
+        .and_then(|r| r.success())
+        .map_err(|e| e.to_string())?;
+    let Some(entry) = root.0.into_iter().next() else {
+        return Err("the server has no RootDSE".to_owned());
+    };
+    let entry = parse_entry(entry)?;
+    let config = entry.first("configurationnamingcontext").ok_or("RootDSE names no configuration partition")?;
+    let base = format!("CN=Partitions,{config}");
+    let filter = "(&(objectClass=crossRef)(nETBIOSName=*))";
+    match search_paged(ldap, &base, filter, vec!["dnsRoot".to_owned()], sync.page_size).await?.len() {
+        0 => Err("no domain is listed".to_owned()),
+        n => Ok(n),
+    }
 }
 
 fn user_rec(e: &Entry, map: &BTreeMap<String, String>) -> UserRec {
@@ -1107,6 +1320,7 @@ async fn fetch(auth: &LdapAuth, sync: &LdapSync) -> Result<Fetched, String> {
             contacts: contact_recs,
             groups: group_recs,
             dn_address,
+            elsewhere: HashMap::new(),
         })
     }
     .await;
@@ -1124,12 +1338,15 @@ pub(crate) async fn run(
     domains: &[String],
     dry_run: bool,
 ) -> Result<SyncSummary, SyncError> {
-    let fetched = fetch(auth, sync).await.map_err(SyncError::Directory)?;
+    let mut fetched = fetch(auth, sync).await.map_err(SyncError::Directory)?;
+    let (elsewhere, undecided) = look_up_absent(auth, store, sync, &fetched.users).await?;
+    fetched.elsewhere = elsewhere;
     let mut s = SyncSummary {
         dry_run,
         users_seen: fetched.users.len(),
         groups_seen: fetched.groups.len(),
         contacts_seen: fetched.contacts.len(),
+        missing_undecided: undecided,
         ..Default::default()
     };
     apply(store, sync, domains, dry_run, fetched, &mut s).await?;
@@ -1164,6 +1381,11 @@ async fn apply(
     f: Fetched,
     s: &mut SyncSummary,
 ) -> Result<(), SyncError> {
+    // ---- mailboxes whose user is gone, or back
+    let mut users = f.users;
+    users.sort_by(|a, b| a.dn.cmp(&b.dn));
+    // AD users whose disconnected mailbox cannot be connected now (or, in a dry run, would be): they get no new one.
+    let waiting = sync_gone(store, domains, dry, &users, &f.elsewhere, s).await?;
     // ---- users
     let profiles: HashMap<i64, ex_store::AccountProfile> = store
         .account_profiles()
@@ -1176,20 +1398,22 @@ async fn apply(
         .filter(|p| p.source == Source::Ad)
         .filter_map(|p| Some((p.ad_guid.as_deref()?, p.id)))
         .collect();
-    let mut seen_accounts: HashSet<i64> = HashSet::new();
     // Normalised AD DN -> account, for resolving members and managers.
     let mut dn_account: HashMap<String, i64> = profiles
         .values()
         .filter_map(|p| Some((norm_dn(p.ad_dn.as_deref()?), p.id)))
         .collect();
-    let mut users = f.users;
-    users.sort_by(|a, b| a.dn.cmp(&b.dn));
+    // Disabled or removed mailboxes: in Exchange the user has no mailbox attributes any more, so none is made again.
+    let without = store.ad_without_mailbox().await?;
     // The AD-owned mailboxes (`None`: one a dry run would create) with their stored forwarding settings, for
     // `sync_forwarding`; the normalised DNs of the users a dry run would give a mailbox.
     let mut synced: Vec<(&UserRec, Option<i64>, HashMap<String, ex_store::Attr>)> = Vec::new();
     let mut would_create: HashSet<String> = HashSet::new();
 
     for u in &users {
+        if u.guid.as_deref().is_some_and(|g| (without.contains(g) || waiting.contains(g)) && !by_guid.contains_key(g)) {
+            continue;
+        }
         let found = match u.guid.as_deref().and_then(|g| by_guid.get(g)) {
             Some(id) => Some(*id),
             None => match &u.primary {
@@ -1213,6 +1437,13 @@ async fn apply(
             Some(id) => {
                 let Some(p) = profiles.get(&id) else { continue };
                 if p.kind == AccountKind::Public {
+                    continue;
+                }
+                // Another AD user's mailbox (found by address): a user deleted and made again is a new one, which in
+                // Exchange has no claim to the old mailbox.
+                if p.source == Source::Ad && p.ad_guid.is_some() && p.ad_guid != u.guid {
+                    s.conflicts += 1;
+                    warn!(dn = %u.dn, account = id, "AD sync: the mailbox at this address belongs to another AD user");
                     continue;
                 }
                 dn_account.insert(norm_dn(&u.dn), id);
@@ -1298,34 +1529,12 @@ async fn apply(
                 acc.id
             }
         };
-        seen_accounts.insert(id);
         if dry && found.is_none() {
             continue;
         }
         let forwarding = sync_user(store, u, id, &profiles, &dn_account, &f.dn_address, dry, s).await?;
         synced.push((u, Some(id), forwarding));
     }
-    // Accounts that follow AD but whose AD user is gone are flagged, never deleted.
-    // Exchange has no equivalent (the mailbox is removed with its user); the design keeps the mailbox.
-    if !users.is_empty() {
-        for p in profiles
-            .values()
-            .filter(|p| p.source == Source::Ad && !seen_accounts.contains(&p.id))
-        {
-            let flagged = store
-                .attrs(p.id)
-                .await?
-                .iter()
-                .any(|a| a.name == AD_MISSING);
-            if !flagged {
-                s.accounts_missing += 1;
-                if !dry {
-                    store.sync_attr(p.id, AD_MISSING, Some("1")).await?;
-                }
-            }
-        }
-    }
-
     // ---- mail contacts and mail users
     let dn_contact = sync_contacts(store, &f.contacts, &f.dn_address, &dn_account, dry, s).await?;
 
@@ -1350,6 +1559,139 @@ async fn apply(
         would_create: &would_create,
     };
     sync_forwarding(store, &synced, &dns, dry, s).await
+}
+
+/// Disconnects the mailboxes whose AD user is gone, and connects again (or destroys, once `MailboxRetention` has
+/// passed) those disconnected for that before. Returns the `objectGUID`s of users who are there but whose mailbox is
+/// still disconnected.
+///
+/// "Gone" is only what a successful search of the user's whole domain by `objectGUID` does not return: nothing is
+/// decided from a failed search, and nothing when the answer looks wrong as a whole.
+// An AD object that is not found disables the
+// mailbox at once (DeletedOn = now); a failed read (GetMailboxInfoFromAD false) changes nothing; a disabled mailbox
+// whose object is there is reconnected, else hard deleted when DeletedOn + MailboxRetentionPeriod has passed.
+async fn sync_gone(
+    store: &Store,
+    domains: &[String],
+    dry: bool,
+    users: &[UserRec],
+    elsewhere: &HashMap<i64, Elsewhere>,
+    s: &mut SyncSummary,
+) -> Result<HashSet<String>, SyncError> {
+    // A mail user's mailbox is elsewhere (its `homeMDB` is not this database), so it does not count here.
+    let by_guid: HashMap<&str, &UserRec> = users.iter().filter_map(|u| Some((u.guid.as_deref()?, u))).collect();
+    let ad: Vec<ex_store::AccountProfile> = store
+        .account_profiles()
+        .await?
+        .into_iter()
+        .filter(|p| p.source == Source::Ad && p.kind != AccountKind::Public)
+        .collect();
+    let mut present = 0;
+    let mut gone = Vec::new();
+    for p in &ad {
+        if p.ad_guid.as_deref().is_some_and(|g| by_guid.contains_key(g)) {
+            present += 1;
+            continue;
+        }
+        match elsewhere.get(&p.id) {
+            Some(Elsewhere::Present { disabled }) => {
+                present += 1;
+                if !dry && store.attrs(p.id).await?.iter().any(|a| a.name == AD_MISSING) {
+                    store.sync_attr(p.id, AD_MISSING, None).await?;
+                    info!(account = p.id, "AD sync: the AD user is there; sign-in allowed again");
+                }
+                if let Some(d) = *disabled
+                    && p.ad_disabled != d
+                {
+                    if !dry {
+                        store.set_account_ad_disabled(p.id, d).await?;
+                        info!(account = p.id, disabled = d, "AD sync: the AD user's account was {}", if d { "disabled" } else { "enabled" });
+                    }
+                    s.accounts_updated += 1;
+                }
+            }
+            Some(Elsewhere::Gone) => gone.push(p.id),
+            None => {}
+        }
+    }
+    // Losing the right to read part of the directory looks like deletion: a run that would take away nearly every AD
+    // mailbox, or most of them at once, takes none, and destroys none either.
+    let held = users.is_empty() || (gone.len() > 1 && (present == 0 || (gone.len() > 3 && gone.len() * 2 > ad.len())));
+    if held {
+        if !gone.is_empty() {
+            s.missing_held = gone.len();
+            warn!(missing = gone.len(), ad_mailboxes = ad.len(), "AD sync: too many AD users look deleted at once; no mailbox is disconnected. Check base_dn and the service account's read rights");
+            if dry {
+                for &id in &gone {
+                    let address = store.account(id).await?.primary_address;
+                    s.missing_held_addresses.push(address);
+                }
+            }
+        }
+        gone.clear();
+    }
+    for id in gone {
+        let acc = store.account(id).await?;
+        s.accounts_missing += 1;
+        if dry {
+            s.missing.push(acc.primary_address);
+            continue;
+        }
+        let legal_hold = store.hold(id).await?.litigation;
+        store.disconnect_mailbox(id, Disconnect::Missing).await?;
+        warn!(
+            account = id,
+            address = %acc.primary_address,
+            name = %acc.display_name,
+            litigation_hold = legal_hold,
+            "AD sync: the AD user is gone; the mailbox is disconnected and will be purged when MailboxRetention has passed unless the user comes back"
+        );
+    }
+
+    // Those disconnected for that before (and, unless this is a dry run, by this run).
+    let mut waiting = HashSet::new();
+    let linked: HashSet<String> = store.account_profiles().await?.into_iter().filter_map(|p| p.ad_guid).collect();
+    for m in store.disconnected_mailboxes().await? {
+        let Some(guid) = m.ad_guid.clone().filter(|_| m.missing && m.kind != "archive") else { continue };
+        if linked.contains(&guid) {
+            continue;
+        }
+        let user = by_guid.get(guid.as_str()).filter(|u| !u.mail_user);
+        let there = user.is_some() || matches!(elsewhere.get(&m.id), Some(Elsewhere::Present { .. }));
+        if !there {
+            let gone = by_guid.contains_key(guid.as_str()) || matches!(elsewhere.get(&m.id), Some(Elsewhere::Gone));
+            if gone && !held && store.purge_missing(&m, dry).await? {
+                s.accounts_purged += 1;
+            }
+            continue;
+        }
+        // The user's address now, else the one the mailbox had.
+        let mut address = None;
+        let current = user.and_then(|u| u.primary.as_deref()).filter(|a| in_domains(a, domains));
+        for a in current.into_iter().chain([m.address.as_str()]) {
+            if !store.address_in_use(a).await? {
+                address = Some(a.to_owned());
+                break;
+            }
+        }
+        let Some(address) = address else {
+            waiting.insert(guid);
+            s.conflicts += 1;
+            warn!(address = %m.address, name = %m.display_name, "AD sync: the AD user is back but another recipient has the address; the mailbox stays disconnected (and is kept)");
+            continue;
+        };
+        s.accounts_reconnected += 1;
+        if dry {
+            waiting.insert(guid);
+            continue;
+        }
+        store.reconnect_returned(m.id, &address, &m.display_name).await?;
+        if let Some(Elsewhere::Present { disabled: Some(d) }) = elsewhere.get(&m.id) {
+            store.set_account_ad_disabled(m.id, *d).await?;
+        }
+        warn!(account = m.id, address = %address, name = %m.display_name, litigation_hold = m.held, "AD sync: the AD user is back; the mailbox is connected again");
+    }
+    Ok(waiting)
 }
 
 /// Writes the AD mail contacts and mail users; returns normalised DN -> contact id (negative: one a dry run would create).
@@ -1650,6 +1992,7 @@ async fn sync_user(
     }
     if current.contains_key(AD_MISSING) && !dry {
         store.sync_attr(id, AD_MISSING, None).await?;
+        info!(account = id, "AD sync: the AD user is there; sign-in allowed again");
     }
     // The directory photo (`thumbnailPhoto`): an upload's photo is pinned, an unreadable value changes nothing.
     if let Some(t) = &u.thumbnail {

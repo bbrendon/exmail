@@ -12,7 +12,7 @@ Outlook on the web, SMTP, IMAP and POP. Administration uses Exchange Management 
 
 ## Web interfaces
 
-exmail serves two browser clients.
+exmail serves two browser clients and the Exchange admin center.
 
 **`/mail/`: built-in web mail.** A modern client that ships with exmail (React and Fluent UI), with mail,
 calendar, people and tasks. Enable it with `[webmail] enabled = true`.
@@ -29,6 +29,13 @@ and `V15\FrontEnd\HttpProxy\owa\auth` (as `auth/`) from your own Exchange instal
 |---|---|
 | ![Outlook on the web sign-in page](docs/screenshots/owa-logon.png) | ![Outlook on the web inbox](docs/screenshots/owa.png) |
 
+**`/ecp/`: the Exchange admin center.** exmail implements the server side of Exchange's admin center and of the options
+pages: recipients, permissions, mail flow, mobile devices, public folders and more. Its files are Microsoft's too and
+are not included: copy them from your own Exchange installation and set `[ecp] client_dir` (which files:
+`deploy/opt/exmail.toml.example`).
+Parts of Exchange that exmail does not have, such as eDiscovery, auditing and database availability groups, are
+missing there as well.
+
 The screenshots show a local test server with made-up demo mailboxes.
 
 ## Features
@@ -43,6 +50,7 @@ The screenshots show a local test server with made-up demo mailboxes.
   (Connection Filtering, Sender ID/SPF, Content Filter) and the Junk E-mail rule.
 - **Directory**: local users (argon2) or Active Directory logon over LDAP, NTLM and Kerberos, groups, permissions,
   and OpenID Connect sign-in for the browser clients (`docs/authentik.md`).
+- **Retention**: retention policies and tags, In-Place Archives, litigation hold, and deleted mailboxes kept for 30 days.
 - **Migration** from an existing Exchange server over EWS, including public folders (`ex-migrate`, `docs/migration.md`).
 
 ## Build and run
@@ -122,7 +130,7 @@ of users on one server).
 |---|---|
 | `crates/ex-server` | the `exmail` binary: listeners and HTTPS routing |
 | `crates/ex-store` | the mailbox store (the only crate that touches mailbox data) |
-| `crates/ex-autodiscover`, `ex-mapi`, `ex-eas`, `ex-ews`, `ex-owa`, `ex-imap`, `ex-pop`, `ex-smtp` | one crate per protocol |
+| `crates/ex-autodiscover`, `ex-mapi`, `ex-eas`, `ex-ews`, `ex-owa`, `ex-ecp`, `ex-imap`, `ex-pop`, `ex-smtp` | one crate per protocol |
 | `crates/ex-pim`, `ex-cal`, `ex-assist` | calendar, contacts and tasks model; time zones, recurrence, iCalendar; meeting processing |
 | `crates/ex-directory`, `ex-auth` | recipients, permissions, cmdlets; passwords, LDAP, NTLM, Kerberos, OAuth |
 | `crates/ex-webmail`, `webmail/` | the `/mail/` client: API and front end |
@@ -137,6 +145,10 @@ cargo test --workspace
 cargo clippy --workspace --all-targets
 tests/e2e/run.py target/debug/exmail
 ```
+
+About 55 tests of `ex-ecp` (names such as `..._equal_the_lab`) compare exmail with answers recorded from a real Exchange
+server. The recordings are not included, so these tests fail in this repository; tests that need Microsoft's own files
+skip themselves.
 
 ## License
 

@@ -50,6 +50,15 @@ pub async fn convert_id(ctx: &Ctx, req: &Node) -> R<String> {
                     let (k, i, g) = ids::parse_entry_id(&b)?;
                     (k, i, vec![], g)
                 }
+                "StoreId" => {
+                    let b = B64.decode(id.trim()).map_err(|_| EwsError::new("ErrorInvalidIdMalformed"))?;
+                    let entry = match b.split_first() {
+                        Some((&n, rest)) if n > 0 && rest.len() == usize::from(n) + 1 => &rest[..usize::from(n)],
+                        _ => return Err(EwsError::new("ErrorInvalidIdMalformed")),
+                    };
+                    let (k, i, g) = ids::parse_entry_id(entry)?;
+                    (k, i, vec![], g)
+                }
                 _ => return Err(EwsError::new("ErrorInvalidOperation")),
             };
             // The converted id names the same mailbox as the source (ErrorNonExistentMailbox when it is unknown).
@@ -405,12 +414,50 @@ fn _unused(_: Kind, _: &str) {
     let _ = error_message_class;
 }
 
+/// One `Services.Core.Types.RetentionPolicyTag` of the mailbox.
+pub struct PolicyTagRow {
+    pub name: String,
+    pub id: uuid::Uuid,
+    /// `TimeSpanForRetention.Days`.
+    pub days: i64,
+    /// `ElcFolderType` name.
+    pub kind: String,
+    /// `RetentionActionType` name, `None` without a content setting.
+    pub action: String,
+    pub description: String,
+    pub visible: bool,
+    pub opted_into: bool,
+    pub archive: bool,
+}
+
+/// The tags `GetUserRetentionPolicyTags` and the `RetentionPolicyTags` of Outlook on the web's configuration answer.
+// `RetentionPolicyTag(PolicyTag)`: the days and action of the tag's content setting.
+pub async fn retention_policy_tags(store: &ex_store::Store, account_id: i64) -> ex_store::Result<Vec<PolicyTagRow>> {
+    let tags = store.mrm_config(account_id).await?.map(|c| c.tags).unwrap_or_default();
+    Ok(tags
+        .into_iter()
+        .map(|t| {
+            let (days, action) = t.content.first().map_or((0, "None".to_owned()), |c| (c.age_days as i64, c.action.clone()));
+            PolicyTagRow {
+                name: t.name,
+                id: t.retention_id,
+                days,
+                kind: t.kind,
+                action,
+                description: t.comment,
+                visible: t.is_visible,
+                opted_into: t.opted_into,
+                archive: t.is_archive,
+            }
+        })
+        .collect())
+}
+
 /// `GetUserRetentionPolicyTags`: the retention policy tags of the mailbox's retention policy.
 pub async fn get_user_retention_policy_tags(ctx: &Ctx, _req: &Node) -> R<String> {
     let r: R<String> = async {
-        let cfg = ctx.store().mrm_config(ctx.aid()).await?;
+        let tags = retention_policy_tags(ctx.store(), ctx.aid()).await?;
         let mut x = Out::new();
-        let tags = cfg.map(|c| c.tags).unwrap_or_default();
         if tags.is_empty() {
             return Ok("<m:RetentionPolicyTags/>".to_owned());
         }
@@ -418,18 +465,16 @@ pub async fn get_user_retention_policy_tags(ctx: &Ctx, _req: &Node) -> R<String>
         for t in tags {
             x.start("t:RetentionPolicyTag", &[]);
             x.el("t:DisplayName", &t.name);
-            x.el("t:RetentionId", &t.retention_id.to_string());
-            // `RetentionPolicyTag(PolicyTag)`: `TimeSpanForRetention.Days`, the action of the tag's content setting.
-            let (days, action) = t.content.first().map_or((0, "None".to_owned()), |c| (c.age_days as i64, c.action.clone()));
-            x.el("t:RetentionPeriod", &days.to_string());
+            x.el("t:RetentionId", &t.id.to_string());
+            x.el("t:RetentionPeriod", &t.days.to_string());
             x.el("t:Type", &t.kind);
-            x.el("t:RetentionAction", &action);
-            if !t.comment.is_empty() {
-                x.el("t:Description", &t.comment);
+            x.el("t:RetentionAction", &t.action);
+            if !t.description.is_empty() {
+                x.el("t:Description", &t.description);
             }
-            x.el("t:IsVisible", if t.is_visible { "true" } else { "false" });
+            x.el("t:IsVisible", if t.visible { "true" } else { "false" });
             x.el("t:OptedInto", if t.opted_into { "true" } else { "false" });
-            x.el("t:IsArchive", if t.is_archive { "true" } else { "false" });
+            x.el("t:IsArchive", if t.archive { "true" } else { "false" });
             x.end("t:RetentionPolicyTag");
         }
         x.end("m:RetentionPolicyTags");

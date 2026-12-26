@@ -330,7 +330,7 @@ async fn kerberos_step(state: &crate::AppState, token: &[u8]) -> Option<Step> {
         }
     };
     let who = format!("{}@{}", accepted.user, accepted.realm);
-    let account = match krb::account_for(&state.store, &accepted.user, &accepted.realm, &state.config.domains, state.default_domain()).await {
+    let account = match krb::account_for(&state.store, &accepted.user, &accepted.realm, &state.config.domains, state.default_domain().as_deref()).await {
         Ok(a) => a,
         Err(AuthError::Store(e)) => {
             tracing::error!(error = %e, "store error during Kerberos authentication");
@@ -402,7 +402,7 @@ async fn type3(state: &crate::AppState, scheme: Scheme, message: &[u8], client_m
         return fail(&"unknown domain");
     }
     let via = ex_auth::Via { protocol: current_protocol().and_then(crate::app_protocol), ip: crate::proxy::current_client() };
-    let (account, candidates) = match ex_auth::ntlm_candidates(&state.store, &t3.user, &t3.domain, state.default_domain(), via).await {
+    let (account, candidates) = match ex_auth::ntlm_candidates(&state.store, &t3.user, &t3.domain, state.default_domain().as_deref(), via).await {
         Ok(v) => v,
         Err(AuthError::Store(e)) => {
             tracing::error!(error = %e, "store error during NTLM authentication");

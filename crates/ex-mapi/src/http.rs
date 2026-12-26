@@ -195,8 +195,22 @@ async fn dispatch(state: &AppState, ctx: &Ctx, kind: RequestType, account: &Acco
             }
             done(ctx, Ok(Reply { body: Vec::new(), cookies: Vec::new() }))
         }
-        Connect => done(ctx, connect(state, ctx, account, cookies, body)),
-        Bind => done(ctx, bind(state, ctx, account, cookies, body)),
+        Connect | Bind => {
+            // The mailbox's `MAPIEnabled`, asked when a session is made (RpcDispatch.ValidateConnectedClient,
+            // NspiContext.Bind); open sessions are not asked again. A failed read fails the request.
+            let mapi = match ex_directory::casmailbox::load(&state.store, account.id).await {
+                Ok(s) => s.mapi,
+                Err(e) => {
+                    tracing::error!(error = %e, "protocol switches");
+                    return failure(ctx, code::UNKNOWN_FAILURE);
+                }
+            };
+            if kind == Connect {
+                done(ctx, connect(state, ctx, account, cookies, body, mapi))
+            } else {
+                done(ctx, bind(state, ctx, account, cookies, body, mapi))
+            }
+        }
         GetMailboxUrl | GetAddressBookUrl => {
             let path = if kind == GetMailboxUrl { "/mapi/emsmdb/" } else { "/mapi/nspi/" };
             done(ctx, nspi::parse_url_request(body).map(|_| plain_reply(nspi::url_response(hostname, path, &identity()))).map_err(|_| code::INVALID_REQUEST_BODY))
@@ -361,6 +375,9 @@ fn write_aux(w: &mut Writer, blocks: &[u8]) {
     w.u32(buf.len() as u32).bytes(&buf);
 }
 
+/// `RpcErrorCode.ProtocolDisabled`.
+const PROTOCOL_DISABLED: u32 = 0x7D8;
+
 fn connect_failure(error: u32, hostname: &str) -> Vec<u8> {
     let mut w = Writer::new();
     w.u32(0).u32(error).u32(0).u32(0).u32(0).cstr("").utf16z("");
@@ -368,11 +385,14 @@ fn connect_failure(error: u32, hostname: &str) -> Vec<u8> {
     w.into_vec()
 }
 
-fn connect(state: &AppState, _ctx: &Ctx, account: &Account, cookies: &HashMap<String, String>, body: &[u8]) -> HandlerResult {
+fn connect(state: &AppState, _ctx: &Ctx, account: &Account, cookies: &HashMap<String, String>, body: &[u8], mapi: bool) -> HandlerResult {
     let req = parse_connect(body).map_err(|_| code::INVALID_REQUEST_BODY)?;
     let identity = crate::ids::MailboxIdentity::new(account.id, &account.primary_address, &account.display_name, &state.config.hostname);
     if !req.user_dn.is_empty() && !nspi::dn_is_ours(&req.user_dn, &identity) {
         return Ok(plain_reply(connect_failure(crate::props::ec::UNKNOWN_USER, &state.config.hostname)));
+    }
+    if !mapi {
+        return Ok(plain_reply(connect_failure(PROTOCOL_DISABLED, &state.config.hostname)));
     }
     // A reconnect replaces the old session (MS-OXCMAPIHTTP 3.2.5.6).
     if let Some(old) = cookies.get(COOKIE_CONTEXT)
@@ -531,8 +551,11 @@ async fn run_execute_inner(sess: &Session, state: &AppState, req: ExecuteReq, id
 
 // ---- NSPI Bind --------------------------------------------------------------------------------------------
 
-fn bind(state: &AppState, _ctx: &Ctx, account: &Account, cookies: &HashMap<String, String>, body: &[u8]) -> HandlerResult {
+fn bind(state: &AppState, _ctx: &Ctx, account: &Account, cookies: &HashMap<String, String>, body: &[u8], mapi: bool) -> HandlerResult {
     nspi::parse_bind(body).map_err(|_| code::INVALID_REQUEST_BODY)?;
+    if !mapi {
+        return Ok(plain_reply(nspi::bind_refusal(&nspi::server_guid(&state.config.hostname))));
+    }
     if let Some(old) = cookies.get(COOKIE_CONTEXT)
         && SESSIONS.lookup(old, Endpoint::Nspi, account.id).is_ok()
     {

@@ -10,10 +10,16 @@ use super::specs::CONDITIONAL;
 use super::{Ctx, Error, Out};
 use crate::opath::{Cmp, Expr, Match, Val, and_together};
 use crate::snapshot::{Snapshot, Target};
-use ex_store::{AccountKind, GroupUpdate, NewGroup, Source, attrs};
+use ex_store::{AccountKind, GroupList, GroupUpdate, NewGroup, Source, attrs};
 use std::collections::BTreeMap;
 
 const DDG_VIEW: &[&str] = &["Name", "ManagedBy"];
+const DEFAULT_POLICY: &str = "{26491cfc-9e50-4857-861b-0cb8df22b5d7}";
+
+/// Was any of the precanned parameters given?
+fn precanned_given(b: &Bound) -> bool {
+    b.has("IncludedRecipients") || ["ConditionalDepartment", "ConditionalCompany", "ConditionalStateOrProvince"].iter().chain(CONDITIONAL.iter()).any(|n| b.has(n))
+}
 
 /// The parts of a precanned filter, as stored.
 type Precanned = BTreeMap<String, Vec<String>>;
@@ -185,46 +191,61 @@ fn merge_precanned(p: &mut Precanned, b: &Bound) {
     p.retain(|_, v| !v.is_empty());
 }
 
+/// `WellKnownRecipientType` in the order of its values (the names of a flags value come in that order).
+const FLAG_ORDER: [&str; 5] = ["MailboxUsers", "Resources", "MailContacts", "MailGroups", "MailUsers"];
+
+/// The default recipient container of a group (the container it sits in).
+fn default_container(ctx: &Ctx<'_>) -> String {
+    format!("{}/Users", ctx.env.default_domain())
+}
+
 fn ddg_obj(ctx: &Ctx<'_>, snap: &Snapshot, id: i64) -> Option<Obj> {
-    let mut o = group_obj(ctx, snap, id)?;
+    let mut o = super::mailtip::with_cells(snap, Target::Group(id), group_obj(ctx, snap, id)?);
     o.props.retain(|(n, _)| {
         !matches!(
             *n,
-            "GroupType" | "MembersName" | "MemberJoinRestriction" | "MemberDepartRestriction"
+            "GroupType" | "MembersName" | "MemberJoinRestriction" | "MemberDepartRestriction" | "ManagedBy"
         )
     });
     let g = snap.group(id)?;
     let p = read_precanned(g);
-    let included = ORDER
-        .iter()
-        .chain(["AllRecipients"].iter())
-        .filter(|k| {
-            p.get("IncludedRecipients")
-                .is_some_and(|v| v.iter().any(|i| i == **k))
-        })
-        .copied()
-        .collect::<Vec<_>>();
+    let included: Vec<&str> = match p.get("IncludedRecipients") {
+        Some(v) if v.iter().any(|i| i == "AllRecipients") => vec!["AllRecipients"],
+        Some(v) => FLAG_ORDER.iter().filter(|k| v.iter().any(|i| i == **k)).copied().collect(),
+        None => Vec::new(),
+    };
+    let owner = snap.group_owners(id).first().and_then(|t| owner_target_of(*t)).map(|t| lookup::identity_of(ctx, snap, t));
+    let parsed = g.filter.as_deref().map(|f| crate::opath::parse(f, &crate::props::RecipientSchema));
+    let kind = match (&g.precanned, &parsed) {
+        (Some(_), _) => "Precanned",
+        (None, Some(Err(_))) => "Legacy",
+        _ => "Custom",
+    };
+    let ldap = match &parsed {
+        Some(Ok(Some(e))) => crate::ldap_filter::ldap_filter(e),
+        _ => None,
+    };
+    let container = snap
+        .facts(Target::Group(id))
+        .and_then(|f| f.attrs.get(attrs::RECIPIENT_CONTAINER).cloned())
+        .filter(|b| !b.trim().is_empty())
+        .map(|b| crate::objprops::organizational_unit(&format!("CN=x,{b}")))
+        .filter(|c| !c.is_empty())
+        .unwrap_or_else(|| default_container(ctx));
+    // The conditions come back in reverse order (lab: `-ConditionalCompany a,b,c` reads `{c, b, a}`).
+    let cond = |n: &str| Cell::multi(p.get(n).map(|v| v.iter().rev().cloned().collect::<Vec<_>>()).unwrap_or_default());
     o = o
+        .with("ManagedBy", Cell::opt(owner.as_deref()))
         .with("RecipientFilter", Cell::opt(g.filter.as_deref()))
+        .with("LdapRecipientFilter", Cell::opt(ldap.as_deref()))
+        .with("RecipientFilterType", Cell::text(kind))
+        .with("RecipientContainer", Cell::text(container))
         .with("IncludedRecipients", Cell::text(included.join(", ")))
-        .with(
-            "ConditionalDepartment",
-            Cell::multi(p.get("ConditionalDepartment").cloned().unwrap_or_default()),
-        )
-        .with(
-            "ConditionalCompany",
-            Cell::multi(p.get("ConditionalCompany").cloned().unwrap_or_default()),
-        )
-        .with(
-            "ConditionalStateOrProvince",
-            Cell::multi(
-                p.get("ConditionalStateOrProvince")
-                    .cloned()
-                    .unwrap_or_default(),
-            ),
-        );
+        .with("ConditionalDepartment", cond("ConditionalDepartment"))
+        .with("ConditionalCompany", cond("ConditionalCompany"))
+        .with("ConditionalStateOrProvince", cond("ConditionalStateOrProvince"));
     for n in CONDITIONAL {
-        o = o.with(n, Cell::multi(p.get(n).cloned().unwrap_or_default()));
+        o = o.with(n, cond(n));
     }
     Some(o)
 }
@@ -242,6 +263,8 @@ pub(crate) async fn new_ddg(ctx: &mut Ctx<'_>, b: Bound) -> Result<Out, Error> {
     if lookup::name_taken(&snap, &name, None) {
         return Err(lookup::exists_error(ctx, &name));
     }
+    super::ou::check(ctx, &b)?;
+    super::ou::check_container(ctx, &b, super::ou::Op::New)?;
     let (filter, precanned) = if b.set == "Custom" {
         let core = parse_filter(
             "RecipientFilter",
@@ -292,6 +315,16 @@ pub(crate) async fn new_ddg(ctx: &mut Ctx<'_>, b: Bound) -> Result<Out, Error> {
     let t = Target::Group(g.id);
     set_attr(ctx, t, attrs::NAME, Some(&name)).await?;
     set_attr(ctx, t, attrs::ALIAS, Some(&alias)).await?;
+    // A group without an explicit primary address follows the default address policy.
+    if b.str("PrimarySmtpAddress").is_none() {
+        set_attr(ctx, t, crate::objprops::POLICIES_INCLUDED, Some(DEFAULT_POLICY)).await?;
+    }
+    // The moderation parameters are validated before the object is saved: a refusal leaves no group behind.
+    let snap = ctx.snapshot().await?;
+    if let Err(e) = super::moderation::apply(ctx, &snap, t, &b).await {
+        let _ = ctx.store.delete_group(g.id).await;
+        return Err(e);
+    }
     let snap = ctx.snapshot().await?;
     Ok(Out::table(
         ddg_obj(ctx, &snap, g.id).into_iter().collect(),
@@ -325,7 +358,27 @@ pub(crate) async fn set_ddg(ctx: &mut Ctx<'_>, b: Bound) -> Result<Out, Error> {
             ));
         }
     }
+    // Custom and precanned conditions together.
+    if b.has("RecipientFilter") && precanned_given(&b) {
+        return Err(Error::new("You can't use customized filters and precanned filters at the same time."));
+    }
+    super::ou::check_container(ctx, &b, super::ou::Op::Set)?;
+    let owner = if b.has("ManagedBy") && !b.is_null("ManagedBy") {
+        let ident = b.str("ManagedBy").unwrap_or_default();
+        let t = lookup::find_one(ctx, &snap, ident, Scope::Recipient, Miss::Recipient, Many::Recipients)?;
+        Some(vec![t])
+    } else if b.has("ManagedBy") {
+        Some(Vec::new())
+    } else {
+        None
+    };
     set_group_common(ctx, &snap, id, &b).await?;
+    if let Some(o) = owner {
+        ctx.store.set_group_list(id, GroupList::Owner, &owner_trustees_of(&o)).await?;
+    }
+    if let Some(on) = b.bool("EmailAddressPolicyEnabled") {
+        set_attr(ctx, Target::Group(id), crate::objprops::POLICIES_INCLUDED, on.then_some(DEFAULT_POLICY)).await?;
+    }
     if update.filter.is_some() {
         ctx.store.update_group(id, update).await?;
     }
@@ -334,11 +387,13 @@ pub(crate) async fn set_ddg(ctx: &mut Ctx<'_>, b: Bound) -> Result<Out, Error> {
 
 pub(crate) async fn get_ddg(ctx: &mut Ctx<'_>, b: Bound) -> Result<Out, Error> {
     let snap = ctx.snapshot().await?;
-    let ts: Vec<Target> = if let Some(ident) = b.str("Identity") {
+    let mut ts: Vec<Target> = if let Some(ident) = b.str("Identity") {
         vec![Target::Group(one_ddg(ctx, &snap, ident)?)]
     } else {
         select(ctx, &snap, &b, Scope::Ddg, "Filter")?
     };
+    super::mailbox::filter_found(&snap, &b, Scope::Ddg, &mut ts)?;
+    super::mailbox::identity_hit(ctx, &b, &ts)?;
     let size = result_size(&b, 1000);
     let ts = limit(ctx, ts, size);
     Ok(Out::table(

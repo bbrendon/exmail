@@ -4,7 +4,11 @@
 //! moves leave tombstones. Sync protocols (ActiveSync, EWS SyncFolderItems, IMAP CONDSTORE, MAPI ICS) all
 //! work from "what changed after modseq N".
 
+pub mod accepted_domains;
 pub mod adfs;
+mod vdir;
+pub use vdir::{VDIR_URL_PATHS, VdirSide, VdirUrls, parse_vdir_url};
+pub mod mailtips;
 mod app_password;
 pub use app_password::{AppPasswordRow, AppProtocol};
 mod blob;
@@ -14,6 +18,8 @@ pub mod mime_class;
 pub use calwindow::CALENDAR_WINDOW_SQL;
 pub use convindex::{ConvHead, ConvView};
 mod directory;
+mod disconnected;
+pub use disconnected::{Disconnect, DisconnectedMailbox};
 mod error;
 #[doc(hidden)]
 pub mod fixture;
@@ -25,6 +31,7 @@ pub mod assoc;
 mod mapi;
 mod mapi_perm;
 mod oab;
+pub use mailtips::MailTipsOrg;
 pub use adfs::{AdfsConfig, AdfsState, MAPI_DEFAULT_IIS_METHODS, OwaVdirAuth};
 pub use oab::OabInfo;
 mod oauth;
@@ -36,6 +43,9 @@ mod store;
 pub mod conv_action;
 pub mod pin;
 pub mod mrm;
+pub mod activity;
+pub mod archive;
+pub use archive::{ArchiveLink, ARCHIVE_NAME_ATTR, ARCHIVE_QUOTA_ATTR, ARCHIVE_WARNING_QUOTA_ATTR};
 pub mod calendar_log;
 mod calwindow;
 mod convindex;
@@ -44,13 +54,25 @@ pub use listindex::{ListFacts, ListQuery, ListRow};
 mod listing;
 pub mod focused;
 mod per_user;
+pub mod pflimits;
+
+/// `MaxSendSize` and `MaxReceiveSize` of a new organization's transport configuration, in bytes.
+pub const DEFAULT_ORG_MESSAGE_SIZE: u64 = 10 * 1024 * 1024;
 mod receive_folder;
 mod recoverable;
+mod rmw;
+mod rmw_records;
+pub use rmw_records::AttrOwner;
+pub use rmw::{Loaded, Shape, merge};
 mod rules;
+mod versions;
 mod search;
 mod textindex;
 pub use textindex::{IndexProgress, IndexTerm, IndexText};
 mod working_hours;
+mod writer;
+pub use writer::apart;
+pub mod userconfig;
 
 pub use blob::{BlobStore, Compression};
 pub use directory::{
@@ -77,7 +99,7 @@ pub use quota::{
     StorageLimitStatus, Usage, format_size, quota_message,
 };
 pub use receive_folder::ReceiveFolderEntry;
-pub use recoverable::{DumpsterFolder, DumpsterItem, PurgeStats};
+pub use recoverable::{Hold, DumpsterFolder, DumpsterItem, PurgeStats};
 pub use rules::RuleRow;
 pub use search::{SEARCH_SPECIAL, SearchCriteria, state as search_state};
 pub use store::{ChangeEvent, Durability, GcStats, ITEM_ROWS_LOADED, Store, StoreOptions};

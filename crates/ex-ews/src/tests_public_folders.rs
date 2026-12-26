@@ -161,7 +161,121 @@ async fn public_folders_for_connectwise() {
     assert_eq!(all(&d, "Contact").len(), 2);
     let stats = cmd(&e, "Get-PublicFolderStatistics -Identity \\CRM_Contacts").await.unwrap();
     assert!(stats.contains("CRM_Contacts") && stats.contains('2'), "{stats}");
+    // LastModificationTime is the folder's own time: an old message in it changes neither the folder's time nor the statistic.
+    let account = st.public_account_id().await.unwrap().unwrap();
+    let before = st.folder_ics(account, by("Secret")).await.unwrap().meta.modified_ms;
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    let old = chrono::DateTime::from_timestamp(978_307_200, 0);
+    st.append_message(account, by("Secret"), b"Subject: old\r\n\r\nx\r\n", Default::default(), &[], old).await.unwrap();
+    assert_eq!(st.folder_ics(account, by("Secret")).await.unwrap().meta.modified_ms, before);
+    let stats = cmd(&e, "Get-PublicFolderStatistics -Identity \\Secret").await.unwrap();
+    assert!(!stats.contains("/2001"), "{stats}");
     let mb = cmd(&e, "Get-Mailbox -PublicFolder").await.unwrap();
     assert!(mb.contains("pub1"), "{mb}");
     assert!(cmd(&e, "New-Mailbox -PublicFolder -Name pub2").await.unwrap_err().contains("already exists"));
+}
+
+/// The response codes for a public folder's limits, and PublicFolderSession.IsValidOperation: a client cannot
+/// set them (ServiceCommandBase.ValidateFolderSaveResult: ErrorFolderSavePropertyError).
+#[tokio::test]
+async fn public_folder_limits_give_exchange_response_codes() {
+    use ex_store::pflimits::{MAX_ITEM, PROHIBIT_POST};
+    let e = world().await;
+    cmd(&e, "New-Mailbox -PublicFolder -Name pub1").await.unwrap();
+    cmd(&e, "New-PublicFolder -Name Posts").await.unwrap();
+    cmd(&e, "Add-PublicFolderClientPermission -Identity \\Posts -User cwsync@example.test -AccessRights Owner").await.unwrap();
+    let st = &e.state.store;
+    let public = st.public_account_id().await.unwrap().unwrap();
+    let posts = st.folders(public).await.unwrap().into_iter().find(|f| f.display_name == "Posts").unwrap().id;
+    let user = "cwsync@example.test";
+    let (_, _, d) = call_as(&e, user, &find_folder("Posts")).await;
+    let fid = folder_id_of(&d);
+    let (_, text, d) = call_as(&e, user, &create_contact(&fid, "Ann")).await;
+    assert_eq!(codes(&d), vec!["NoError"], "{text}");
+
+    let update = format!(
+        r#"<m:UpdateFolder><m:FolderChanges><t:FolderChange><t:FolderId Id="{fid}"/><t:Updates><t:SetFolderField><t:ExtendedFieldURI PropertyTag="0x6699" PropertyType="Integer"/><t:Folder><t:ExtendedProperty><t:ExtendedFieldURI PropertyTag="0x6699" PropertyType="Integer"/><t:Value>1</t:Value></t:ExtendedProperty></t:Folder></t:SetFolderField></t:Updates></t:FolderChange></m:FolderChanges></m:UpdateFolder>"#
+    );
+    let (_, text, d) = call_as(&e, user, &update).await;
+    assert_eq!(codes(&d), vec!["ErrorFolderSavePropertyError"], "{text}");
+    assert!(st.folder_overlay(public, posts).await.unwrap().iter().all(|p| p.tag != 0x6699_0003), "{text}");
+    assert_eq!(st.pf_limits(posts).await.unwrap().age_limit_secs, None);
+
+    st.set_pf_limits(posts, &[(PROHIBIT_POST, 0)], &[]).await.unwrap();
+    let (_, text, d) = call_as(&e, user, &create_contact(&fid, "Bea")).await;
+    assert_eq!(codes(&d), vec!["ErrorQuotaExceeded"], "{text}");
+
+    st.set_pf_limits(posts, &[(MAX_ITEM, 0)], &[PROHIBIT_POST]).await.unwrap();
+    let big = format!(
+        r#"<m:CreateItem MessageDisposition="SaveOnly"><m:SavedItemFolderId><t:FolderId Id="{fid}"/></m:SavedItemFolderId><m:Items><t:Message><t:Subject>big</t:Subject><t:Body BodyType="Text">{}</t:Body></t:Message></m:Items></m:CreateItem>"#,
+        "0123456789".repeat(120_000)
+    );
+    let (_, text, d) = call_as(&e, user, &big).await;
+    assert_eq!(codes(&d), vec!["ErrorMessageSizeExceeded"], "{}", &text[..text.len().min(600)]);
+}
+
+/// A new public folder has its parent's permissions, plus every right for the client that created it
+/// (FolderSecurity.CreateForChildFolder); the shell adds nothing; a PermissionSet of CreateFolder replaces them.
+#[tokio::test]
+async fn a_new_public_folder_takes_its_parents_permissions() {
+    let e = world().await;
+    cmd(&e, "New-Mailbox -PublicFolder -Name pub1").await.unwrap();
+    cmd(&e, "New-PublicFolder -Name Closed").await.unwrap();
+    cmd(&e, "Add-PublicFolderClientPermission -Identity \\Closed -User cwsync@example.test -AccessRights Owner").await.unwrap();
+    cmd(&e, "Add-PublicFolderClientPermission -Identity \\Closed -User carol@example.test -AccessRights Reviewer").await.unwrap();
+    let st = &e.state.store;
+    let public = st.public_account_id().await.unwrap().unwrap();
+    let by = |n: &'static str| async move { st.folders(public).await.unwrap().into_iter().find(|f| f.display_name == n).unwrap().id };
+    let closed = by("Closed").await;
+    st.set_folder_ace(closed, Trustee::Default, 0).await.unwrap();
+    let cw = st.account_by_address("cwsync@example.test").await.unwrap().unwrap().id;
+    let carol = st.account_by_address("carol@example.test").await.unwrap().unwrap().id;
+    let acl = |id| async move {
+        let mut a: Vec<(String, u32)> = st.folder_acl(id).await.unwrap().into_iter().map(|a| (format!("{:?}", a.trustee), a.rights)).collect();
+        a.sort();
+        a
+    };
+    let parent = acl(closed).await;
+    assert!(parent.contains(&("Default".into(), 0)) && parent.contains(&(format!("Account({carol})"), fr::ROLE_REVIEWER)), "{parent:?}");
+
+    // The shell (an administrator): exactly the parent's.
+    cmd(&e, "New-PublicFolder -Name FromShell -Path \\Closed").await.unwrap();
+    assert_eq!(acl(by("FromShell").await).await, parent);
+
+    // EWS CreateFolder by an owner of the parent.
+    let (_, _, d) = call_as(&e, "cwsync@example.test", &find_folder("Closed")).await;
+    let fid = folder_id_of(&d);
+    let create = |name: &str, extra: &str| {
+        format!(r#"<m:CreateFolder><m:ParentFolderId><t:FolderId Id="{fid}"/></m:ParentFolderId><m:Folders><t:Folder><t:DisplayName>{name}</t:DisplayName>{extra}</t:Folder></m:Folders></m:CreateFolder>"#)
+    };
+    let (_, text, d) = call_as(&e, "cwsync@example.test", &create("FromEws", "")).await;
+    assert_eq!(codes(&d), vec!["NoError"], "{text}");
+    assert_eq!(acl(by("FromEws").await).await, parent);
+    // carol may only read the parent, so she may not create below it.
+    let (_, _, d) = call_as(&e, "carol@example.test", &create("Denied", "")).await;
+    assert_eq!(codes(&d), vec!["ErrorAccessDenied"]);
+    // With Author on the parent she may, and owns what she creates.
+    st.set_folder_ace(closed, Trustee::Account(carol), fr::ROLE_PUBLISHING_AUTHOR).await.unwrap();
+    let (_, text, d) = call_as(&e, "carol@example.test", &create("Hers", "")).await;
+    assert_eq!(codes(&d), vec!["NoError"], "{text}");
+    let hers = acl(by("Hers").await).await;
+    assert!(hers.contains(&(format!("Account({carol})"), fr::ROLE_OWNER)), "{hers:?}");
+    assert!(hers.contains(&(format!("Account({cw})"), fr::ROLE_OWNER)) && hers.contains(&("Default".into(), 0)), "{hers:?}");
+
+    // A PermissionSet of the request: only what it names, nothing for Default.
+    let set = r#"<t:PermissionSet><t:Permissions><t:Permission><t:UserId><t:PrimarySmtpAddress>cwsync@example.test</t:PrimarySmtpAddress></t:UserId><t:PermissionLevel>Owner</t:PermissionLevel></t:Permission></t:Permissions></t:PermissionSet>"#;
+    let (_, text, d) = call_as(&e, "cwsync@example.test", &create("WithSet", set)).await;
+    assert_eq!(codes(&d), vec!["NoError"], "{text}");
+    let with_set = acl(by("WithSet").await).await;
+    assert!(!with_set.iter().any(|(t, _)| *t == format!("Account({carol})")), "{with_set:?}");
+    assert!(with_set.iter().filter(|(t, _)| t == "Default" || t == "Anonymous").all(|(_, r)| *r == 0), "{with_set:?}");
+    // An invalid entry: no folder.
+    let bad = set.replace("cwsync@example.test", "nobody@example.test");
+    let (_, _, d) = call_as(&e, "cwsync@example.test", &create("Never", &bad)).await;
+    assert_eq!(codes(&d), vec!["ErrorInvalidUserSid"]);
+    assert!(!st.folders(public).await.unwrap().iter().any(|f| f.display_name == "Never"));
+
+    // What an administrator sees.
+    let listing = cmd(&e, "Get-PublicFolderClientPermission -Identity \\Closed\\FromEws").await.unwrap();
+    assert!(listing.contains("Default"), "{listing}");
 }

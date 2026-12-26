@@ -207,21 +207,8 @@ pub const DEFAULT_WORK_ZONE: &str = "Pacific Standard Time";
 /// The `WorkHoursVersion1/TimeZone` of a Windows zone (`StorageWorkingHours.Create(ExTimeZone ...)`): the zone's bias and
 /// its current daylight saving rule as `SYSTEMTIME`s (`ChangeDate.Date` is `yy/MM/dd`, the day being the week of the month).
 pub fn work_hours_zone(name: &str) -> WorkHoursZone {
-    use chrono::Datelike;
-    let year = chrono::Utc::now().year();
-    let rules = ex_cal::Zone::resolve(name).map(|z| z.to_rules(year)).unwrap_or_default();
-    let rule = rules.rules.iter().rev().find(|r| r.from_year <= year).or(rules.rules.first()).cloned().unwrap_or_default();
-    let dst = rule.standard_start.is_some() && rule.daylight_start.is_some();
-    let transition = |bias: i32, t: Option<&ex_pim::ZoneTransition>| match t.filter(|_| dst) {
-        Some(t) => ZoneTransition {
-            bias,
-            time: format!("{:02}:{:02}:{:02}", t.hour, t.minute, t.second),
-            date: format!("{:02}/{:02}/{:02}", t.year.unwrap_or(0) % 100, t.month, t.day.unwrap_or(t.week)),
-            day_of_week: t.weekday as i16,
-        },
-        None => ZoneTransition { bias: 0, time: "00:00:00".into(), date: "00/00/00".into(), day_of_week: 0 },
-    };
-    WorkHoursZone { name: name.to_owned(), bias: rule.bias, standard: transition(rule.standard_bias, rule.standard_start.as_ref()), daylight: transition(rule.daylight_bias, rule.daylight_start.as_ref()) }
+    // shared with `Set-MailboxCalendarConfiguration` (ex-directory `calendarconfig.rs`)
+    ex_directory::shell::work_hours_zone(name)
 }
 
 /// The id and name of the zone built from stored rules when the working hours' zone is not one of the server's

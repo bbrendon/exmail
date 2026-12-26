@@ -38,11 +38,12 @@ pub(crate) fn name_matches(pattern: &str, name: &str) -> bool {
 }
 
 fn find(ctx: &Ctx<'_>, all: &[RemoteDomain], ident: &str) -> Result<usize, Error> {
-    all.iter().position(|d| d.name.eq_ignore_ascii_case(ident)).ok_or_else(|| not_found(ctx, ident))
+    // `RemoteDomainIdParameter` (an `ADIdParameter`): the name or the GUID.
+    all.iter().position(|d| d.name.eq_ignore_ascii_case(ident) || d.guid.eq_ignore_ascii_case(ident)).ok_or_else(|| not_found(ctx, ident))
 }
 
 /// A `DateTime?` the way the shell prints it (`12/7/2026 5:00:00 AM`), local or UTC.
-fn time(secs: i64, utc: bool) -> Cell {
+pub(crate) fn time(secs: i64, utc: bool) -> Cell {
     const F: &str = "%-m/%-d/%Y %-I:%M:%S %p";
     match chrono::DateTime::from_timestamp(secs, 0) {
         Some(t) if utc => Cell::text(t.format(F).to_string()),
@@ -207,7 +208,7 @@ pub(crate) async fn new_remote_domain(ctx: &mut Ctx<'_>, b: Bound) -> Result<Out
     let domain = remotedomain::parse_domain_name(raw).map_err(|e| {
         Error::new(format!("Cannot process argument transformation on parameter 'DomainName'. Cannot convert value \"{raw}\" to type \"Microsoft.Exchange.Data.SmtpDomainWithSubdomains\". Error: \"{e}\""))
     })?;
-    let mut all = remotedomain::load_all(ctx.store).await?;
+    let mut all = remotedomain::edit_all(ctx.store).await?;
     // `NewRemoteDomain.InternalValidate`: at most 200 domains (`LimitRemoteDomains`), then the duplicate check.
     if all.len() >= remotedomain::MAX_REMOTE_DOMAINS {
         return Err(Error::new(format!(
@@ -227,7 +228,7 @@ pub(crate) async fn new_remote_domain(ctx: &mut Ctx<'_>, b: Bound) -> Result<Out
 
 pub(crate) async fn set_remote_domain(ctx: &mut Ctx<'_>, b: Bound) -> Result<Out, Error> {
     let ident = b.str("Identity").unwrap_or_default().to_owned();
-    let mut all = remotedomain::load_all(ctx.store).await?;
+    let mut all = remotedomain::edit_all(ctx.store).await?;
     let pos = find(ctx, &all, &ident)?;
     let mut d = all[pos].clone();
     apply(&mut d, &b)?;
@@ -260,7 +261,7 @@ pub(crate) async fn set_remote_domain(ctx: &mut Ctx<'_>, b: Bound) -> Result<Out
 
 pub(crate) async fn remove_remote_domain(ctx: &mut Ctx<'_>, b: Bound) -> Result<Out, Error> {
     let ident = b.str("Identity").unwrap_or_default().to_owned();
-    let mut all = remotedomain::load_all(ctx.store).await?;
+    let mut all = remotedomain::edit_all(ctx.store).await?;
     let pos = find(ctx, &all, &ident)?;
     // `RemoveRemoteDomain.InternalProcessRecord`.
     if all[pos].is_star() {

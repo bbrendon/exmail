@@ -649,7 +649,16 @@ impl EmsmdbSession {
             Target::Folder(id) => {
                 let mut blobs = Vec::new();
                 let mut ren_entry_ids: Option<Vec<Vec<u8>>> = None;
+                // A client cannot set or delete a public folder's limits.
+                let Ok(refused) = env.store().client_refused_folder_props(env.account()).await else {
+                    problems.push((0, PropTag(0), ec::GENERAL_FAILURE));
+                    return problems;
+                };
                 for (i, (tag, v)) in set.into_iter().enumerate() {
+                    if refused.contains(&tag.id()) {
+                        problems.push((i, tag, EC_ACCESS_DENIED));
+                        continue;
+                    }
                     let v = normalise(v, env.cpid);
                     match tag.id() {
                         0x3001 => {
@@ -681,7 +690,11 @@ impl EmsmdbSession {
                         }
                     }
                 }
-                let del: Vec<u16> = delete.iter().map(|t| t.id()).filter(|x| !is_computed(*x)).collect();
+                for (i, tag) in delete.iter().enumerate().filter(|(_, t)| refused.contains(&t.id())) {
+                    problems.push((i, *tag, EC_ACCESS_DENIED));
+                }
+                let del: Vec<u16> =
+                    delete.iter().map(|t| t.id()).filter(|x| !is_computed(*x) && !refused.contains(x)).collect();
                 if (!blobs.is_empty() || !del.is_empty()) && env.store().set_folder_overlay(env.account(), id, &blobs, &del).await.is_err() {
                     problems.push((0, PropTag(0), ec::GENERAL_FAILURE));
                 } else if let Some(list) = ren_entry_ids {

@@ -56,6 +56,13 @@ impl Obj {
         self.props.push((name, v));
         self
     }
+    /// The same object with another value of one of its properties.
+    pub fn replace(mut self, name: &str, v: Cell) -> Obj {
+        if let Some(p) = self.props.iter_mut().find(|(n, _)| n.eq_ignore_ascii_case(name)) {
+            p.1 = v;
+        }
+        self
+    }
     pub fn get(&self, name: &str) -> Option<&Cell> {
         self.props
             .iter()

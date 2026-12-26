@@ -46,7 +46,7 @@ fn tag_of(o: &serde_json::Map<String, Value>) -> Result<Option<Uuid>, Response> 
 
 fn assign_error(e: AssignError) -> Response {
     match e {
-        AssignError::UnknownTag => error(StatusCode::BAD_REQUEST, "ErrorInvalidRetentionTagNone", "The retention tag is not in the mailbox's retention policy."),
+        AssignError::UnknownTag => error(StatusCode::BAD_REQUEST, "ErrorInvalidRetentionTagNone", "The mailbox has no retention policy tags."),
         AssignError::Invisible => error(StatusCode::BAD_REQUEST, "ErrorInvalidRetentionTagInvisible", "The retention tag is not available to users."),
         AssignError::TypeMismatch => error(StatusCode::BAD_REQUEST, "ErrorInvalidRetentionTagTypeMismatch", "The retention tag is not a delete policy."),
         AssignError::Store(e) => mutation_error(e),

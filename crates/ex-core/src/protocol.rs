@@ -9,6 +9,7 @@ pub enum Protocol {
     Oab,
     RpcHttp,
     Owa,
+    Ecp,
 }
 
 impl Protocol {
@@ -26,6 +27,7 @@ impl Protocol {
             "oab" => Self::Oab,
             "rpc" => Self::RpcHttp,
             "owa" => Self::Owa,
+            "ecp" => Self::Ecp,
             _ => return None,
         })
     }
@@ -43,6 +45,8 @@ mod tests {
         assert_eq!(Protocol::from_path("/EWS/Exchange.asmx"), Some(Protocol::Ews));
         assert_eq!(Protocol::from_path("/mapi/emsmdb/?MailboxId=x"), Some(Protocol::MapiEmsmdb));
         assert_eq!(Protocol::from_path("/mapi/nspi/"), Some(Protocol::MapiNspi));
+        assert_eq!(Protocol::from_path("/ECP/default.aspx"), Some(Protocol::Ecp));
+        assert_eq!(Protocol::from_path("/ecpx"), None);
         assert_eq!(Protocol::from_path("/favicon.ico"), None);
     }
 }

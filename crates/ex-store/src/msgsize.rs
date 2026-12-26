@@ -511,14 +511,14 @@ impl Store {
 
 /// Sets `item.msg_size` for an item just written (the same transaction).
 pub(crate) async fn put(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut sqlx::SqliteConnection,
     item_id: i64,
     base: i64,
 ) -> Result<()> {
     sqlx::query("UPDATE item SET msg_size = ? WHERE id = ?")
         .bind(base)
         .bind(item_id)
-        .execute(&mut **tx)
+        .execute(&mut *tx)
         .await?;
     Ok(())
 }

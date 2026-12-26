@@ -281,8 +281,27 @@ fn send_mode(fields: &[String], force: bool) -> &'static str {
     }
 }
 
+/// An event whose start or end changes takes the request's zone, whatever zone it had (a time without an offset is a
+/// wall-clock time of that zone): the zone updates go before the times they apply to.
+fn name_event_zone(req: &Value, change: &mut Value) {
+    let Ok(zone) = service::request_zone(req).map(|z| z.zone()) else { return };
+    let Some(id) = zone.windows_name().filter(|_| !zone.is_utc()) else { return };
+    let Some(updates) = change["Updates"].as_array_mut() else { return };
+    let mut zones = Vec::new();
+    for (time, field) in [("Start", "StartTimeZone"), ("End", "EndTimeZone")] {
+        let timed = updates.iter().any(|u| u["Item"][time].is_string());
+        let named = updates.iter().any(|u| u["Item"].get(field).is_some());
+        if timed && !named {
+            zones.push(json!({"__type": "SetItemField:#Exchange", "Path": {"__type": "PropertyUri:#Exchange", "FieldURI": field},
+                "Item": {"__type": "CalendarItem:#Exchange", field: {"__type": "TimeZoneDefinitionType:#Exchange", "Id": id}}}));
+        }
+    }
+    updates.splice(0..0, zones);
+}
+
 /// `UpdateCalendarEvent`: applies the request's `ItemChange` to the event (`CalendarEventTranslator.SetPropertiesFromItemChangeOnEntity`:
-/// a location is its display name) and answers the `UpdateItem` response of the event's id.
+/// a change of the `Location` property takes its display name; the form's `EnhancedLocation` change stays the object) and answers
+/// the `UpdateItem` response of the event's id.
 pub async fn update_calendar_event(r: &Req, acct: &Account, req: &Value) -> Answer {
     let id = match event_id(req) {
         Ok(i) => i,
@@ -294,7 +313,9 @@ pub async fn update_calendar_event(r: &Req, acct: &Account, req: &Value) -> Answ
     let fields = updated_fields(&change);
     change["ItemId"] = id_json(&id);
     for u in change["Updates"].as_array_mut().into_iter().flatten() {
-        if let Some(item) = u.get_mut("Item").and_then(Value::as_object_mut)
+        let text = u["Path"]["FieldURI"].as_str().is_some_and(|f| f == "Location" || f == "calendar:Location");
+        if text
+            && let Some(item) = u.get_mut("Item").and_then(Value::as_object_mut)
             && let Some(loc) = item.get("Location").filter(|l| l.is_object())
         {
             let name = loc["DisplayName"].as_str().unwrap_or_default().to_owned();
@@ -302,6 +323,7 @@ pub async fn update_calendar_event(r: &Req, acct: &Account, req: &Value) -> Answ
         }
     }
     let mode = send_mode(&fields, b["ShouldSendUpdateToAttendees"] == true);
+    name_event_zone(req, &mut change);
     let body = json!({"ConflictResolution": "AlwaysOverwrite", "MessageDisposition": "SaveOnly", "SendMeetingInvitationsOrCancellations": mode, "ItemChanges": [change]});
     let call = json!({"Header": req.get("Header").cloned().unwrap_or_else(|| json!({})), "Body": body});
     match service::run_ews(&r.state, acct, "UpdateItem", &call).await {
@@ -398,6 +420,7 @@ async fn forward_meeting(r: &Req, acct: &Account, req: &Value, id: &str, forward
             "High" => Some(2),
             _ => None,
         }),
+        ..Default::default()
     };
     ex_assist::forward::forward_meeting(&host, &me, &cal, &fw).await.map_err(|e| match e {
         ex_assist::Error::Invalid(code, text) => (code.to_owned(), text),

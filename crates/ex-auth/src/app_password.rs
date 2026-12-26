@@ -201,10 +201,10 @@ pub(crate) async fn verify(
         tracing::info!(user = %account.primary_address, app_password = row.id, "app password refused: not valid for this protocol");
         return Ok(None);
     }
-    // A disabled AD user (UserAccountControlFlags.AccountDisabled) cannot sign in. Checked after the secret,
-    // cache hit or not, so the answer and the time are those of a wrong secret.
-    if store.account_ad_disabled(account.id).await? {
-        tracing::info!(user = %account.primary_address, app_password = row.id, "app password refused: the AD account is disabled");
+    // A disabled or deleted AD user cannot sign in (AccountValidationContextBase.CheckAccount). Checked
+    // after the secret, cache hit or not, so the answer and the time are those of a wrong secret.
+    if store.account_sign_in_refused(account.id).await? {
+        tracing::info!(user = %account.primary_address, app_password = row.id, "app password refused: the AD account is disabled or gone");
         return Ok(None);
     }
     note_used(store, row, via.ip).await;

@@ -81,7 +81,7 @@ fn tag_obj(ctx: &Ctx<'_>, t: &Tag) -> Obj {
         .with("IsDefaultModeratedRecipientsPolicyTag", Cell::Bool(t.default_moderated))
         .with("SystemTag", Cell::Bool(t.system_tag))
         .with("LocalizedRetentionPolicyTagName", Cell::multi(t.localized_names.iter().cloned()))
-        .with("Comment", Cell::text(&t.comment))
+        .with("Comment", Cell::Text(t.comment.clone()))
         .with("RetentionId", Cell::text(&t.retention_id))
         .with("LocalizedComment", Cell::multi(t.localized_comments.iter().cloned()))
         .with("MustDisplayCommentEnabled", Cell::Bool(t.must_display_comment))
@@ -210,13 +210,13 @@ pub(crate) async fn new_retention_policy_tag(ctx: &mut Ctx<'_>, b: Bound) -> Res
     if t.action == "MoveToArchive" && !matches!(t.kind.as_str(), "All" | "Personal" | "RecoverableItems") {
         return Err(Error::new("Unable to execute the task, reason: MoveToArchive can only be applied to tags of type default ('All') or Personal."));
     }
-    let mut all = retention::load_tags(ctx.store).await?;
+    let mut all = retention::edit_tags(ctx.store).await?;
     validate_tag(ctx, &all, &t, None)?;
     if all.iter().any(|o| o.name.eq_ignore_ascii_case(&name)) {
         return Err(exists(ctx, &name, "Retention Policy Tag Container"));
     }
     if all.len() >= MAX_TAGS {
-        return Err(Error::new(format!("The retention policy tag can't be created because the maximum number of tags ({MAX_TAGS}) already exists.")));
+        return Err(Error::new(retention::too_many_tags()));
     }
     all.push(t);
     retention::save_tags(ctx.store, &all).await?;
@@ -250,10 +250,17 @@ pub(crate) async fn get_retention_policy_tag(ctx: &mut Ctx<'_>, b: Bound) -> Res
     }
     if let Some(m) = b.str("Mailbox") {
         let id = mailbox_id(ctx, m).await?;
-        let Some(p) = retention::mailbox_policy(ctx.store, id).await? else {
-            return Err(Error::new("No retention policies have been applied to this mailbox."));
-        };
-        found.retain(|t| p.links.iter().any(|l| l.eq_ignore_ascii_case(&t.name)));
+        let opted = crate::mrm::opted_in(ctx.store, id).await?;
+        let is_opted = |t: &Tag| t.kind == "Personal" && opted.iter().any(|o| o.visible && o.is(t.retention_uuid()));
+        // `GetRetentionPolicyTag`: -OptionalInMailbox lists what the user opted in to.
+        if b.switch("OptionalInMailbox") {
+            found.retain(|t| is_opted(t));
+        } else {
+            let Some(p) = retention::mailbox_policy(ctx.store, id).await? else {
+                return Err(Error::new(NO_POLICY));
+            };
+            found.retain(|t| p.links.iter().any(|l| l.eq_ignore_ascii_case(&t.name)) || is_opted(t));
+        }
     }
     Ok(Out::table(found.into_iter().map(|t| tag_obj(ctx, t)).collect(), TAG_TABLE))
 }
@@ -266,9 +273,55 @@ async fn mailbox_id(ctx: &Ctx<'_>, ident: &str) -> Result<i64, Error> {
     }
 }
 
+const NO_POLICY: &str = "No retention policies have been applied to this mailbox.";
+
+/// The parameters of `Set-RetentionPolicyTag`'s `ParameterSetMailboxTask`.
+pub(super) const MAILBOX_TASK_PARAMS: &[&str] = &["Mailbox", "OptionalInMailbox", "Confirm", "WhatIf", "Force"];
+
+/// `Set-RetentionPolicyTag -Mailbox -OptionalInMailbox` (`SetRetentionPolicyTag.InternalProcessRecord` of
+/// `ParameterSetMailboxTask`): the list is what the user is opted into afterwards.
+async fn set_optional_tags(ctx: &mut Ctx<'_>, b: &Bound, mailbox: &str) -> Result<Out, Error> {
+    if let Some(other) = b.names().find(|n| !MAILBOX_TASK_PARAMS.iter().any(|p| p.eq_ignore_ascii_case(n))) {
+        return Err(Error::new(format!("Parameter set cannot be resolved using the specified named parameters: '{other}' cannot be used with 'Mailbox'.")));
+    }
+    let id = mailbox_id(ctx, mailbox).await?;
+    let Some(policy) = retention::mailbox_policy(ctx.store, id).await? else {
+        return Err(Error::new(NO_POLICY));
+    };
+    let all = retention::load_tags(ctx.store).await?;
+    let wanted = b.list("OptionalInMailbox");
+    if wanted.len() > MAX_TAGS {
+        return Err(Error::new("Too many retention tags."));
+    }
+    let mut tags: Vec<Tag> = Vec::new();
+    // `ResolveTag`, then `ProcessOptionalTags`: all are resolved and checked before anything is written.
+    for w in &wanted {
+        let found = retention::find_tags(&all, w);
+        let tag = match found[..] {
+            [] => return Err(Error::new(format!("No retention policy tag with name '{w}' was found in the Active Directory.  Make sure the retention policy tag name is spelled correctly."))),
+            [t] => t,
+            _ => return Err(Error::new(format!("The retention policy tag ID '{w}' identifies more than one retention policy tag."))),
+        };
+        if tag.kind != "Personal" {
+            return Err(Error::new(format!("Optional Retention Policy Tags must be personal tags. The tag {} is of type {}. Please choose a personal tag.", tag.name, tag.kind)));
+        }
+        if !tags.iter().any(|t| t.guid == tag.guid) {
+            tags.push(tag.clone());
+        }
+    }
+    crate::mrm::set_opted_in(ctx.store, id, &policy, &tags).await?;
+    Ok(Out::none())
+}
+
 pub(crate) async fn set_retention_policy_tag(ctx: &mut Ctx<'_>, b: Bound) -> Result<Out, Error> {
+    if let Some(m) = b.str("Mailbox") {
+        return set_optional_tags(ctx, &b, m).await;
+    }
+    if b.str("Identity").is_none() {
+        return Err(Error::new("Cannot process command because of one or more missing mandatory parameters: Identity."));
+    }
     let ident = b.str("Identity").unwrap_or_default().to_owned();
-    let mut all = retention::load_tags(ctx.store).await?;
+    let mut all = retention::edit_tags(ctx.store).await?;
     let pos = find_tag(ctx, &all, &ident)?;
     let mut t = all[pos].clone();
     let old_name = t.name.clone();
@@ -334,9 +387,10 @@ pub(crate) async fn set_retention_policy_tag(ctx: &mut Ctx<'_>, b: Bound) -> Res
     t.changed = chrono::Utc::now().timestamp();
     let new_name = t.name.clone();
     all[pos] = t;
+    super::common::mark_replaced(&b, &mut all, &[("LocalizedComment", format!("/{pos}/localized_comments")), ("LocalizedRetentionPolicyTagName", format!("/{pos}/localized_names"))]);
     retention::save_tags(ctx.store, &all).await?;
     if new_name != old_name {
-        let mut pols = retention::load_policies(ctx.store).await?;
+        let mut pols = retention::edit_policies(ctx.store).await?;
         for p in pols.iter_mut() {
             for l in p.links.iter_mut().filter(|l| l.eq_ignore_ascii_case(&old_name)) {
                 *l = new_name.clone();
@@ -349,12 +403,12 @@ pub(crate) async fn set_retention_policy_tag(ctx: &mut Ctx<'_>, b: Bound) -> Res
 
 pub(crate) async fn remove_retention_policy_tag(ctx: &mut Ctx<'_>, b: Bound) -> Result<Out, Error> {
     let ident = b.str("Identity").unwrap_or_default().to_owned();
-    let mut all = retention::load_tags(ctx.store).await?;
+    let mut all = retention::edit_tags(ctx.store).await?;
     let pos = find_tag(ctx, &all, &ident)?;
     let gone = all.remove(pos);
     retention::save_tags(ctx.store, &all).await?;
     // The links to a removed tag are dropped with it.
-    let mut pols = retention::load_policies(ctx.store).await?;
+    let mut pols = retention::edit_policies(ctx.store).await?;
     for p in pols.iter_mut() {
         p.links.retain(|l| !l.eq_ignore_ascii_case(&gone.name));
     }
@@ -407,7 +461,7 @@ fn single_default(all: &mut [Policy], keep: usize) {
 pub(crate) async fn new_retention_policy(ctx: &mut Ctx<'_>, b: Bound) -> Result<Out, Error> {
     let name = b.str("Name").unwrap_or_default().to_owned();
     let tags = retention::load_tags(ctx.store).await?;
-    let mut pols = retention::load_policies(ctx.store).await?;
+    let mut pols = retention::edit_policies(ctx.store).await?;
     let mut p = Policy::new(&name);
     p.links = resolve_links(&tags, &b.list("RetentionPolicyTagLinks"))?;
     p.is_default = b.switch("IsDefault");
@@ -420,7 +474,7 @@ pub(crate) async fn new_retention_policy(ctx: &mut Ctx<'_>, b: Bound) -> Result<
         return Err(exists(ctx, &name, "Retention Policies Container"));
     }
     if pols.len() >= MAX_POLICIES {
-        return Err(Error::new(format!("The retention policy can't be created because the maximum number of policies ({MAX_POLICIES}) already exists.")));
+        return Err(Error::new(retention::too_many_policies()));
     }
     pols.push(p);
     let keep = pols.len() - 1;
@@ -453,7 +507,7 @@ pub(crate) async fn get_retention_policy(ctx: &mut Ctx<'_>, b: Bound) -> Result<
 pub(crate) async fn set_retention_policy(ctx: &mut Ctx<'_>, b: Bound) -> Result<Out, Error> {
     let ident = b.str("Identity").unwrap_or_default().to_owned();
     let tags = retention::load_tags(ctx.store).await?;
-    let mut pols = retention::load_policies(ctx.store).await?;
+    let mut pols = retention::edit_policies(ctx.store).await?;
     let pos = find_policy(ctx, &pols, &ident)?;
     let mut p = pols[pos].clone();
     if let Some(m) = b.multi("RetentionPolicyTagLinks") {
@@ -483,6 +537,7 @@ pub(crate) async fn set_retention_policy(ctx: &mut Ctx<'_>, b: Bound) -> Result<
     let name = p.name.clone();
     pols[pos] = p;
     single_default(&mut pols, pos);
+    super::common::mark_replaced(&b, &mut pols, &[("RetentionPolicyTagLinks", format!("/{pos}/links"))]);
     retention::save_policies(ctx.store, &pols).await?;
     if renamed {
         for a in ctx.store.accounts().await? {
@@ -497,13 +552,11 @@ pub(crate) async fn set_retention_policy(ctx: &mut Ctx<'_>, b: Bound) -> Result<
 
 pub(crate) async fn remove_retention_policy(ctx: &mut Ctx<'_>, b: Bound) -> Result<Out, Error> {
     let ident = b.str("Identity").unwrap_or_default().to_owned();
-    let mut pols = retention::load_policies(ctx.store).await?;
+    let mut pols = retention::edit_policies(ctx.store).await?;
     let pos = find_policy(ctx, &pols, &ident)?;
     // `RemoveRetentionPolicy.InternalValidate`.
     if pols[pos].is_default || pols[pos].is_default_arbitration {
-        return Err(Error::new(format!(
-            "The default role assignment policy, {ident}, can't be removed. You need to set another policy as the default to be able to remove this policy."
-        )));
+        return Err(Error::new(retention::default_stays(&ident)));
     }
     let gone = pols.remove(pos);
     retention::save_policies(ctx.store, &pols).await?;

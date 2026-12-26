@@ -7,7 +7,9 @@ publish.workspace = true
 
 [dependencies]
 ex-rules = { path = "../ex-rules" }
+ex-core = { path = "../ex-core" }
 base64 = "0.23.1"
+quick-xml = "0.42.0"
 chrono = { version = "0.4.45", default-features = false, features = ["clock", "std", "serde"] }
 hex = "0.4.3"
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "gif", "bmp"] }
@@ -18,7 +20,8 @@ serde_json = "1.0.154"
 sha2 = "0.11.3"
 sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "sqlite", "macros", "migrate", "chrono", "json"] }
 thiserror = "2.0.21"
-tokio = { version = "1.54.1", features = ["fs", "rt", "macros", "sync"] }
+url = "2.5.9"
+tokio = { version = "1.54.1", features = ["fs", "rt", "macros", "sync", "time"] }
 tracing = "0.1.44"
 uuid = { version = "1.29.3", features = ["v5", "v4"] }
 zstd = "0.14.5"

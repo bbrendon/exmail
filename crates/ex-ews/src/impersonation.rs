@@ -53,6 +53,7 @@ fn as_target(ctx: &Ctx, target: ex_store::Account) -> Ctx {
         dir: ctx.dir.clone(),
         owa: ctx.owa,
         tz: ctx.tz.clone(),
+        culture: ctx.culture.clone(),
     }
 }
 

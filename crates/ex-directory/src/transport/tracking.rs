@@ -3,7 +3,7 @@
 
 use chrono::{DateTime, Utc};
 use std::{
-    io::Write,
+    io::{BufRead, Write},
     path::{Path, PathBuf},
     sync::Mutex,
     time::Duration,
@@ -88,12 +88,49 @@ pub struct Event {
     pub custom_data: String,
 }
 
+/// A record is one line: a line break in any value is written as the two characters `\r` or `\n`, whatever wrote it.
+fn one_line(s: &str) -> String {
+    s.replace('\r', "\\r").replace('\n', "\\n")
+}
+
 fn csv(field: &str) -> String {
-    if field.contains([',', '"', '\n', '\r']) {
+    let field = one_line(field);
+    if field.contains([',', '"']) {
         format!("\"{}\"", field.replace('"', "\"\""))
     } else {
-        field.to_owned()
+        field
     }
+}
+
+/// Members are joined with `;`;
+/// one that holds `;` or `'` is quoted with `'` (doubled inside).
+fn join_list(list: &[String]) -> String {
+    list.iter()
+        .map(|m| if m.contains([';', '\'']) { format!("'{}'", m.replace('\'', "''")) } else { m.clone() })
+        .collect::<Vec<_>>()
+        .join(";")
+}
+
+fn split_list(s: &str) -> Vec<String> {
+    if s.is_empty() {
+        return Vec::new();
+    }
+    let (mut out, mut cur, mut quoted) = (Vec::new(), String::new(), false);
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        match (quoted, c) {
+            (true, '\'') if chars.peek() == Some(&'\'') => {
+                cur.push('\'');
+                chars.next();
+            }
+            (true, '\'') => quoted = false,
+            (false, '\'') if cur.is_empty() => quoted = true,
+            (false, ';') => out.push(std::mem::take(&mut cur)),
+            (_, c) => cur.push(c),
+        }
+    }
+    out.push(cur);
+    out
 }
 
 fn stamp(t: DateTime<Utc>) -> String {
@@ -126,12 +163,12 @@ impl Event {
             self.internal_message_id.clone(),
             self.message_id.clone(),
             self.network_message_id.clone(),
-            self.recipients.join(";"),
-            self.recipient_status.join(";"),
+            join_list(&self.recipients),
+            join_list(&self.recipient_status),
             int(self.total_bytes),
             int(self.recipient_count),
             self.related_recipient_address.clone(),
-            self.reference.join(";"),
+            join_list(&self.reference),
             self.message_subject.clone(),
             self.sender.clone(),
             self.return_path.clone(),
@@ -150,12 +187,7 @@ impl Event {
 
     fn from_columns(c: &[String]) -> Option<Event> {
         let col = |i: usize| c.get(i).cloned().unwrap_or_default();
-        let list = |i: usize| -> Vec<String> {
-            c.get(i)
-                .filter(|s| !s.is_empty())
-                .map(|s| s.split(';').map(str::to_owned).collect())
-                .unwrap_or_default()
-        };
+        let list = |i: usize| -> Vec<String> { c.get(i).map(|s| split_list(s)).unwrap_or_default() };
         let int = |i: usize| c.get(i).and_then(|s| s.parse::<i64>().ok());
         let timestamp = DateTime::parse_from_rfc3339(c.first()?)
             .ok()?
@@ -386,8 +418,20 @@ impl Log {
 
     /// The events that match, oldest first.
     pub fn search(&self, q: &Query) -> Vec<Event> {
+        let mut out = Vec::new();
+        self.scan(q, |e| {
+            out.push(e);
+            true
+        });
+        out.sort_by_key(|e| e.timestamp);
+        out
+    }
+
+    /// Hands every event that matches to `each`, in file order, reading one line at a time, until `each` answers
+    /// false. A line that cannot hold the wanted `message_id` is not parsed.
+    pub fn scan(&self, q: &Query, mut each: impl FnMut(Event) -> bool) {
         let Ok(rd) = std::fs::read_dir(&self.dir) else {
-            return Vec::new();
+            return;
         };
         let mut names: Vec<PathBuf> = rd
             .filter_map(Result::ok)
@@ -398,22 +442,31 @@ impl Log {
             })
             .collect();
         names.sort();
-        let mut out = Vec::new();
+        // (A `"` is doubled inside a CSV field: such an id is left to the full comparison.)
+        let needle = q.message_id.as_deref().filter(|m| !m.is_empty() && !m.contains('"')).map(str::as_bytes);
+        let mut line = Vec::new();
         for p in names {
-            let Ok(text) = std::fs::read_to_string(&p) else {
+            let Ok(file) = std::fs::File::open(&p) else {
                 continue;
             };
-            for line in text
-                .lines()
-                .filter(|l| !l.starts_with('#') && !l.is_empty())
-            {
-                if let Some(e) = Event::from_columns(&split_csv(line)).filter(|e| q.matches(e)) {
-                    out.push(e);
+            let mut reader = std::io::BufReader::new(file);
+            loop {
+                line.clear();
+                if !matches!(reader.read_until(b'\n', &mut line), Ok(n) if n > 0) {
+                    break;
+                }
+                if line.starts_with(b"#") || needle.is_some_and(|n| !line.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))) {
+                    continue;
+                }
+                let text = String::from_utf8_lossy(&line);
+                let text = text.trim_end_matches(['\r', '\n']);
+                if let Some(e) = Event::from_columns(&split_csv(text)).filter(|e| !text.is_empty() && q.matches(e))
+                    && !each(e)
+                {
+                    return;
                 }
             }
         }
-        out.sort_by_key(|e| e.timestamp);
-        out
     }
 }
 
@@ -513,6 +566,25 @@ mod tests {
             }),
             1
         );
+    }
+
+    #[test]
+    fn a_line_break_in_any_field_cannot_forge_a_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = Log::new(dir.path());
+        let forged = "x\r\n2026-01-01T00:00:00.000Z,,,,,,,SMTP,FAIL,1,<forged@x.test>";
+        let mut e = event("DELIVER", forged, forged, forged);
+        e.recipient_status = vec![forged.to_owned(), "a;b\nc'".to_owned()];
+        e.message_id = "<m@x.test>\rrest".into();
+        e.client_hostname = "h\nh".into();
+        log.record(&e);
+        let text = std::fs::read_to_string(std::fs::read_dir(dir.path()).unwrap().next().unwrap().unwrap().path()).unwrap();
+        assert_eq!(text.lines().filter(|l| !l.starts_with('#')).count(), 1, "{text}");
+        assert!(!text.replace("\r\n", "").contains(['\r', '\n']), "a bare line break: {text:?}");
+        let got = log.search(&Query::default());
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].recipient_status[1], "a;b\\nc'");
+        assert_eq!(got[0].client_hostname, "h\\nh");
     }
 
     #[test]

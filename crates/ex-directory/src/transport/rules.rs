@@ -7,6 +7,7 @@
 //! The rules are stored as one JSON list under one directory key, in priority order. Exchange keeps each rule as XML
 //! with a sequence number; neither is visible to the shell.
 
+use ex_store::{Loaded, Shape};
 use ex_store::Store;
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
@@ -307,6 +308,10 @@ pub enum Act {
     AddToRecipients(Vec<String>),
     CopyTo(Vec<String>),
     BlindCopyTo(Vec<String>),
+    /// `ModerateMessageByUser`: the moderators' primary addresses.
+    ModerateMessageByUser(Vec<String>),
+    /// `ModerateMessageByManager`: the manager of the sender moderates.
+    ModerateMessageByManager,
     RedirectMessageTo(Vec<String>),
     /// `RejectMessageEnhancedStatusCode` and `RejectMessageReasonText`.
     RejectMessage { status: String, text: String },
@@ -329,10 +334,12 @@ impl Act {
             Act::AddToRecipients(_) => 5,
             Act::CopyTo(_) => 6,
             Act::BlindCopyTo(_) => 7,
-            Act::RedirectMessageTo(_) => 8,
-            Act::RejectMessage { .. } => 9,
-            Act::DeleteMessage => 10,
-            Act::StopRuleProcessing => 11,
+            Act::ModerateMessageByUser(_) => 8,
+            Act::ModerateMessageByManager => 9,
+            Act::RedirectMessageTo(_) => 10,
+            Act::RejectMessage { .. } => 11,
+            Act::DeleteMessage => 12,
+            Act::StopRuleProcessing => 13,
         }
     }
 
@@ -407,9 +414,19 @@ pub async fn load_all(store: &Store) -> ex_store::Result<Vec<Rule>> {
     }
 }
 
-pub async fn save_all(store: &Store, all: &[Rule]) -> ex_store::Result<()> {
-    let json = serde_json::to_string(all).map_err(|e| ex_store::Error::Invalid(e.to_string()))?;
-    store.set_dir_meta(KEY, Some(&json)).await
+/// The rules, to be changed and given to [`save_all`].
+pub async fn edit_all(store: &Store) -> ex_store::Result<Loaded<Vec<Rule>>> {
+    Ok(Loaded::read(load_all(store).await?))
+}
+
+pub async fn save_all(store: &Store, all: &Loaded<Vec<Rule>>) -> ex_store::Result<()> {
+    // The conditions, exceptions and actions are one property in Exchange (`TransportRuleXml`).
+    const RULE: Shape = Shape::Record(&[("conditions", Shape::Whole), ("exceptions", Shape::Whole), ("actions", Shape::Whole)]);
+    let shape = Shape::Objects { id: "guid", name: Some("name"), item: &RULE };
+    let check = |current: Option<&Vec<Rule>>, merged: &mut Vec<Rule>| {
+        crate::within(current.map_or(0, Vec::len), merged.len(), MAX_RULES, || "The number of rules exceeds the maximum number of rules allowed.".into())
+    };
+    store.save_dir_meta_checked(KEY, all, shape, None, check).await.map(drop)
 }
 
 // ------------------------------------------------------------------------------------------------ text matching

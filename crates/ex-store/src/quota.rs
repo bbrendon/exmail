@@ -150,6 +150,10 @@ pub enum QuotaKind {
     ProhibitSendReceive,
     /// `RecoverableItemsQuota` (`QuotaType.DumpsterShutoff`).
     RecoverableItems,
+    /// A public folder's `ProhibitPostQuota` (`MapiExceptionQuotaExceeded`).
+    PublicFolder,
+    /// A public folder's `MaxItemSize` (`MapiExceptionMaxSubmissionExceeded`).
+    PublicFolderItemSize,
 }
 
 impl fmt::Display for QuotaKind {
@@ -160,11 +164,16 @@ impl fmt::Display for QuotaKind {
             Self::RecoverableItems => {
                 "the Recoverable Items folder is over its RecoverableItemsQuota"
             }
+            Self::PublicFolder => "the public folder is over its ProhibitPostQuota",
+            Self::PublicFolderItemSize => "the item is larger than the public folder's MaxItemSize",
         })
     }
 }
 
-/// `Get-MailboxStatistics` `StorageLimitStatus`.
+/// The result of `Quota.Check` against the three limits (names and codes of `Microsoft.Exchange.Data.Mapi.StorageLimitStatus`). It is
+/// what the quota messages and the enforcement use. It is NOT what `Get-MailboxStatistics` shows: the store never sets the mailbox
+/// table property `StorageLimitInformation` (0x66A4), so `MailboxStatistics.StorageLimitStatus` is always empty (see
+/// `ex_directory::shell::quota`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StorageLimitStatus {
     BelowLimit,
@@ -210,6 +219,9 @@ pub mod attrs {
     pub const SINGLE_ITEM_RECOVERY: &str = "retention.single_item_recovery";
     /// `LitigationHoldEnabled` without a duration (an absolute hold): expired Recoverable Items are kept in Purges.
     pub const LITIGATION_HOLD: &str = "retention.litigation_hold";
+    /// `msExchLitigationHoldDate` (RFC 3339, UTC) and `msExchLitigationHoldOwner`.
+    pub const LITIGATION_HOLD_DATE: &str = "retention.litigation_hold_date";
+    pub const LITIGATION_HOLD_OWNER: &str = "retention.litigation_hold_owner";
 }
 
 /// `dir_meta` keys of the database defaults (`Set-MailboxDatabase`).
@@ -416,6 +428,20 @@ impl Store {
 
     /// The limits that apply to a mailbox right now.
     pub async fn effective_quotas(&self, account_id: i64) -> Result<EffectiveQuotas> {
+        if let Some(link) = self.archive_owner(account_id).await? {
+            let a = self.attrs(link.primary_id).await?;
+            let get = |n: &str| a.iter().find(|x| x.name == n).map(|x| x.value.as_str());
+            let m = MailboxQuotas::from_attrs(get);
+            let lim = |n: &str, d: u64| get(n).and_then(Limit::from_attr).unwrap_or(Limit::bytes(d));
+            let archive = lim(crate::ARCHIVE_QUOTA_ATTR, crate::archive::DEFAULT_ARCHIVE_QUOTA);
+            return Ok(EffectiveQuotas {
+                issue_warning: lim(crate::ARCHIVE_WARNING_QUOTA_ATTR, crate::archive::DEFAULT_ARCHIVE_WARNING_QUOTA),
+                prohibit_send: archive,
+                prohibit_send_receive: archive,
+                recoverable_items: m.recoverable_items,
+                recoverable_items_warning: m.recoverable_items_warning,
+            });
+        }
         let m = self.mailbox_quotas(account_id).await?;
         // The Recoverable Items limits are always the mailbox's own (`QuotaInfo` takes them from the
         // recipient in both styles; a new mailbox has the database values copied in).

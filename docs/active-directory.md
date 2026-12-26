@@ -17,6 +17,7 @@ hours apply to IMAP, POP, SMTP, EWS, ActiveSync and Autodiscover alike.
 | Option | Meaning |
 |---|---|
 | `urls` | Domain controllers, tried in order (failover). `ldaps://dc1.contoso.com` is TLS from the first byte (port 636). `ldap://dc1.contoso.com` uses **StartTLS, required**. Use DNS names: the certificate must match them. |
+| `gc_urls` | Global catalog servers for `[ldap.sync]` (users moved to another domain of the forest). Default: the hosts of `urls` on port 3268 (`ldap://`) or 3269 (`ldaps://`). |
 | `ca_file` | PEM file with the CA that issued the DCs' certificates (the enterprise CA's root). When set, only these CAs are trusted. Default: the operating system's trust store. |
 | `login_template` | Direct bind: the name to bind as. `{user}` is the local part of the mailbox's primary address, `{address}` the whole address. `{user}@contoso.com` (UPN), `CONTOSO\\{user}`, or `{address}` (when mail = UPN). |
 | `bind_dn`, `bind_password_file`, `base_dn`, `filter` | Search then bind (instead of `login_template`): see below. |
@@ -235,8 +236,16 @@ Rules:
   (`Set-User -Department ...`, source `local`) is pinned and counted as such.
 - **Mailboxes.** `create_mailboxes = "off"` (default) never creates one. `all` creates a mailbox for each user whose
   primary address is in `domains` (kind user, password checked against AD, no local password); `group:<DN>` only
-  for direct members of that group (`memberOf`). A user that disappears from AD keeps the mailbox and gets the
-  attribute `ad_missing=1`.
+  for direct members of that group (`memberOf`).
+- **A user deleted in AD** (no object with its `objectGUID` anywhere in the forest): the mailbox is disconnected, as
+  `Disable-Mailbox` does, with a warning in the log. It is connected again by itself, with everything it had, if the
+  same object comes back (AD recycle bin) within the database's `MailboxRetention` (30 days); after that it is
+  destroyed, **held mailboxes included**. A user deleted and made again is a new user. Disabled, moved, renamed and
+  filtered-out users keep their mailbox. Nothing is disconnected or destroyed when AD cannot be asked, or when most
+  mailboxes look deleted at once. `exmail directory sync --dry-run` lists what a run would disconnect.
+- **The global catalog** is asked about users their own domain no longer has: the hosts of `urls` on port 3268/3269,
+  or `[ldap] gc_urls`. A forest of one domain does not need it. In a forest of several domains, open that port: without
+  it no mailbox of such a user is disconnected or destroyed, and the log says so.
 - **Not taken from AD:** permissions, booking policy, room attributes, folder ACLs, group owners (`ManagedBy`) and
   delivery restrictions (the directory does not record which entries came from AD). `primaryGroupID` membership
   ("Domain Users") is not expanded.

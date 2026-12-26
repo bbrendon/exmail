@@ -50,7 +50,37 @@ pub(crate) fn json_response(status: StatusCode, v: &Value) -> Response {
     h.insert("X-OWA-HttpHandler", HeaderValue::from_static("true"));
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache, no-store"));
     h.insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
+    if let Some(f) = FailedCodes::of(v) {
+        resp.extensions_mut().insert(f);
+    }
     resp
+}
+
+/// The error codes of an answer that failed, for the server log: codes and exception names only, never the message texts
+/// (they can hold content).
+#[derive(Clone, Debug)]
+struct FailedCodes(String);
+
+impl FailedCodes {
+    fn of(v: &Value) -> Option<FailedCodes> {
+        let body = v.get("Body")?;
+        let messages = body.pointer("/ResponseMessages/Items").and_then(Value::as_array);
+        let failed = |m: &&Value| m["ResponseClass"] == "Error" || m["ErrorCode"].as_i64().is_some_and(|c| c >= 400);
+        let mut codes: Vec<String> = std::iter::once(body)
+            .chain(messages.into_iter().flatten())
+            .filter(failed)
+            .map(|m| {
+                let code = m["ResponseCode"].as_str().unwrap_or("?");
+                match m["ExceptionName"].as_str() {
+                    Some(e) => format!("{code}/{e}"),
+                    None => code.to_owned(),
+                }
+            })
+            .collect();
+        codes.dedup();
+        codes.truncate(5);
+        (!codes.is_empty()).then(|| FailedCodes(codes.join(",")))
+    }
 }
 
 /// `OWAFaultHandler` / `JsonFaultResponse`: HTTP 500 with the fault body.
@@ -62,6 +92,15 @@ pub fn fault(code: &str, exception: &str, message: &str) -> Response {
 }
 
 pub async fn handle(r: &Req, acct: &Account, body: &[u8]) -> Response {
+    let resp = dispatch(r, acct, body).await;
+    if let Some(FailedCodes(codes)) = resp.extensions().get::<FailedCodes>() {
+        let action = action_name(r).unwrap_or_default();
+        tracing::info!(action = %action.chars().take(64).collect::<String>(), user = %acct.primary_address, %codes, "OWA action failed");
+    }
+    resp
+}
+
+async fn dispatch(r: &Req, acct: &Account, body: &[u8]) -> Response {
     let Some(action) = action_name(r) else {
         tracing::info!(path = %r.path, "OWA service call without an action name");
         return StatusCode::NOT_FOUND.into_response();
@@ -147,7 +186,7 @@ pub async fn handle(r: &Req, acct: &Account, body: &[u8]) -> Response {
         // `OWAService.PingOwa` and `LogDatapoint`: the client's liveness ping and telemetry sink.
         "PingOwa" => json_response(StatusCode::OK, &json!(0)),
         "LogDatapoint" => json_response(StatusCode::OK, &json!(true)),
-        "GetMailTips" => match crate::mailtips::get_mail_tips(&r.state, &req).await {
+        "GetMailTips" => match crate::mailtips::get_mail_tips(&r.state, acct, &req).await {
             Some(v) => json_response(StatusCode::OK, &v),
             None => fault("ErrorInvalidRequest", "ServiceResponseException", "The request is invalid."),
         },
@@ -219,6 +258,13 @@ pub async fn run_ews(state: &AppState, acct: &Account, action: &str, req: &Value
     // `CreateItem` answers with the properties of `Request.ItemShape` (OWA's compose shape); the EWS schema has no such member.
     let create_shape = (action == "CreateItem").then(|| body.get("ItemShape").filter(|s| shape_asks_for_properties(s)).cloned()).flatten();
     let response_attrs = if action == "CreateItem" { response_object_attrs(&body) } else { Default::default() };
+    // Lab: a sent approval or voting response answers `"Items": [null]` (`CreateApprovalRequestResponseItem` returns an array
+    // holding the null `UpdateNewItem` gave back), where the EWS XML has an empty `Items`.
+    let sent_vote = action == "CreateItem"
+        && body.get("MessageDisposition").and_then(Value::as_str).is_some_and(|d| d != "SaveOnly")
+        && body.get("Items").and_then(Value::as_array).is_some_and(|items| {
+            !items.is_empty() && items.iter().all(|i| ["ApproveRequestItem:", "RejectRequestItem:", "VotingResponseItem:"].iter().any(|t| i["__type"].as_str().is_some_and(|ty| ty.starts_with(t))))
+        });
     ewsjson::owa_members_to_ews(action, &mut body);
     let version = req.pointer("/Header/RequestServerVersion").and_then(Value::as_str).unwrap_or("Exchange2013");
     // OWA's `FindItemRequest` carries `ViewFilter` (`TaskActive`, `Flagged`, ...); the EWS schema has no such attribute on
@@ -230,6 +276,11 @@ pub async fn run_ews(state: &AppState, acct: &Account, action: &str, req: &Value
         _ => xml,
     };
     let xml = if action == "UpdateUserConfiguration" { xml.replacen("<m:UpdateUserConfiguration", "<m:UpdateUserConfiguration OwaRequest=\"true\"", 1) } else { xml };
+    // A sent message is answered with its item only when the request asks for a shape (`UpdateItemRequest.ItemShape`).
+    let sends = action == "UpdateItem" && body.get("MessageDisposition").and_then(Value::as_str) == Some("SendAndSaveCopy");
+    // From the request as sent: `apply_named_shape` gives every `UpdateItem` a shape.
+    let asks_item = sends && req.pointer("/Body/ItemShape").is_some_and(|s| !s.is_null());
+    let xml = if asks_item { xml.replacen("<m:UpdateItem", "<m:UpdateItem OwaItemShape=\"true\"", 1) } else { xml };
     let xml = inject_response_attrs(xml, &response_attrs);
     // An unknown zone was answered by `ews_action` already; an internal caller's request falls back to UTC.
     let tz = request_zone(req).unwrap_or_default();
@@ -241,6 +292,18 @@ pub async fn run_ews(state: &AppState, acct: &Account, action: &str, req: &Value
         shape_created_items(state, acct, req, &shape, &mut body).await;
     }
     add_data_contract_nulls(action, &mut body);
+    if sends && !asks_item && let Some(messages) = body.pointer_mut("/ResponseMessages/Items").and_then(Value::as_array_mut) {
+        for m in messages.iter_mut().filter(|m| m["ResponseClass"] == "Success") {
+            m["Items"] = Value::Null;
+        }
+    }
+    if sent_vote && let Some(messages) = body.pointer_mut("/ResponseMessages/Items").and_then(Value::as_array_mut) {
+        for m in messages.iter_mut().filter(|m| m["ResponseClass"] == "Success") {
+            if m["Items"].as_array().is_some_and(Vec::is_empty) {
+                m["Items"] = json!([null]);
+            }
+        }
+    }
     crate::shapes::finish_response(action, &shape_name, &mut body);
     if action == "FindFolder" {
         // Boxed: it asks `GetFolder` through this function.
@@ -250,6 +313,7 @@ pub async fn run_ews(state: &AppState, acct: &Account, action: &str, req: &Value
         crate::shapes::finish_task_list(v, &mut body);
     }
     crate::shapes::finish_task_items(&mut body);
+    meeting_message_locations(&mut body);
     if action == "GetItem" && crate::calitem::is_calendar_shape(&shape_name) {
         crate::calitem::finish_get_item(state, acct, shape_name == "FullCalendarItem", &mut body).await;
     }
@@ -434,6 +498,25 @@ pub(crate) fn request_zone(req: &Value) -> Result<ex_ews::RequestZone, ()> {
     }
 }
 
+/// The `Location` of a meeting message is an `EnhancedLocation` object in OWA's JSON (lab), not the text of the EWS element:
+/// the reading pane shows its `DisplayName` behind "Where".
+fn meeting_message_locations(v: &mut Value) {
+    match v {
+        Value::Array(a) => a.iter_mut().for_each(meeting_message_locations),
+        Value::Object(o) => {
+            if o.get("__type").and_then(Value::as_str).is_some_and(|t| t.starts_with("Meeting"))
+                && let Some(name) = o.get("Location").and_then(Value::as_str).filter(|l| !l.is_empty()).map(str::to_owned)
+            {
+                let mut l = crate::calendar::empty_location();
+                l["DisplayName"] = json!(name);
+                o.insert("Location".into(), l);
+            }
+            o.values_mut().for_each(meeting_message_locations);
+        }
+        _ => {}
+    }
+}
+
 fn drop_false_inline(v: &mut Value) {
     match v {
         Value::Object(o) => {
@@ -456,5 +539,20 @@ async fn ews_action(state: &AppState, acct: &Account, action: &str, req: &Value)
     match Box::pin(run_ews(state, acct, action, req)).await {
         Ok(v) => json_response(StatusCode::OK, &v),
         Err((code, msg)) => fault(&code, "ServiceResponseException", &msg),
+    }
+}
+
+#[cfg(test)]
+mod failed_codes_tests {
+    use super::*;
+
+    #[test]
+    fn codes_of_failed_answers_and_no_message_text() {
+        let v = json!({"Body": {"ResponseMessages": {"Items": [{"ResponseClass": "Success", "ResponseCode": "NoError"},
+            {"ResponseClass": "Error", "ResponseCode": "ErrorInvalidExtendedProperty", "MessageText": "secret"}]}}});
+        assert_eq!(FailedCodes::of(&v).map(|f| f.0).as_deref(), Some("ErrorInvalidExtendedProperty"));
+        let fault = json!({"Body": {"ErrorCode": 500, "ResponseCode": "ErrorInternalServerError", "ExceptionName": "TimeZoneException", "FaultMessage": "secret"}});
+        assert_eq!(FailedCodes::of(&fault).map(|f| f.0).as_deref(), Some("ErrorInternalServerError/TimeZoneException"));
+        assert!(FailedCodes::of(&json!({"Body": {"ResponseClass": "Success"}})).is_none());
     }
 }

@@ -18,6 +18,7 @@ pub const ATTR_PROPS: &[(&str, &str)] = &[
     ("MobilePhone", attrs::MOBILE),
     ("Fax", attrs::FAX),
     ("HomePhone", attrs::HOME_PHONE),
+    ("WebPage", attrs::WEB_PAGE),
     ("City", attrs::CITY),
     ("StateOrProvince", attrs::STATE),
     ("CountryOrRegion", attrs::COUNTRY),
@@ -71,6 +72,7 @@ const TEXT: &[&str] = &[
     "MobilePhone",
     "Fax",
     "HomePhone",
+    "WebPage",
     "City",
     "StateOrProvince",
     "CountryOrRegion",
@@ -110,6 +112,8 @@ const TEXT: &[&str] = &[
 const BOOL: &[&str] = &[
     "HiddenFromAddressListsEnabled",
     "RequireSenderAuthenticationEnabled",
+    "EmailAddressPolicyEnabled",
+    "UMEnabled",
 ];
 
 /// The filterable properties of a recipient.
@@ -133,7 +137,29 @@ impl Schema for RecipientSchema {
                 Some(("RecipientTypeDetailsValue", Kind::RecipientTypeDetails))
             }
             "resourcecapacity" => Some(("ResourceCapacity", Kind::Int)),
+            "guid" => Some(("Guid", Kind::Guid)),
+            "exchangeguid" => Some(("ExchangeGuid", Kind::Guid)),
+            "archiveguid" => Some(("ArchiveGuid", Kind::Guid)),
+            "members" => Some(("Members", Kind::Dn)),
+            "memberofgroup" => Some(("MemberOfGroup", Kind::Dn)),
+            "managedby" => Some(("ManagedBy", Kind::Dn)),
+            "directreports" => Some(("DirectReports", Kind::Dn)),
+            "database" => Some(("Database", Kind::Dn)),
+            "distinguishedname" => Some(("DistinguishedName", Kind::Dn)),
+            "id" => Some(("Id", Kind::Dn)),
             _ => None,
         }
+    }
+}
+
+/// The filterable properties of `Get-Mailbox`: a recipient's plus the mailbox-only `IsInactiveMailbox`.
+pub struct MailboxSchema;
+
+impl Schema for MailboxSchema {
+    fn lookup(&self, name: &str) -> Option<(&'static str, Kind)> {
+        if name.trim().eq_ignore_ascii_case("IsInactiveMailbox") {
+            return Some(("IsInactiveMailbox", Kind::Bool));
+        }
+        RecipientSchema.lookup(name)
     }
 }

@@ -18,6 +18,9 @@ use std::collections::HashMap;
 /// What `GetCalendarEvent` asks of the EWS item beyond the properties of the view.
 const EVENT_EXTRA: &[&str] = &["Body", "DateTimeReceived", "Recurrence", "RequiredAttendees", "OptionalAttendees", "Resources", "Attachments"];
 
+/// The extended properties of a request's shape that are read (the client asks for two).
+const MAX_EXTENDED: usize = 16;
+
 fn property_uris(names: &[&str]) -> Vec<Value> {
     names.iter().map(|p| json!({"__type": "PropertyUri:#Exchange", "FieldURI": p})).collect()
 }
@@ -216,6 +219,9 @@ fn event_from_row(it: &Value, zone: &ex_cal::Zone, owner: &Owner, accounts: &Has
     };
     o.insert("Body".into(), json!({"BodyType": kind, "IsTruncated": false, "Value": value}));
     o.insert("DateTimeReceived".into(), it["DateTimeReceived"].clone());
+    if it["ExtendedProperty"].is_array() {
+        o.insert("ExtendedProperty".into(), it["ExtendedProperty"].clone());
+    }
     if let Some(uid) = it["UID"].as_str().filter(|u| !u.is_empty()) {
         o.insert("UID".into(), json!(uid));
     }
@@ -243,16 +249,30 @@ pub async fn get_calendar_event(r: &Req, acct: &Account, req: &Value) -> Answer 
         .as_array()
         .into_iter()
         .flatten()
-        .filter_map(|i| i.get("Id").and_then(Value::as_str))
-        .map(|id| json!({"__type": "ItemId:#Exchange", "Id": id}))
+        .filter_map(|i| match i.get("OccurrenceId").and_then(Value::as_str) {
+            Some(id) => Some(json!({"__type": "RecurringMasterItemId:#Exchange", "OccurrenceId": id})),
+            None => i.get("Id").and_then(Value::as_str).map(|id| json!({"__type": "ItemId:#Exchange", "Id": id})),
+        })
         .collect();
     if ids.is_empty() {
         return calendar::fault();
     }
     let html = !matches!(body["ItemShape"]["BodyType"].as_str(), Some("Text"));
     let props: Vec<&str> = calendar::PROPERTIES.iter().copied().chain(EVENT_EXTRA.iter().copied()).collect();
+    // The shape's extended properties come back with the event: the client makes the subject of a forward from
+    // `PidTagNormalizedSubject` (0x0E1D).
+    let mut shape = property_uris(&props);
+    shape.extend(
+        body["ItemShape"]["AdditionalProperties"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|p| p["__type"].as_str().is_some_and(|t| t.starts_with("ExtendedPropertyUri")))
+            .take(MAX_EXTENDED)
+            .cloned(),
+    );
     let get = json!({"Header": req["Header"].clone(), "Body": {
-        "ItemShape": {"BaseShape": "IdOnly", "BodyType": "Best", "AdditionalProperties": property_uris(&props)}, "ItemIds": ids}});
+        "ItemShape": {"BaseShape": "IdOnly", "BodyType": "Best", "AdditionalProperties": shape}, "ItemIds": ids}});
     let mut v = match service::run_ews(&r.state, acct, "GetItem", &get).await {
         Ok(v) => v,
         Err((code, message)) => {

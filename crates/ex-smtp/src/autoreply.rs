@@ -217,7 +217,7 @@ pub async fn maybe_reply(state: &AppState, account_id: i64, raw: &[u8], delivere
     if loop_blocks_reply(raw, &mine) {
         return Ok(());
     }
-    let internal = state.config.domains.iter().any(|d| d.eq_ignore_ascii_case(delivery::domain_of(&sender)));
+    let internal = state.accepted_domains().is_internal(delivery::domain_of(&sender));
     let known = !internal && oof.external_audience == ex_pim::Audience::Known && is_known(state, account_id, &sender).await?;
     let fired = oof.fired_rules(known);
     if fired.is_empty() {

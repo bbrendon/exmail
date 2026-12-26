@@ -38,10 +38,10 @@ pub fn vdir_key(p: Protocol) -> Option<&'static str> {
 /// server's names (a token issued for another service would otherwise be replayable here), so a Host header that
 /// is not the configured host name (or `autodiscover.<accepted domain>`) is replaced by the configured name. The
 /// scheme is always `https`: these directories require TLS, and a plain-HTTP hop is a trusted TLS terminator.
-pub fn trusted_base(config: &Config, host_header: Option<&str>) -> String {
+pub fn trusted_base(config: &Config, accepted_domains: &[String], host_header: Option<&str>) -> String {
     let own = |name: &str| {
         name.eq_ignore_ascii_case(&config.hostname)
-            || config.domains.iter().any(|d| name.eq_ignore_ascii_case(&format!("autodiscover.{d}")))
+            || accepted_domains.iter().any(|d| name.eq_ignore_ascii_case(&format!("autodiscover.{d}")))
     };
     if let Some(h) = host_header {
         let h = h.trim();
@@ -109,14 +109,14 @@ impl AppState {
         if token.is_empty() {
             let host = headers.get(header::HOST).and_then(|v| v.to_str().ok()).unwrap_or_default();
             let user = challenge_user(headers);
-            return match oauth::triage_without_token(&self.store, state, user.as_deref(), host, protocol, &self.config.domains).await {
+            return match oauth::triage_without_token(&self.store, state, user.as_deref(), host, protocol, &self.accepted_domains().names()).await {
                 Ok(Some(c)) => Some(Err(self.module_response(StatusCode::UNAUTHORIZED, None, &c))),
                 Ok(None) => None,
                 Err(e) => Some(Err(self.oauth_error(&e, &challenge))),
             };
         }
         let req = BearerRequest { protocol, url };
-        Some(match oauth::authenticate_bearer(&self.store, token, &req, self.default_domain()).await {
+        Some(match oauth::authenticate_bearer(&self.store, token, &req, self.default_domain().as_deref()).await {
             Ok(a) => Ok(a),
             Err(e) => {
                 tracing::info!(error = %e, code = ?e.code, "OAuth token refused");
@@ -191,12 +191,12 @@ mod tests {
     #[test]
     fn audience_host_is_one_of_ours() {
         let c = Config::from_toml("hostname = \"Mail.Contoso.com\"\ndomains = [\"contoso.com\"]").unwrap();
-        assert_eq!(trusted_base(&c, Some("mail.contoso.com")), "https://mail.contoso.com");
-        assert_eq!(trusted_base(&c, Some("MAIL.contoso.com:443")), "https://mail.contoso.com");
-        assert_eq!(trusted_base(&c, Some("mail.contoso.com:8443")), "https://mail.contoso.com:8443");
-        assert_eq!(trusted_base(&c, Some("autodiscover.contoso.com")), "https://autodiscover.contoso.com");
-        assert_eq!(trusted_base(&c, Some("evil.example")), "https://mail.contoso.com");
-        assert_eq!(trusted_base(&c, Some("[::1]:443")), "https://mail.contoso.com");
-        assert_eq!(trusted_base(&c, None), "https://mail.contoso.com");
+        assert_eq!(trusted_base(&c, &c.domains, Some("mail.contoso.com")), "https://mail.contoso.com");
+        assert_eq!(trusted_base(&c, &c.domains, Some("MAIL.contoso.com:443")), "https://mail.contoso.com");
+        assert_eq!(trusted_base(&c, &c.domains, Some("mail.contoso.com:8443")), "https://mail.contoso.com:8443");
+        assert_eq!(trusted_base(&c, &c.domains, Some("autodiscover.contoso.com")), "https://autodiscover.contoso.com");
+        assert_eq!(trusted_base(&c, &c.domains, Some("evil.example")), "https://mail.contoso.com");
+        assert_eq!(trusted_base(&c, &c.domains, Some("[::1]:443")), "https://mail.contoso.com");
+        assert_eq!(trusted_base(&c, &c.domains, None), "https://mail.contoso.com");
     }
 }

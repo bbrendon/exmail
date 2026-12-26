@@ -228,11 +228,32 @@ async fn create_in(ctx: &Ctx, parent: &Folder, f: &Node) -> R<Folder> {
     });
     // The ExtendedProperty children are set on the created folder (`ExtendedPropertyProperty.Set`).
     let ext_changes = crate::extprops::changes_of_container(f)?;
-    let mut created = ctx.store().create_folder(ctx.aid(), parent.id, name, &class).await.map_err(|e| match e {
+    // A permission set of the request replaces what the folder got from its
+    // parent; an invalid one stops the folder from being created.
+    let permissions = match f.t("PermissionSet") {
+        Some(set) => Some(permission_entries(ctx, set).await?),
+        None => None,
+    };
+    // `folder:PolicyTag` of a new folder (`FolderPolicyTagProperty.Set`): an unusable tag stops the folder.
+    let policy_tag = match f.t("PolicyTag") {
+        Some(t) => super::retention_tag::explicit_tag(t)?,
+        None => None,
+    };
+    if let Some(tag) = policy_tag {
+        super::retention_tag::check(ctx.store(), ctx.aid(), tag).await?;
+    }
+    let mut created = ctx.store().create_client_folder(ctx.aid(), parent.id, name, &class, ctx.caller.id).await.map_err(|e| match e {
         // Lab: the folder exists text has the folder name appended.
         ex_store::Error::Conflict(n) => EwsError::msg("ErrorFolderExists", format!("A folder with the specified name already exists., Could not create folder {n}.")),
         other => other.into(),
     })?;
+    if let Some(named) = permissions {
+        set_permissions(ctx, &created, named, true).await?;
+    }
+    if let Some(tag) = policy_tag {
+        ex_directory::mrm::assign_folder_tag(ctx.store(), ctx.aid(), created.id, Some(tag)).await?;
+        created = ctx.store().folder(ctx.aid(), created.id).await?;
+    }
     if !ext_changes.is_empty() {
         crate::extprops::apply_folder(ctx, created.id, &ext_changes).await?;
         created = ctx.store().folder(ctx.aid(), created.id).await?;
@@ -329,7 +350,7 @@ pub async fn delete_folder(ctx: &Ctx, req: &Node) -> R<String> {
             }
             match dt.as_str() {
                 "HardDelete" => {
-                    purge_tree(&ctx, f.id).await?;
+                    purge_tree(&ctx, f.id).await.map_err(delete_error)?;
                     ctx.store().delete_folder(ctx.aid(), f.id).await?
                 }
                 "SoftDelete" => ctx.store().delete_folder(ctx.aid(), f.id).await?,
@@ -422,8 +443,14 @@ fn permission_rights(e: &Node) -> R<u32> {
 /// `SetFolderField` / `AppendToFolderField` of `folder:PermissionSet`: the entries of the request are written to the folder's
 /// ACL. A Set also removes the entries of other users that the request does not list (the Default and Anonymous entries stay).
 async fn apply_permission_set(ctx: &Ctx, f: &Folder, u: &Node) -> R<()> {
-    use ex_store::Trustee;
     let set = u.children.iter().find_map(|c| c.t("PermissionSet")).ok_or_else(|| EwsError::new("ErrorInvalidRequest"))?;
+    let named = permission_entries(ctx, set).await?;
+    set_permissions(ctx, f, named, u.name == "SetFolderField").await
+}
+
+/// The entries of a `PermissionSet` element.
+async fn permission_entries(ctx: &Ctx, set: &Node) -> R<Vec<(ex_store::Trustee, u32)>> {
+    use ex_store::Trustee;
     let entries: Vec<&Node> = set.children.iter().filter(|c| matches!(c.name.as_str(), "Permissions" | "CalendarPermissions")).flat_map(|c| c.children.iter()).collect();
     let snap = ctx.snapshot().await?;
     let mut named: Vec<(Trustee, u32)> = Vec::new();
@@ -444,9 +471,20 @@ async fn apply_permission_set(ctx: &Ctx, f: &Folder, u: &Node) -> R<()> {
         };
         named.push((trustee, permission_rights(e)?));
     }
-    if u.name == "SetFolderField" {
+    Ok(named)
+}
+
+/// Writes the entries; with `replace` the others go, and Default and Anonymous keep no right unless named.
+async fn set_permissions(ctx: &Ctx, f: &Folder, named: Vec<(ex_store::Trustee, u32)>, replace: bool) -> R<()> {
+    use ex_store::Trustee;
+    if replace {
         for ace in ctx.store().folder_acl(f.id).await? {
-            if !matches!(ace.trustee, Trustee::Default | Trustee::Anonymous) && !named.iter().any(|(t, _)| *t == ace.trustee) {
+            if named.iter().any(|(t, _)| *t == ace.trustee) {
+                continue;
+            }
+            if matches!(ace.trustee, Trustee::Default | Trustee::Anonymous) {
+                ctx.store().set_folder_ace(f.id, ace.trustee, 0).await?;
+            } else {
                 ctx.store().remove_folder_ace(f.id, ace.trustee).await?;
             }
         }
@@ -467,8 +505,20 @@ pub async fn update_folder(ctx: &Ctx, req: &Node) -> R<String> {
             let (ctx, mut f) = resolve_folder(ctx, target, need::OWNER).await?;
             let updates = typed_children(ch.t("Updates"));
             let mut ext_changes = Vec::new();
+            // `folder:PolicyTag`: `Some(Some(tag))` sets, `Some(None)` clears.
+            let mut policy_tag = None;
             for u in &updates {
                 crate::propcheck::check_folder_update(&f.folder_class, u)?;
+                if u.t("FieldURI").and_then(|x| x.attr("FieldURI")) == Some("folder:PolicyTag") {
+                    if u.name == "DeleteFolderField" {
+                        policy_tag = Some(None);
+                    } else if let Some(t) = u.children.iter().find_map(|c| c.t("PolicyTag"))
+                        && let Some(tag) = super::retention_tag::explicit_tag(t)?
+                    {
+                        super::retention_tag::check(ctx.store(), ctx.aid(), tag).await?;
+                        policy_tag = Some(Some(tag));
+                    }
+                }
                 if let Some(c) = crate::extprops::change_of_update(u)? {
                     ext_changes.push(c);
                 }
@@ -487,6 +537,10 @@ pub async fn update_folder(ctx: &Ctx, req: &Node) -> R<String> {
                     apply_permission_set(&ctx, &f, u).await?;
                 }
                 // TODO(live): other folder fields (FolderClass) are ignored.
+            }
+            if let Some(tag) = policy_tag {
+                ex_directory::mrm::assign_folder_tag(ctx.store(), ctx.aid(), f.id, tag).await?;
+                f = ctx.store().folder(ctx.aid(), f.id).await?;
             }
             if !ext_changes.is_empty() {
                 crate::extprops::apply_folder(&ctx, f.id, &ext_changes).await?;
@@ -570,7 +624,7 @@ pub async fn copy_folder(ctx: &Ctx, req: &Node) -> R<String> {
                 if created > COPY_MAX_FOLDERS {
                     return Err(EwsError::new("ErrorMoveCopyFailed"));
                 }
-                let copy = ctx.store().create_folder(ctx.aid(), parent, &src.display_name, &src.folder_class).await.map_err(|e| match e {
+                let copy = ctx.store().create_client_folder(ctx.aid(), parent, &src.display_name, &src.folder_class, ctx.caller.id).await.map_err(|e| match e {
                     ex_store::Error::Conflict(_) | ex_store::Error::Invalid(_) => EwsError::new("ErrorMoveCopyFailed"),
                     other => other.into(),
                 })?;
@@ -603,7 +657,7 @@ pub async fn empty_folder(ctx: &Ctx, req: &Node) -> R<String> {
             // Recoverable Items\\Deletions, MoveToDeletedItems moves them to Deleted Items (lab, all three).
             for it in ctx.store().items(ctx.aid(), f.id).await? {
                 match dt.as_str() {
-                    "HardDelete" => ctx.store().purge_item(ctx.aid(), it.id).await?,
+                    "HardDelete" => ctx.store().purge_item(ctx.aid(), it.id).await.map_err(empty_error)?,
                     "MoveToDeletedItems" if f.id != deleted.id => {
                         ctx.store().move_item(ctx.aid(), it.id, deleted.id).await?;
                     }
@@ -615,7 +669,7 @@ pub async fn empty_folder(ctx: &Ctx, req: &Node) -> R<String> {
                 let all = ctx.store().folders(ctx.aid()).await?;
                 for c in all.iter().filter(|c| c.parent_id == Some(f.id) && c.role().is_none()) {
                     if dt == "HardDelete" {
-                        purge_tree(&ctx, c.id).await?;
+                        purge_tree(&ctx, c.id).await.map_err(empty_error)?;
                     }
                     ctx.store().delete_folder(ctx.aid(), c.id).await?;
                 }
@@ -629,8 +683,32 @@ pub async fn empty_folder(ctx: &Ctx, req: &Node) -> R<String> {
     Ok(o.finish())
 }
 
+// Lab: `EmptyFolder` of Recoverable Items\\Purges on a held mailbox.
+fn empty_error(e: ex_store::Error) -> EwsError {
+    match e {
+        ex_store::Error::Held => EwsError::msg(
+            "ErrorItemSave",
+            "The item save operation did not succeed., Operation can not access the Recoverable Items folder Purges; reason: Attempt to hard delete items in the dumpster purges folder.",
+        ),
+        ex_store::Error::QuotaExceeded(ex_store::QuotaKind::RecoverableItems) => {
+            EwsError::msg("ErrorQuotaExceeded", "Mailbox has exceeded maximum mailbox size., Move/Copy messages failed.")
+        }
+        other => other.into(),
+    }
+}
+
+/// A delete that a held mailbox cannot keep because its Recoverable Items are full.
+// Lab (litigation hold, RecoverableItemsQuota reached): DeleteItem SoftDelete and HardDelete and DeleteFolder answer
+// ErrorCannotDeleteObject; EmptyFolder answers ErrorQuotaExceeded (`empty_error`).
+pub(crate) fn delete_error(e: ex_store::Error) -> EwsError {
+    match e {
+        ex_store::Error::QuotaExceeded(ex_store::QuotaKind::RecoverableItems) => ex_store::Error::Held.into(),
+        other => other.into(),
+    }
+}
+
 /// Destroys every item of a folder and of its subfolders (HardDelete keeps nothing in Recoverable Items).
-async fn purge_tree(ctx: &Ctx, folder: i64) -> R<()> {
+async fn purge_tree(ctx: &Ctx, folder: i64) -> Result<(), ex_store::Error> {
     let all = ctx.store().folders(ctx.aid()).await?;
     let mut stack = vec![folder];
     while let Some(f) = stack.pop() {
@@ -650,11 +728,19 @@ pub async fn mark_all_read(ctx: &Ctx, req: &Node) -> R<String> {
     for id in ids {
         let r: R<String> = async {
             let (ctx, f) = resolve_folder(ctx, id, need::READ).await?;
-            for it in ctx.store().items(ctx.aid(), f.id).await? {
-                let want = if read { it.flags.with(Flags::SEEN) } else { it.flags.without(Flags::SEEN) };
-                if want != it.flags {
-                    ctx.store().set_flags(ctx.aid(), it.id, want, None).await?;
-                }
+            let changes: Vec<(i64, Flags)> = ctx
+                .store()
+                .items(ctx.aid(), f.id)
+                .await?
+                .into_iter()
+                .filter_map(|it| {
+                    let want = if read { it.flags.with(Flags::SEEN) } else { it.flags.without(Flags::SEEN) };
+                    (want != it.flags).then_some((it.id, want))
+                })
+                .collect();
+            // A message deleted meanwhile is answered as when each was set by itself.
+            if ctx.store().set_flags_many(ctx.aid(), &changes).await? < changes.len() {
+                return Err(ex_store::Error::NotFound.into());
             }
             Ok(String::new())
         }

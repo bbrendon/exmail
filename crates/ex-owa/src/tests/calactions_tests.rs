@@ -44,6 +44,12 @@ async fn get_calendar_event_answers_the_event() {
     let ev = &item["Items"][0];
     assert_eq!(ev["Subject"], "Standup", "{ev}");
     assert!(ev["Body"]["Value"].as_str().is_some_and(|b| b.contains("Agenda")), "{ev}");
+    // The extended properties of the request's shape come back: the client makes a forward's subject from 0x0E1D.
+    let shape = json!({"__type": "ItemResponseShape:#Exchange", "BaseShape": "IdOnly",
+        "AdditionalProperties": [{"__type": "ExtendedPropertyUri:#Exchange", "PropertyTag": "0xe1d", "PropertyType": "String"}]});
+    let r = service(&e, &alice, &canary, "GetCalendarEvent", &json!({"Header": hdr(), "Body": {"__type": "GetCalendarEventRequest:#Exchange", "ItemShape": shape, "EventIds": [{"__type": "ItemId:#Exchange", "Id": id}]}})).await;
+    let ext = &r.json()["Body"]["ResponseMessages"]["Items"][0]["Items"][0]["ExtendedProperty"];
+    assert_eq!((&ext[0]["ExtendedFieldURI"]["PropertyTag"], &ext[0]["Value"]), (&json!("0xe1d"), &json!("Standup")), "{}", r.body);
     // No id: the lab's fault.
     let r = service(&e, &alice, &canary, "GetCalendarEvent", &json!({"Header": hdr(), "Body": {"__type": "GetCalendarEventRequest:#Exchange", "EventIds": []}})).await;
     assert_eq!(r.status, StatusCode::INTERNAL_SERVER_ERROR, "{}", r.body);

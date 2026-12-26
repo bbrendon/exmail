@@ -601,7 +601,7 @@ async fn attempt(state: &AppState, opts: &QueueOptions, e: &Entry, data: &[u8]) 
 /// Records each recipient's outcome in the message tracking log, where Exchange records the hand-off to the next
 /// hop: `SEND` (accepted by the remote server), `DEFER` (will be retried) or `FAIL` (permanent, an NDR follows).
 fn track_results(state: &AppState, e: &Entry, data: &[u8], host: &str, connector: &str, results: &[(String, Res)]) {
-    let ids = if e.network_id.is_empty() { crate::track::Ids::of(data) } else { crate::track::Ids { internal: e.internal_id, network: e.network_id.clone() } };
+    let ids = if e.network_id.is_empty() { crate::track::Ids::of(data) } else { crate::track::Ids { internal: e.internal_id, network: e.network_id.clone(), originating: e.account_id.is_some() } };
     for (rcpt, r) in results {
         let (event, source, status) = match r {
             Res::Done => ("SEND", "SMTP", "250 2.6.0 Delivered".to_owned()),
@@ -611,11 +611,13 @@ fn track_results(state: &AppState, e: &Entry, data: &[u8], host: &str, connector
             Res::Unreachable(w) => ("DEFER", "ROUTING", w.clone()),
         };
         let mut ev = crate::track::base(state, event, source, &ids, data);
-        ev.sender = if e.sender.is_empty() { crate::track::p2_sender(data) } else { e.sender.clone() };
+        ev.sender = crate::track::p2_sender(data);
         ev.return_path = e.sender.clone();
         ev.source_context = host.to_owned();
+        // The `server-hostname` is the next hop, `client-hostname` this server (`TrackDefer`, `TrackFail`: `AckDetails`).
+        ev.client_hostname = std::mem::replace(&mut ev.server_hostname, host.to_owned());
         ev.connector_id = connector.to_owned();
-        ev.directionality = "Outgoing".into();
+        ev.directionality = if e.account_id.is_some() { "Originating" } else { "Incoming" }.into();
         crate::track::per_recipient(state, &ev, &[(rcpt.clone(), status)]);
     }
 }

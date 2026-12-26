@@ -15,6 +15,7 @@ use tokio::{
 };
 use tokio_rustls::{TlsAcceptor, rustls};
 
+mod accepted_domains;
 mod antispam;
 mod collab;
 mod connectors;
@@ -22,8 +23,11 @@ mod dsn;
 mod focused;
 mod forwarding;
 mod inbox_rules;
+mod journal;
 mod listeners;
 mod meeting;
+mod moderation;
+mod originator;
 mod ntlm;
 mod protolog;
 mod receive;
@@ -71,6 +75,9 @@ async fn env_with(extra: &str) -> Env {
     Env { state: AppState { config: Arc::new(config), store, tls: Some(acceptor()) }, _dir: dir }
 }
 
+/// How long a test waits for the server before it gives up: generous, a loaded machine takes its time.
+const PATIENCE: Duration = Duration::from_secs(60);
+
 async fn start(e: &Env, mode: Mode, mut limits: Limits) -> SocketAddr {
     if limits.tarpit == Limits::default().tarpit {
         limits.tarpit = Duration::ZERO; // keep the suite fast; `tarpit_delays_rejections` sets its own
@@ -110,7 +117,7 @@ impl Client {
         let mut lines = vec![];
         loop {
             let mut l = String::new();
-            let n = tokio::time::timeout(Duration::from_secs(10), self.c.read_line(&mut l)).await.expect("reply timeout").unwrap();
+            let n = tokio::time::timeout(PATIENCE, self.c.read_line(&mut l)).await.expect("reply timeout").unwrap();
             assert!(n > 0, "connection closed");
             let l = l.trim_end().to_owned();
             let code: u16 = l[..3].parse().unwrap();
@@ -683,7 +690,7 @@ fn queue_files(e: &Env, ext: &str) -> usize {
 }
 
 async fn wait_for(what: &str, mut f: impl FnMut() -> bool) {
-    for _ in 0..200 {
+    for _ in 0..PATIENCE.as_millis() / 50 {
         if f() {
             return;
         }
@@ -797,6 +804,10 @@ async fn orphans_swept_at_startup() {
 
 // ------------------------------------------------------------------------------------------ submit()
 
+fn has_bcc_header(message: &str) -> bool {
+    message.lines().any(|l| l.split_once(':').is_some_and(|(name, _)| name.eq_ignore_ascii_case("bcc") || name.eq_ignore_ascii_case("resent-bcc")))
+}
+
 #[tokio::test]
 async fn submit_api() {
     let e = env().await;
@@ -807,7 +818,7 @@ async fn submit_api() {
     for who in ["bob@example.test", "alice@example.test"] {
         let m = String::from_utf8(inbox(&e, who).await.remove(0)).unwrap();
         assert!(m.contains("Received: from mail.example.test"), "{m}");
-        assert!(!m.to_ascii_lowercase().contains("bcc:"), "Bcc stripped: {m}");
+        assert!(!has_bcc_header(&m) && !m.contains("hidden@remote.test"), "Bcc stripped: {m}");
         assert!(m.contains("X-MS-Exchange-Organization-AuthAs: Internal"));
     }
     assert_eq!(queue_files(&e, "json"), 1);
@@ -816,7 +827,9 @@ async fn submit_api() {
     assert_eq!(entry.rcpts, ["far@remote.test", "hidden@remote.test"]);
     assert_eq!(entry.sender, "ally@example.test");
     let eml = std::fs::read_to_string(queue::queue_dir(&e.state).join(format!("{}.eml", entry.id))).unwrap();
-    assert!(!eml.to_ascii_lowercase().contains("bcc"), "{eml}");
+    // Neither the header nor a Bcc address. (Not the bare text "bcc": the random hex ids of the message can hold it.)
+    let lower = eml.to_ascii_lowercase();
+    assert!(!has_bcc_header(&eml) && !lower.contains("hidden@remote.test"), "{eml}");
 
     // Explicit recipients override the headers.
     submit(&e.state, &alice, raw, &["bob@example.test".into()]).await.unwrap();
@@ -1427,3 +1440,112 @@ async fn store_submission_stamps_and_meeting_messages_use_the_calendar_items_con
     let got = String::from_utf8(inbox(&e, "bob@example.test").await.remove(0)).unwrap();
     assert!(got.contains("Thread-Index: AQ"), "{got}");
 }
+
+/// `Set-Mailbox -MaxSendSize -MaxReceiveSize -RecipientLimits`: the mailbox's limit wins over the organization's, both
+/// ways (`DeliveryRestriction`, `Resolver.CheckRecipientLimit`); a mailbox without one is as before.
+#[tokio::test]
+async fn mailbox_size_and_recipient_limits() {
+    use ex_directory::mailboxlimits::{MAX_RECEIVE, MAX_SEND, RECIPIENTS};
+    let e = env().await;
+    let store = &e.state.store;
+    let alice = store.account_by_address("alice@example.test").await.unwrap().unwrap();
+    let bob = store.account_by_address("bob@example.test").await.unwrap().unwrap();
+    let body = "x\r\n".repeat(1500);
+    let msg = |to: &str| format!("From: alice@example.test\r\nTo: {to}\r\nSubject: s\r\n\r\n{body}");
+    let count = || async { inbox(&e, "bob@example.test").await.len() };
+    let start = count().await;
+    submit(&e.state, &alice, msg("bob@example.test").as_bytes(), &[]).await.unwrap();
+    assert_eq!(count().await, start + 1);
+
+    // Bob takes 1 KB: the message is refused with a report, not stored.
+    store.set_attr(bob.id, MAX_RECEIVE, "1024", ex_store::Source::Local).await.unwrap();
+    let reports = inbox(&e, "alice@example.test").await.len();
+    submit(&e.state, &alice, msg("bob@example.test").as_bytes(), &[]).await.unwrap();
+    assert_eq!(count().await, start + 1);
+    let got = inbox(&e, "alice@example.test").await;
+    assert_eq!(got.len(), reports + 1);
+    assert!(String::from_utf8_lossy(got.last().unwrap()).contains("5.2.3"));
+    store.unset_attr(bob.id, MAX_RECEIVE).await.unwrap();
+
+    // Alice sends 1 KB at most: refused at submission.
+    store.set_attr(alice.id, MAX_SEND, "1024", ex_store::Source::Local).await.unwrap();
+    assert_eq!(submit(&e.state, &alice, msg("bob@example.test").as_bytes(), &[]).await.unwrap_err(), SubmitError::MessageTooLarge);
+    store.unset_attr(alice.id, MAX_SEND).await.unwrap();
+
+    // One recipient at most.
+    store.set_attr(alice.id, RECIPIENTS, "1", ex_store::Source::Local).await.unwrap();
+    submit(&e.state, &alice, msg("bob@example.test, alice@example.test").as_bytes(), &[]).await.unwrap();
+    assert_eq!(count().await, start + 1);
+    assert!(String::from_utf8_lossy(inbox(&e, "alice@example.test").await.last().unwrap()).contains("5.5.3"));
+    store.unset_attr(alice.id, RECIPIENTS).await.unwrap();
+    submit(&e.state, &alice, msg("bob@example.test").as_bytes(), &[]).await.unwrap();
+    assert_eq!(count().await, start + 2);
+}
+
+/// The organization's `MaxSendSize` holds for every sender, the anonymous ones too; `MAIL FROM` with `SIZE=` asks the
+/// connector only.
+#[tokio::test]
+async fn organization_send_size_over_smtp() {
+    let e = env().await;
+    let store = &e.state.store;
+    let org = ex_directory::transport::config::TransportConfig { max_send_size: Some(1024), max_receive_size: None, ..Default::default() };
+    ex_directory::transport::config::save(store, &org).await.unwrap();
+    let big = |from: &str| format!("From: {from}\r\nTo: bob@example.test\r\nSubject: big\r\n\r\n{}", "x\r\n".repeat(1000));
+    let relay = start(&e, Mode::Relay, Limits::default()).await;
+    let mut c = Client::connect(relay).await;
+    c.reply().await;
+    c.expect("EHLO x.test", 250).await;
+    for from in ["alice@example.test", ""] {
+        c.expect(&format!("MAIL FROM:<{from}> SIZE=5000"), 250).await;
+        c.expect("RCPT TO:<bob@example.test>", 250).await;
+        c.expect("DATA", 354).await;
+        c.raw(format!("{}.\r\n", big("alice@example.test")).as_bytes()).await;
+        assert_eq!(c.reply().await.0, 250, "accepted, refused by the categorizer");
+    }
+    assert!(inbox(&e, "bob@example.test").await.is_empty());
+    let reports = inbox(&e, "alice@example.test").await;
+    assert_eq!(reports.len(), 1, "no report to the null reverse path");
+    let report = String::from_utf8_lossy(&reports[0]);
+    assert!(report.contains("5.2.12 RESOLVER.RST.SendSizeLimit.Org"), "{report}");
+
+    // A signed-in sender without a limit of its own is told at once; `SIZE=` does not ask.
+    let submission = start(&e, Mode::Submission, Limits::default()).await;
+    let mut c = Client::submission_session(submission, "alice@example.test").await;
+    c.expect("MAIL FROM:<alice@example.test> SIZE=5000", 250).await;
+    c.expect("RCPT TO:<bob@example.test>", 250).await;
+    c.expect("DATA", 354).await;
+    c.raw(format!("{}.\r\n", big("alice@example.test")).as_bytes()).await;
+    assert_eq!(c.reply().await, (552, vec!["5.3.4 Message size exceeds fixed maximum message size".into()]));
+    // With a larger one of its own, the mailbox's counts.
+    let alice = store.account_by_address("alice@example.test").await.unwrap().unwrap();
+    store.set_attr(alice.id, ex_directory::mailboxlimits::MAX_SEND, "1048576", ex_store::Source::Local).await.unwrap();
+    send_message(&mut c, "alice@example.test", &["bob@example.test"]).await;
+    c.expect("MAIL FROM:<alice@example.test>", 250).await;
+    c.expect("RCPT TO:<bob@example.test>", 250).await;
+    c.expect("DATA", 354).await;
+    c.raw(format!("{}.\r\n", big("alice@example.test")).as_bytes()).await;
+    assert_eq!(c.reply().await.0, 250);
+    assert_eq!(inbox(&e, "bob@example.test").await.len(), 2);
+}
+
+/// A mailbox whose AD user is gone (`ad_missing`) cannot submit mail.
+#[tokio::test]
+async fn submission_refuses_a_mailbox_whose_ad_user_is_gone() {
+    let e = env().await;
+    let alice = e.state.store.account_by_address("alice@example.test").await.unwrap().unwrap();
+    e.state.store.set_account_source(alice.id, ex_store::Source::Ad, Some("00000000000000000000000000000001"), None).await.unwrap();
+    e.state.store.sync_attr(alice.id, "ad_missing", Some("1")).await.unwrap();
+    let addr = start(&e, Mode::Submission, Limits::default()).await;
+    let mut c = Client::connect(addr).await;
+    c.reply().await;
+    c.expect("EHLO client.test", 250).await;
+    c.starttls().await;
+    c.expect("EHLO client.test", 250).await;
+    let (code, t) = c.auth_plain("alice@example.test", PW).await;
+    assert_eq!((code, t.as_str()), (535, "5.7.3 Authentication unsuccessful"));
+    e.state.store.sync_attr(alice.id, "ad_missing", None).await.unwrap();
+    Client::submission_session(addr, "alice@example.test").await;
+}
+
+#[path = "tests_disconnected.rs"]
+mod disconnected;

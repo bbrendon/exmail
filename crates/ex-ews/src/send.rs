@@ -21,8 +21,37 @@ pub fn prepare(raw: &[u8]) -> Vec<u8> {
 /// Submits the message for delivery. Returns the message as it should be kept in Sent Items (headers
 /// added by the submission, Bcc kept, converted like the delivered message).
 pub async fn submit(ctx: &Ctx, raw: &[u8]) -> R<Vec<u8>> {
+    submit_with_vote(ctx, raw, None).await
+}
+
+/// [`submit`] of a stored message: a vote it carries (`PidLidVerbResponse`, `PidTagReportTag`) goes along.
+pub async fn submit_item(ctx: &Ctx, item_id: i64, raw: &[u8]) -> R<Vec<u8>> {
+    let vote = ex_smtp::item_vote(&ctx.state, ctx.aid(), item_id).await;
+    submit_with_vote(ctx, raw, vote).await
+}
+
+/// The vote the extended properties of a new message make: `PidLidVerbResponse` (PSETID_Common 0x8524) and `PidTagReportTag`.
+pub fn vote_of_changes(changes: &[crate::extprops::Change]) -> Option<ex_smtp::Vote> {
+    use crate::extprops::Change;
+    use ex_rules::props::PropValue;
+    let common = uuid::Uuid::from_u128(0x0006_2008_0000_0000_c000_0000_0000_0046);
+    let mut response = None;
+    let mut report_tag = Vec::new();
+    for c in changes {
+        if let Change::Set(uri, v) = c {
+            match (uri.tag_id(), uri.named_key(), v) {
+                (Some(0x0031), _, PropValue::Binary(b)) => report_tag = b.clone(),
+                (_, Some(ex_store::NamedPropKey::Lid { guid, lid: 0x8524 }), PropValue::Unicode(s)) if guid == common && !s.is_empty() => response = Some(s.clone()),
+                _ => {}
+            }
+        }
+    }
+    response.map(|response| ex_smtp::Vote { response, report_tag })
+}
+
+pub async fn submit_with_vote(ctx: &Ctx, raw: &[u8], vote: Option<ex_smtp::Vote>) -> R<Vec<u8>> {
     check_send_quota(ctx).await?;
-    ex_smtp::submit(&ctx.state, &ctx.caller, raw, &[]).await.map_err(|e| {
+    ex_smtp::submit_vote(&ctx.state, &ctx.caller, raw, &[], vote).await.map_err(|e| {
         tracing::info!(error = %e, "EWS send failed");
         match e {
             SubmitError::SendAsDenied => EwsError::new("ErrorSendAsDenied"),
@@ -56,6 +85,16 @@ pub const ORIGINATOR_DELIVERY_REPORT: u32 = 0x0023_000B;
 /// Gives a message written through EWS the delivery-report property with its requested value.
 pub async fn mark_originated(ctx: &Ctx, item_id: i64, requested: bool) {
     let _ = ctx.store().set_item_overlay(ctx.aid(), item_id, &[ex_store::PropBlob { tag: ORIGINATOR_DELIVERY_REPORT, value: vec![u8::from(requested)] }], &[]).await;
+}
+
+/// A held mailbox keeps a message sent without a copy ([`ex_store::Store::keep_sent_without_copy`]). The message has
+/// gone out, so a failure is logged and not reported to the client.
+pub async fn keep_unsaved(ctx: &Ctx, sent: &[u8]) -> Option<ex_store::Item> {
+    let own = ctx.own();
+    own.store().keep_sent_without_copy(own.aid(), sent).await.unwrap_or_else(|e| {
+        tracing::warn!(error = %e, "a sent message of a held mailbox was not kept");
+        None
+    })
 }
 
 /// Whether the message asks for a delivery receipt: Exchange's MIME conversion (`InboundMimeHeadersParser

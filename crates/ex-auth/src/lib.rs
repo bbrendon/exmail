@@ -20,6 +20,7 @@ pub mod app_password;
 mod ldap;
 pub mod kerberos;
 pub mod ntlm;
+mod password;
 pub mod oauth;
 mod popimap;
 pub mod spnego;
@@ -27,6 +28,7 @@ pub mod sync;
 pub use app_password::{Federated, NtlmCandidate, Via};
 pub use ex_store::AppProtocol;
 pub use ldap::{Failure, LdapAuth, Reason, ad_data_code, map_bind_result};
+pub use password::{change_password, install_password_changer};
 pub use popimap::{PopImapLogin, open_delegate, parse_pop_imap_login};
 
 #[derive(Debug, thiserror::Error)]
@@ -145,8 +147,28 @@ pub fn normalize_login(username: &str, default_domain: Option<&str>) -> Option<S
 }
 
 /// The mailbox a login name (any form [`normalize_login`] accepts) belongs to, if that kind of mailbox may log in.
-/// Shared by the password mechanisms and by OAuth bearer tokens, which name the user by address.
+/// Shared by the password mechanisms and by OAuth bearer tokens, which name the user by address. Refuses an
+/// account AD says may not sign in ([`refuse_blocked`]).
 pub async fn login_account(
+    store: &Store,
+    login: &str,
+    default_domain: Option<&str>,
+) -> Result<Account, AuthError> {
+    refuse_blocked(store, find_login(store, login, default_domain).await?).await
+}
+
+/// `account`, unless its AD user is disabled or gone: that is answered like a wrong password.
+pub async fn refuse_blocked(store: &Store, account: Account) -> Result<Account, AuthError> {
+    if store.account_sign_in_refused(account.id).await? {
+        tracing::info!(user = %account.primary_address, "sign-in refused: the AD account is disabled or gone");
+        return Err(AuthError::BadCredentials);
+    }
+    Ok(account)
+}
+
+/// The mailbox a login names, if that kind of mailbox can log in. The caller still has to apply
+/// [`refuse_blocked`], which the password mechanisms do after checking the secret.
+pub async fn find_login(
     store: &Store,
     login: &str,
     default_domain: Option<&str>,
@@ -274,8 +296,20 @@ pub async fn authenticate_via(
     if creds.password.is_empty() {
         return Err(AuthError::BadCredentials);
     }
-    let account = login_account(store, &creds.username, default_domain).await?;
-    if app_password::verify(store, &account, &creds.password, via)
+    let account = find_login(store, &creds.username, default_domain).await?;
+    let account = check_password(store, account, &creds.password, ldap, via).await?;
+    // After the secret, so that the time does not tell a refused account from a wrong password.
+    refuse_blocked(store, account).await
+}
+
+async fn check_password(
+    store: &Store,
+    account: Account,
+    password: &str,
+    ldap: Option<&LdapAuth>,
+    via: Via,
+) -> Result<Account, AuthError> {
+    if app_password::verify(store, &account, password, via)
         .await?
         .is_some()
     {
@@ -286,20 +320,20 @@ pub async fn authenticate_via(
     {
         // The mailbox's own password does not work here. Spend what a real check would, so the time does not
         // say that this mailbox is federated.
-        let (pw, h) = (creds.password.clone(), dummy_hash());
+        let (pw, h) = (password.to_owned(), dummy_hash());
         let _ = tokio::task::spawn_blocking(move || verify_password(&pw, &h)).await;
         tracing::info!(user = %account.primary_address, "login refused: federated mailbox, own password not accepted here");
         return Err(AuthError::BadCredentials);
     }
     let setting = auth_setting(store, account.id).await?;
     match effective_source(setting.as_ref(), default_source(ldap)) {
-        AuthSource::Local => authenticate_local(store, account, &creds.password).await,
+        AuthSource::Local => authenticate_local(store, account, password).await,
         AuthSource::Ldap => {
             let Some(ldap) = ldap else {
                 tracing::error!(user = %account.primary_address, "mailbox is set to LDAP authentication but there is no [ldap] section in the configuration");
                 return Err(AuthError::Unavailable);
             };
-            authenticate_ldap(ldap, account, setting.as_ref(), &creds.password).await
+            authenticate_ldap(ldap, account, setting.as_ref(), password).await
         }
     }
 }
@@ -388,7 +422,7 @@ pub async fn ntlm_credentials(
 
 /// [`ntlm_credentials`] for a protocol: every NT hash the Type 3 may be verified against. That is the mailbox's own
 /// (local, not federated unless the marker allows `via`) and those of its app passwords valid for the protocol
-/// (none while the mailbox's AD user is disabled).
+/// (none at all while the mailbox's AD user is disabled or gone).
 /// The caller tries them in turn and reports the one that verified with [`app_password::note_ntlm_success`].
 pub async fn ntlm_candidates(
     store: &Store,
@@ -402,16 +436,10 @@ pub async fn ntlm_candidates(
     } else {
         format!("{domain}\\{user}")
     };
+    // A disabled or gone AD user has no candidates at all (answered like a wrong password).
     let account = login_account(store, &login, default_domain).await?;
     let mut out = Vec::new();
-    // A disabled AD user cannot sign in; its app passwords are not even candidates (answered like a wrong password).
-    let app_ok = if store.account_ad_disabled(account.id).await? {
-        tracing::info!(user = %account.primary_address, "NTLM: app passwords refused: the AD account is disabled");
-        false
-    } else {
-        true
-    };
-    if let Some(p) = via.protocol.filter(|_| app_ok) {
+    if let Some(p) = via.protocol {
         for row in store.active_app_passwords(account.id).await? {
             if row.allows(p) {
                 for h in row.nt_hash_list() {

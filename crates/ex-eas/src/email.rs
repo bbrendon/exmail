@@ -122,18 +122,22 @@ fn recipient_name<'a>(m: &mail_parser::Mailbox<'a>, names: &'a HashMap<String, S
 
 /// `"Name" <addr>, ...` as Exchange renders recipient headers in `Email:To` etc.
 pub fn format_addresses(list: Option<AddressList<'_>>, names: &HashMap<String, String>) -> Option<String> {
-    let list = list?;
-    let parts: Vec<String> = list
-        .mailboxes()
-        .filter_map(|m| {
-            let addr = m.address()?;
-            Some(match recipient_name(&m, names).filter(|n| *n != addr) {
-                Some(n) => format!("{} <{addr}>", quote_name(n)),
-                None => addr.to_owned(),
-            })
-        })
-        .collect();
+    let parts: Vec<String> = list?.mailboxes().filter_map(|m| format_mailbox(&m, names)).collect();
     (!parts.is_empty()).then(|| parts.join(", "))
+}
+
+/// `Email:From`: an item has one sender, the first address of the From header.
+// The item's PidTagSentRepresenting* participant; lab (2026-12-24): `From: a, b` syncs as `a`.
+pub fn format_from(list: Option<AddressList<'_>>, names: &HashMap<String, String>) -> Option<String> {
+    list?.mailboxes().find_map(|m| format_mailbox(&m, names))
+}
+
+fn format_mailbox(m: &mail_parser::Mailbox<'_>, names: &HashMap<String, String>) -> Option<String> {
+    let addr = m.address()?;
+    Some(match recipient_name(m, names).filter(|n| *n != addr) {
+        Some(n) => format!("{} <{addr}>", quote_name(n)),
+        None => addr.to_owned(),
+    })
 }
 
 pub fn display_names(list: Option<AddressList<'_>>, names: &HashMap<String, String>) -> Option<String> {
@@ -734,7 +738,7 @@ pub fn app_data_with_verb(
     if let Some(v) = format_addresses(msg.cc(), names) {
         ad.push(Element::text(em::CC, v));
     }
-    if let Some(v) = format_addresses(msg.from(), names) {
+    if let Some(v) = format_from(msg.from(), names) {
         ad.push(Element::text(em::FROM, v));
     }
     if let Some(v) = format_addresses(msg.reply_to(), names) {

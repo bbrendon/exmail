@@ -29,12 +29,13 @@ mod boot;
 mod bulkactions;
 mod ewsjson;
 /// The message-body HTML filter; also used by the web mail client (`ex-webmail`) to show bodies the same way.
-pub mod htmlfilter;
+pub use ex_directory::htmlfilter;
 mod files;
 mod logon;
 mod logonpage;
 mod icsmsg;
 pub use icsmsg::{return_due_scheduled_messages, run_scheduled_folder};
+pub use options_rules::rule_date_text;
 pub use shell_rules::ShellInboxRules;
 mod mailactions;
 mod mailbulk;
@@ -63,17 +64,23 @@ mod photo;
 mod peoplesync;
 mod sortkey;
 mod regional;
+/// The culture of a mailbox and the cultures the client supports (the control panel picks its language like OWA does).
+pub use regional::{Regional, find_culture, load as load_regional, supported_cultures};
+pub use defaultpage::client_version;
 mod service;
 mod reminders;
 mod search;
 mod saml;
 mod session;
+/// The parts of the forms logon the `/ecp` front end shares (crate `ex-ecp`).
+pub mod shared;
 mod smime;
 mod signature;
 mod sharing_entity;
 mod userprefs;
 mod shapes;
 mod defaultpage;
+mod disabled;
 mod slabs;
 mod xmlsig;
 mod template;
@@ -219,8 +226,15 @@ async fn route(r: &Req, mut body: Body) -> Response {
             };
         }
         "/owa/logoff.owa" => return logon::logoff(r).await,
-        "/owa/auth/errorfe.aspx" if is_get => return adfs::error_page(),
+        "/owa/auth/errorfe.aspx" if is_get => return disabled::error_page(r, adfs::error_page()),
         _ => {}
+    }
+    // The browser's S/MIME extension updater and the control's installers are fetched without a session.
+    if r.lpath == "/owa/smimecrxupdate.ashx" && is_get {
+        return smime::crx_update(r).await;
+    }
+    if r.lpath.starts_with("/owa/smime/") && is_get {
+        return files::serve(r, true).await;
     }
     if r.lpath.starts_with("/owa/auth/") && is_get {
         // Static files of the logon page (themes, scripts) from the client directory.
@@ -230,6 +244,14 @@ async fn route(r: &Req, mut body: Body) -> Response {
         Ok(a) => a,
         Err(resp) => return resp,
     };
+    if let Some(resp) = disabled::refusal(r, &authed.account).await {
+        return resp;
+    }
+    // The page and the JSON service work on a mailbox session of ClientType OWA (a user client type), which
+    // runs `MapiLogon.UpdateLastLogonTime` and, when released, `UpdateLastLogoffTime`.
+    if matches!(r.lpath.as_str(), "/owa" | "/owa/default.aspx" | "/owa/projection.aspx" | "/owa/deeplink.aspx" | "/owa/sessiondata.ashx") || r.lpath.starts_with("/owa/service.svc") {
+        r.state.store.record_session(authed.account.id, ex_store::activity::SessionKind::Owa).await;
+    }
     let key = r.key();
     let canary_cookie = r.cookie("X-OWA-CANARY");
     let canary_ok = canary_cookie.as_deref().is_some_and(|c| session::canary_valid(&key, authed.account.id, c));
@@ -299,7 +321,10 @@ async fn dispatch(r: &Req, acct: &Account, body: Body) -> Response {
     let p = r.lpath.as_str();
     match p {
         "/owa" | "/owa/default.aspx" => boot::default_page(r, acct).await,
+        "/owa/projection.aspx" => boot::projection_page(r, acct).await,
+        "/owa/deeplink.aspx" => boot::deeplink_page(r, acct).await,
         "/owa/sessiondata.ashx" => boot::session_data(r, acct).await,
+        _ if r.method == Method::GET && boot::realm_in_path(p).is_some() => boot::realm_redirect(r, boot::realm_in_path(p).unwrap_or_default()),
         "/owa/userbootsettings.ashx" => boot::user_boot_settings(r, acct).await,
         "/owa/languageselection.aspx" if r.method == Method::GET => regional::language_page(r, acct).await,
         "/owa/lang.owa" if r.method == Method::POST => match axum::body::to_bytes(body, 1 << 20).await {
@@ -386,8 +411,16 @@ async fn authenticate(r: &Req) -> Result<Authed, Response> {
     if no_passwords && s.flags & (session::FLAG_OIDC | session::FLAG_ADFS) == 0 {
         return Err(fail(Reason::None, true).await);
     }
+    // A session ends when its AD user is disabled or gone, as it does at a password change.
+    let refused = match r.state.store.account_sign_in_refused(s.account_id).await {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::error!(error = %e, "store error in OWA authentication");
+            return Err(StatusCode::INTERNAL_SERVER_ERROR.into_response());
+        }
+    };
     match r.state.store.account(s.account_id).await {
-        Ok(a) if session::password_tag(a.password_hash.as_deref()) == s.pwtag => {
+        Ok(a) if !refused && session::password_tag(a.password_hash.as_deref()) == s.pwtag => {
             // A session of the AD FS sign-in must also be inside its time window.
             let time_window = if s.flags & session::FLAG_ADFS != 0 { Some(adfs::check_session(r).await?) } else { None };
             Ok(Authed { account: a, session: Some(s), time_window })
@@ -419,3 +452,18 @@ pub mod shared_options {
 
 #[cfg(test)]
 mod tests;
+
+/// The display name of a Windows time zone as OWA lists it (`ExTimeZone.LocalizableDisplayName`), the key itself when unknown.
+pub fn time_zone_display_name(key: &str) -> String {
+    actions::time_zone_display_name(key)
+}
+
+/// A string entry of the mailbox's `OWA.UserOptions` (`dateformat`, `timeformat`), for the control panel's date and time controls.
+pub async fn option_text(state: &ex_http::AppState, acct: &ex_store::Account, name: &str) -> Option<String> {
+    ex_ews::mailbox_option(&state.store, acct.id, name).await
+}
+
+/// `MailboxCalendarConfiguration.WeekStartDay` of the mailbox (0 is Sunday), for the control panel's date picker.
+pub async fn calendar_week_start(state: &ex_http::AppState, acct: &ex_store::Account) -> i64 {
+    owa_calendar_options::calendar_options(state, acct).await.get("WeekStartDay").and_then(serde_json::Value::as_i64).unwrap_or(0)
+}

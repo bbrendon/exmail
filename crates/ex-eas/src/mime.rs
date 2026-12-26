@@ -299,7 +299,8 @@ fn part_kinds(msg: &Message<'_>) -> Vec<(String, String, bool)> {
 /// The converted MIME of `item` (protocol `BodyPreference` type 4).
 pub fn render(item: &Item, msg: &Message<'_>, names: &HashMap<String, String>, owner: Option<&str>) -> Vec<u8> {
     let mut out = String::new();
-    out.push_str(&address_header("From", &mailboxes(msg.from(), names)));
+    // One sender per item, as in `format_from`.
+    out.push_str(&address_header("From", &mailboxes(msg.from(), names).into_iter().take(1).collect::<Vec<_>>()));
     out.push_str(&address_header("To", &mailboxes(msg.to(), names)));
     out.push_str(&address_header("Cc", &mailboxes(msg.cc(), names)));
     out.push_str(&if item.subject.is_empty() { "Subject:\r\n".to_owned() } else { text_header("Subject", &item.subject) });

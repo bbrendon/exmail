@@ -64,6 +64,7 @@ fn ctx<'a>(store: &'a Store, env: &'a Env) -> Ctx<'a> {
         store,
         env,
         warnings: Vec::new(),
+        caller: None,
     }
 }
 

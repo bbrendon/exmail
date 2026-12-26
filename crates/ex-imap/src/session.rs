@@ -733,6 +733,16 @@ impl Session {
     }
 
     pub async fn run(mut self) -> io::Result<()> {
+        let r = self.run_session().await;
+        // The session's mailbox logon is released when the connection ends (`MapiLogon.OnRelease` ->
+        // `UpdateLastLogoffTime`).
+        if let Some(a) = self.account.as_ref() {
+            let _ = self.state.store.record_logoff(a.id).await;
+        }
+        r
+    }
+
+    async fn run_session(&mut self) -> io::Result<()> {
         // The configured `Banner` (Get-ImapSettings), or the server name and the
         // time when it is empty.
         let greeting = if self.cfg.banner.is_empty() {
@@ -944,7 +954,9 @@ impl Session {
                 }
                 let tree = self.tree().await?;
                 let entry = tree.find(&name);
-                let mut subs = self.subscriptions(&tree).await?;
+                // Applied to the list as stored now: other connections of the client subscribe at the same time.
+                self.state.store.update_config(self.acct()?, SUBSCRIPTIONS_KEY, |stored| {
+                let mut subs: Vec<String> = stored.and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default();
                 if cmd == "SUBSCRIBE" {
                     // Live capture: SUBSCRIBE of a name that does not exist is accepted.
                     let canonical = entry.map_or(name.clone(), |e| e.path.clone());
@@ -955,7 +967,9 @@ impl Session {
                     let canonical = entry.map_or(name.as_str(), |e| e.path.as_str()).to_owned();
                     subs.retain(|s| !s.eq_ignore_ascii_case(&canonical) && !s.eq_ignore_ascii_case(&name));
                 }
-                self.save_subscriptions(&subs).await?;
+                Ok(Some(Some(serde_json::json!(subs))))
+                })
+                .await?;
                 Reply::ok(format!("{cmd} completed."))
             }
             "LIST" | "LSUB" => self.cmd_list(&mut p, &cmd).await?,
@@ -1128,9 +1142,9 @@ impl Session {
 
     async fn finish_login(&mut self, creds: Credentials, mailbox: Option<String>, what: &str) -> R {
         let failed = format!("{what} failed.");
-        let result = match ex_auth::authenticate_as(&self.state.store, &creds, self.state.default_domain(), ex_auth::Via::new(ex_auth::AppProtocol::Imap, Some(self.peer.ip()))).await {
+        let result = match ex_auth::authenticate_as(&self.state.store, &creds, self.state.default_domain().as_deref(), ex_auth::Via::new(ex_auth::AppProtocol::Imap, Some(self.peer.ip()))).await {
             Ok(user) => match &mailbox {
-                Some(m) => ex_auth::open_delegate(&self.dir, &self.state.store, &user, m, self.state.default_domain())
+                Some(m) => ex_auth::open_delegate(&self.dir, &self.state.store, &user, m, self.state.default_domain().as_deref())
                     .await
                     .map(|target| (user, target)),
                 None => Ok((user.clone(), user)),
@@ -1168,6 +1182,9 @@ impl Session {
                 tracing::info!(peer = %self.peer, user = %user.primary_address, mailbox = %acct.primary_address, "imap login");
                 // The logon runs the store's quota check, which may leave the quota message in the Inbox.
                 let _ = self.state.store.send_quota_report(acct.id).await;
+                // The session is a mailbox logon of ClientType Imap: `MapiLogon.UpdateLastLogonTime`; the logoff time
+                // is written when the session ends.
+                let _ = self.state.store.record_logon(acct.id).await;
                 self.account = Some(acct);
                 // Live capture: a successful logon starts the count of invalid commands again (three more end the session).
                 self.invalid_commands = 0;
@@ -1195,12 +1212,6 @@ impl Session {
         let stored = self.state.store.get_config(self.acct()?, SUBSCRIPTIONS_KEY).await?;
         // Live capture: LSUB on a fresh Exchange mailbox returns nothing until clients SUBSCRIBE.
         Ok(stored.and_then(|v| serde_json::from_value::<Vec<String>>(v).ok()).unwrap_or_default())
-    }
-
-    async fn save_subscriptions(&self, subs: &[String]) -> R<()> {
-        let v = serde_json::json!(subs);
-        self.state.store.set_config(self.acct()?, SUBSCRIPTIONS_KEY, Some(&v)).await?;
-        Ok(())
     }
 
     /// The highest UID that earlier read-write sessions have already seen (ImapLastSeenArticleId).

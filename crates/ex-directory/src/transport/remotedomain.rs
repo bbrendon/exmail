@@ -8,6 +8,7 @@
 //! `NonMimeCharacterSet`, `TNEFEnabled`, `LineWrapSize`, ...) are stored and shown only: exmail relays MIME as it is.
 //! Lab `Get-RemoteDomain` of a new Exchange SE organization: analysis/live/smtp-forwarding-lab.txt.
 
+use ex_store::{Loaded, Shape};
 use ex_store::Store;
 use serde::{Deserialize, Serialize};
 
@@ -261,21 +262,41 @@ pub async fn load_all(store: &Store) -> ex_store::Result<Vec<RemoteDomain>> {
         vec![default]
     };
     // `ADObject.Guid` / `WhenCreated`: an object written before they were kept gets them once, and keeps them.
-    let mut filled = false;
-    for d in all.iter_mut().filter(|d| d.guid.is_empty()) {
-        let now = chrono::Utc::now().timestamp();
-        (d.guid, d.created, d.changed) = (uuid::Uuid::new_v4().to_string(), now, now);
-        filled = true;
-    }
-    if filled {
-        save_all(store, &all).await?;
+    if all.iter().any(|d| d.guid.is_empty()) {
+        store
+            .update_dir_meta(KEY, |current| {
+                if let Some(stored) = current.and_then(|json| serde_json::from_str(&json).ok()) {
+                    all = stored;
+                }
+                if !all.iter().any(|d| d.guid.is_empty()) {
+                    return Ok(None);
+                }
+                for d in all.iter_mut().filter(|d| d.guid.is_empty()) {
+                    let now = chrono::Utc::now().timestamp();
+                    (d.guid, d.created, d.changed) = (uuid::Uuid::new_v4().to_string(), now, now);
+                }
+                Ok(Some(Some(serde_json::to_string(&all)?)))
+            })
+            .await?;
     }
     Ok(all)
 }
 
-pub async fn save_all(store: &Store, all: &[RemoteDomain]) -> ex_store::Result<()> {
-    let json = serde_json::to_string(all).map_err(|e| ex_store::Error::Invalid(e.to_string()))?;
-    store.set_dir_meta(KEY, Some(&json)).await
+/// The domains, to be changed and given to [`save_all`].
+pub async fn edit_all(store: &Store) -> ex_store::Result<Loaded<Vec<RemoteDomain>>> {
+    Ok(Loaded::read(load_all(store).await?))
+}
+
+pub async fn save_all(store: &Store, all: &Loaded<Vec<RemoteDomain>>) -> ex_store::Result<()> {
+    let shape = Shape::Objects { id: "guid", name: Some("name"), item: &Shape::Record(&[]) };
+    let check = |current: Option<&Vec<RemoteDomain>>, merged: &mut Vec<RemoteDomain>| {
+        crate::within(current.map_or(0, Vec::len), merged.len(), MAX_REMOTE_DOMAINS, too_many)
+    };
+    store.save_dir_meta_checked(KEY, all, shape, None, check).await.map(drop)
+}
+
+pub(crate) fn too_many() -> String {
+    format!("The Remote Domain can't be created because the maximum number of Remote Domains already exists. The maximum number is {MAX_REMOTE_DOMAINS}.")
 }
 
 /// The `Default` domain (`*`).
@@ -286,7 +307,7 @@ pub async fn load(store: &Store) -> ex_store::Result<RemoteDomain> {
 
 /// Stores the `Default` domain, leaving the others alone.
 pub async fn save(store: &Store, d: &RemoteDomain) -> ex_store::Result<()> {
-    let mut all = load_all(store).await?;
+    let mut all = edit_all(store).await?;
     match all.iter_mut().find(|x| x.is_star()) {
         Some(x) => *x = d.clone(),
         None => all.insert(0, d.clone()),

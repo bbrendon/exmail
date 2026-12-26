@@ -61,7 +61,21 @@ impl Ctx {
             dir: self.dir.clone(),
             owa: self.owa,
             tz: self.tz.clone(),
+            culture: self.culture.clone(),
         }
+    }
+
+    /// The request as seen from the caller's own In-Place Archive: the archive is the mailbox and, being the owner's, the
+    /// "caller" too (every right is the owner's). Ids carry the archive GUID (`MailboxId(archiveGuid, isArchive)`).
+    pub fn at_archive(&self, archive: Account) -> Ctx {
+        let mut c = self.at(archive.clone());
+        c.caller = archive;
+        c
+    }
+
+    /// Is the caller this archive's session (see [`Ctx::at_archive`])?
+    pub(crate) fn caller_is_archive(&self) -> bool {
+        ex_core::ids::archive_guid_of_address(&self.caller.primary_address).is_some()
     }
 
     /// The request as seen from the public folder mailbox (its ids use the fixed public folder GUID).
@@ -113,6 +127,44 @@ pub async fn mailbox_by_address(ctx: &Ctx, address: &str) -> R<Ctx> {
 
 /// The mailbox with this GUID (ids embed it).
 pub async fn mailbox_by_guid(ctx: &Ctx, guid: &Uuid) -> R<Ctx> {
+    if *guid == ctx.acct_guid() {
+        return Ok(ctx.clone());
+    }
+    // An item or folder id of the caller's In-Place Archive: only the owner's session resolves it.
+    let owner = owner_ctx(ctx).await?;
+    if let Ok(Some(link)) = ctx.store().archive_by_guid(*guid).await
+        && link.primary_id == owner.caller.id
+    {
+        let a = ctx.store().account(link.archive_id).await.map_err(|_| no_mailbox_guid())?;
+        return Ok(owner.at_archive(a));
+    }
+    if ctx.caller_is_archive() {
+        // From the archive back to the owner's mailbox.
+        if *guid == owner.acct_guid() {
+            return Ok(owner);
+        }
+        return mailbox_by_guid_in(&owner, guid).await;
+    }
+    mailbox_by_guid_in(ctx, guid).await
+}
+
+/// The context of the real caller: the owner when the session is the owner's archive.
+pub(crate) async fn owner_session(ctx: &Ctx) -> R<Ctx> {
+    owner_ctx(ctx).await
+}
+
+async fn owner_ctx(ctx: &Ctx) -> R<Ctx> {
+    if !ctx.caller_is_archive() {
+        return Ok(ctx.clone());
+    }
+    let link = ctx.store().archive_owner(ctx.caller.id).await.ok().flatten().ok_or_else(no_mailbox_guid)?;
+    let primary = ctx.store().account(link.primary_id).await.map_err(|_| no_mailbox_guid())?;
+    let mut c = ctx.at(primary.clone());
+    c.caller = primary;
+    Ok(c)
+}
+
+async fn mailbox_by_guid_in(ctx: &Ctx, guid: &Uuid) -> R<Ctx> {
     if *guid == ctx.acct_guid() {
         return Ok(ctx.clone());
     }

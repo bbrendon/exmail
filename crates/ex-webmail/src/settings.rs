@@ -95,10 +95,6 @@ async fn stored(state: &AppState, account: &Account, key: &str) -> Map<String, V
     }
 }
 
-async fn save(state: &AppState, account: &Account, key: &str, m: Map<String, Value>) -> Result<(), Response> {
-    state.store.set_config(account.id, key, Some(&Value::Object(m))).await.map_err(store_error)
-}
-
 /// Only these members may be in a page's PATCH body.
 fn only(o: &Map<String, Value>, allowed: &[&str]) -> Result<(), Response> {
     match o.keys().find(|k| !k.starts_with("@odata.") && !allowed.contains(&k.as_str())) {
@@ -738,6 +734,14 @@ async fn patch_page(state: &AppState, account: &Account, page: &str, o: &Map<Str
             let trusted = junk_list(o, "trustedSendersAndDomains", "Safe Senders", so::MAX_TRUSTED)?;
             let flags = [("Enabled", opt_bool(o, "enabled")?), ("ContactsTrusted", opt_bool(o, "contactsTrusted")?), ("TrustedListsOnly", opt_bool(o, "trustedListsOnly")?)];
             let mut c = stored(state, account, so::JUNK_KEY).await;
+            let read = c.clone();
+            let mut given = Vec::new();
+            if blocked.is_some() {
+                given.push("BlockedSendersAndDomains");
+            }
+            if trusted.is_some() {
+                given.extend(["TrustedSendersAndDomains", "TrustedRecipientsAndDomains"]);
+            }
             if let Some(b) = blocked {
                 c.insert("BlockedSendersAndDomains".into(), json!(b));
             }
@@ -750,7 +754,7 @@ async fn patch_page(state: &AppState, account: &Account, page: &str, o: &Map<Str
                     c.insert(k.into(), json!(b));
                 }
             }
-            save(state, account, so::JUNK_KEY, c).await?;
+            state.store.save_junk_config(account.id, so::JUNK_KEY, read, c, &given).await.map_err(store_error)?;
             if let Some(b) = block_external {
                 ex_ews::set_mailbox_options(&state.store, account.id, &[(BLOCK_EXTERNAL_KEY, "Boolean", if b { "true" } else { "false" })]).await.map_err(store_error)?;
             }
@@ -764,8 +768,9 @@ async fn patch_page(state: &AppState, account: &Account, page: &str, o: &Map<Str
             if let Some(p) = enum_member(o, "readingPanePosition", &READING_PANE)? {
                 // Only this member: OWA's `SetLayoutSettings` keeps the others in the same setting.
                 let mut l = stored(state, account, so::LAYOUT_KEY).await;
+                let read = l.clone();
                 l.insert("GlobalReadingPanePosition".into(), json!(p));
-                save(state, account, so::LAYOUT_KEY, l).await?;
+                state.store.save_config_object(account.id, so::LAYOUT_KEY, read, l, ex_store::Shape::Record(&[]), &[]).await.map_err(store_error)?;
             }
             Ok(())
         }

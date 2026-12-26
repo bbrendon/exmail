@@ -115,6 +115,14 @@ pub fn bind_response(guid: &Uuid) -> Vec<u8> {
     w.into_vec()
 }
 
+/// Bind refused with `NspiStatus.AccessDenied`.
+pub fn bind_refusal(guid: &Uuid) -> Vec<u8> {
+    let mut w = ok_body(0x8007_0005);
+    w.guid(guid);
+    write_empty_aux(&mut w);
+    w.into_vec()
+}
+
 pub fn parse_unbind(body: &[u8]) -> WireResult<()> {
     let mut r = Reader::new(body);
     r.u32()?;

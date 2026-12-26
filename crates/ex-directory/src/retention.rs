@@ -4,7 +4,8 @@
 //! the lab Exchange SE (`Get-RetentionPolicyTag -IncludeSystemTags`, `Get-RetentionPolicy`;
 //! analysis/live/mrm-retention-lab.txt). The engine that applies them to mailboxes is in [`crate::mrm`].
 
-use ex_store::Store;
+use crate::{single_default, within};
+use ex_store::{Loaded, Shape, Store};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -222,38 +223,67 @@ pub fn default_policies() -> Vec<Policy> {
     vec![mrm, arb]
 }
 
-pub async fn load_tags(store: &Store) -> ex_store::Result<Vec<Tag>> {
-    match store.dir_meta(TAG_KEY).await? {
-        Some(json) => serde_json::from_str(&json).map_err(|e| ex_store::Error::Invalid(format!("retention tags: {e}"))),
-        None => {
-            // A new organization has the default tags; written once so later changes (and removals) stick.
-            let all = default_tags();
-            save_tags(store, &all).await?;
-            Ok(all)
-        }
-    }
+/// The list under `key`; a new organization gets `default`, written once so later changes (and removals) stick.
+async fn seeded<T: Serialize + serde::de::DeserializeOwned>(store: &Store, key: &str, what: &str, default: fn() -> Vec<T>) -> ex_store::Result<Vec<T>> {
+    let json = match store.dir_meta(key).await? {
+        Some(json) => json,
+        None => store.seed_dir_meta(key, serde_json::to_string(&default())?).await?,
+    };
+    serde_json::from_str(&json).map_err(|e| ex_store::Error::Invalid(format!("{what}: {e}")))
 }
 
-pub async fn save_tags(store: &Store, all: &[Tag]) -> ex_store::Result<()> {
-    let json = serde_json::to_string(all).map_err(|e| ex_store::Error::Invalid(e.to_string()))?;
-    store.set_dir_meta(TAG_KEY, Some(&json)).await
+pub async fn load_tags(store: &Store) -> ex_store::Result<Vec<Tag>> {
+    seeded(store, TAG_KEY, "retention tags", default_tags).await
+}
+
+/// The tags, to be changed and given to [`save_tags`].
+pub async fn edit_tags(store: &Store) -> ex_store::Result<Loaded<Vec<Tag>>> {
+    Ok(Loaded::read(load_tags(store).await?))
+}
+
+pub async fn save_tags(store: &Store, all: &Loaded<Vec<Tag>>) -> ex_store::Result<()> {
+    let check = |current: Option<&Vec<Tag>>, merged: &mut Vec<Tag>| within(current.map_or(0, Vec::len), merged.len(), MAX_TAGS, too_many_tags);
+    store.save_dir_meta_checked(TAG_KEY, all, OBJECTS, None, check).await.map(drop)
+}
+
+pub(crate) fn too_many_tags() -> String {
+    format!("The retention policy tag can't be created because the maximum number of tags ({MAX_TAGS}) already exists.")
+}
+
+pub(crate) fn too_many_policies() -> String {
+    format!("The retention policy can't be created because the maximum number of policies ({MAX_POLICIES}) already exists.")
+}
+
+pub(crate) fn default_stays(name: &str) -> String {
+    format!("The default role assignment policy, {name}, can't be removed. You need to set another policy as the default to be able to remove this policy.")
 }
 
 pub async fn load_policies(store: &Store) -> ex_store::Result<Vec<Policy>> {
-    match store.dir_meta(POLICY_KEY).await? {
-        Some(json) => serde_json::from_str(&json).map_err(|e| ex_store::Error::Invalid(format!("retention policies: {e}"))),
-        None => {
-            let all = default_policies();
-            save_policies(store, &all).await?;
-            Ok(all)
-        }
-    }
+    seeded(store, POLICY_KEY, "retention policies", default_policies).await
 }
 
-pub async fn save_policies(store: &Store, all: &[Policy]) -> ex_store::Result<()> {
-    let json = serde_json::to_string(all).map_err(|e| ex_store::Error::Invalid(e.to_string()))?;
-    store.set_dir_meta(POLICY_KEY, Some(&json)).await
+/// The policies, to be changed and given to [`save_policies`].
+pub async fn edit_policies(store: &Store) -> ex_store::Result<Loaded<Vec<Policy>>> {
+    Ok(Loaded::read(load_policies(store).await?))
 }
+
+pub async fn save_policies(store: &Store, all: &Loaded<Vec<Policy>>) -> ex_store::Result<()> {
+    let check = |current: Option<&Vec<Policy>>, merged: &mut Vec<Policy>| {
+        let Some(current) = current else { return Ok(()) };
+        within(current.len(), merged.len(), MAX_POLICIES, too_many_policies)?;
+        // Made the default by another administrator after this one read it.
+        if let Some(gone) = current.iter().find(|c| (c.is_default || c.is_default_arbitration) && !merged.iter().any(|p| p.guid == c.guid)) {
+            return Err(ex_store::Error::Refused(default_stays(&gone.name)));
+        }
+        single_default(merged, all.iter().filter(|p| p.is_default).map(|p| p.guid.as_str()).next(), |p| &p.guid, |p| &mut p.is_default);
+        single_default(merged, all.iter().filter(|p| p.is_default_arbitration).map(|p| p.guid.as_str()).next(), |p| &p.guid, |p| &mut p.is_default_arbitration);
+        Ok(())
+    };
+    store.save_dir_meta_checked(POLICY_KEY, all, OBJECTS, None, check).await.map(drop)
+}
+
+/// Tags and policies are objects of their own, with unique names.
+const OBJECTS: Shape = Shape::Objects { id: "guid", name: Some("name"), item: &Shape::Record(&[]) };
 
 /// The account attribute that names a mailbox's retention policy (`ADUser.RetentionPolicy`), by the policy's guid.
 pub const POLICY_ATTR: &str = "retention.policy";

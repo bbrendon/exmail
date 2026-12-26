@@ -1,7 +1,7 @@
-import { FluentProvider, Link, Spinner, Text, makeStyles, tokens } from '@fluentui/react-components';
+import { Button, FluentProvider, Link, Spinner, Text, makeStyles, tokens } from '@fluentui/react-components';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useMatch } from 'react-router-dom';
-import { ApiClient, ApiError } from './api/client';
+import { ApiClient, ApiError, WEB_ACCESS_DISABLED } from './api/client';
 import { ComposeWindow } from './mail/compose/ComposeWindow';
 import type { Session, User } from './api/types';
 import { ApiContext } from './api/context';
@@ -28,7 +28,15 @@ export function App() {
   const [prefersDark, setPrefersDark] = useState(() => globalThis.matchMedia?.('(prefers-color-scheme: dark)').matches ?? false);
   const theme = resolveTheme(mode, prefersDark);
   const [state, setState] = useState<State>({ kind: 'loading' });
-  const api = useMemo(() => new ApiClient({ mailbox: currentMailbox.address, onUnauthenticated: () => setState({ kind: 'signedOut' }) }), []);
+  const api = useMemo(
+    () =>
+      new ApiClient({
+        mailbox: currentMailbox.address,
+        onUnauthenticated: () => setState({ kind: 'signedOut' }),
+        onWebAccessDisabled: (message) => setState({ kind: 'refused', message }),
+      }),
+    [],
+  );
   const name = useMemo(() => productName(), []);
   // The pop-out compose window: the form alone, without the shell (no app bar, no event stream).
   // (`/deeplink/compose/{id}` is the address Outlook on the web gives it; `/compose/{id}` stays.)
@@ -54,7 +62,8 @@ export function App() {
     let live = true;
     api.getSession().then(
       (s) => live && (s ? void enter(s) : setState({ kind: 'signedOut' })),
-      () => live && setState({ kind: 'signedOut' }),
+      // A mailbox without web access is already told so.
+      (e) => live && !(e instanceof ApiError && e.code === WEB_ACCESS_DISABLED) && setState({ kind: 'signedOut' }),
     );
     return () => {
       live = false;
@@ -109,7 +118,12 @@ export function App() {
                 {currentMailbox.address}
               </Text>
               <Text role="alert">{state.message}</Text>
-              <Link href="/mail/">Go to your own mailbox</Link>
+              {currentMailbox.address === null ? (
+                // The way to sign in as somebody else.
+                <Button onClick={() => void signOut()}>Sign out</Button>
+              ) : (
+                <Link href="/mail/">Go to your own mailbox</Link>
+              )}
             </main>
           )}
           {state.kind === 'signedIn' && popout?.params.id && <ComposeWindow draftId={popout.params.id} theme={theme} />}

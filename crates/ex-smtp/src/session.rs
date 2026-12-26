@@ -12,12 +12,9 @@ use ex_directory::transport::protocollog::LogSession;
 use ex_http::AppState;
 use std::{
     net::SocketAddr,
-    sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant},
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-static INTERNAL_ID: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug)]
 enum ReadErr {
@@ -757,6 +754,37 @@ impl Session {
         Ok(Flow::Continue)
     }
 
+    /// The largest message DATA/BDAT takes: the connector's `MaxMessageSize`; for an authenticated sender the mailbox's
+    /// `MaxSendSize`, else the organization's, instead (never more than the connector or exmail's built-in size allows,
+    /// whichever is larger). A directory or configuration that cannot be read leaves the connector's limit; the
+    /// categorizer checks again. `MAIL FROM` with `SIZE=` asks the connector only (`MailCommandHelpers.ValidateSizeRestrictions`).
+    fn message_size_limit(&self) -> impl Future<Output = usize> + Send + use<> {
+        let (account, connector) = (self.auth.as_ref().map(|a| a.account.id), self.limits.max_message_size);
+        let state = self.state.clone();
+        async move {
+            let Some(account) = account else { return connector };
+            let own = match crate::route::directory(&state).snapshot().await {
+                Ok(snap) => snap.mailbox_limits(account).max_send,
+                Err(e) => {
+                    tracing::warn!(error = %e, "directory unreadable, connector message size limit used");
+                    return connector;
+                }
+            };
+            let limit = match own {
+                Some(n) => Some(n),
+                None => match ex_directory::transport::config::load(&state.store).await {
+                    Ok(c) => c.max_send_size,
+                    Err(e) => {
+                        tracing::warn!(error = %e, "transport config unreadable, connector message size limit used");
+                        return connector;
+                    }
+                },
+            };
+            let most = connector.max(crate::Limits::default().max_message_size);
+            limit.map_or(most, |n| usize::try_from(n).map_or(most, |n| n.min(most)))
+        }
+    }
+
     async fn auth(&mut self, args: &str, exps: bool) -> Result<Flow, ReadErr> {
         // Order: open BDAT, missing mechanism, hello, already
         // authenticated, open transaction, then the mechanism (LOGIN, only with BasicAuth on the connector and TLS
@@ -808,7 +836,7 @@ impl Session {
             return self.auth_failed(&username).await;
         };
         let creds = Credentials { username, password };
-        match ex_auth::authenticate_as(&self.state.store, &creds, self.state.default_domain(), ex_auth::Via::new(ex_auth::AppProtocol::Smtp, Some(self.peer.ip()))).await {
+        match ex_auth::authenticate_as(&self.state.store, &creds, self.state.default_domain().as_deref(), ex_auth::Via::new(ex_auth::AppProtocol::Smtp, Some(self.peer.ip()))).await {
             Ok(account) => {
                 self.auth = Some(Authed { account });
                 self.say(235, "2.7.0 Authentication successful");
@@ -892,7 +920,7 @@ impl Session {
             return self.auth_failed_for(&who, exps).await;
         }
         let via = ex_auth::Via::new(ex_auth::AppProtocol::Smtp, Some(self.peer.ip()));
-        let (account, candidates) = match ex_auth::ntlm_candidates(&self.state.store, &t3.user, &t3.domain, self.state.default_domain(), via).await {
+        let (account, candidates) = match ex_auth::ntlm_candidates(&self.state.store, &t3.user, &t3.domain, self.state.default_domain().as_deref(), via).await {
             Ok(v) => v,
             Err(ex_auth::AuthError::Store(e)) => {
                 tracing::error!(error = %e, "store error during SMTP NTLM AUTH");
@@ -1120,10 +1148,13 @@ impl Session {
             }
         };
         let known = snap.resolve(&addr).is_some();
-        let accepted_domain = self.state.config.domains.iter().any(|x| x.eq_ignore_ascii_case(delivery::domain_of(&addr)));
+        let domains = self.state.accepted_domains();
+        let entry = domains.for_address(&addr);
+        let accepted_domain = entry.is_some();
+        let validates = entry.is_some_and(|e| e.address_book_enabled);
         // Recipient Filter agent (blocked recipients, recipient validation) for anonymous mail on port 25.
         if self.antispam_applies()
-            && let Some(r) = antispam::recipient_filter(&self.state, &addr, known, accepted_domain)
+            && let Some(r) = antispam::recipient_filter(&self.state, &addr, known, validates)
         {
             self.tarpit().await;
             return self.say(r.code, &r.text);
@@ -1138,7 +1169,11 @@ impl Session {
                 txn.rcpts.push(Rcpt { addr, dsn: rdsn });
                 return self.say(250, "2.1.5 Recipient OK");
             }
-            if accepted && self.antispam_applies() && antispam::accepts_unknown_recipients(&self.state) {
+            // InternalRelay / ExternalRelay domain is a one-off recipient that the send connectors route. A domain whose
+            // `AddressBookEnabled` is off is not looked up at RCPT: accepted here, reported after DATA.
+            let relayed = entry.is_some_and(|e| !e.is_authoritative());
+            let unvalidated = accepted && !validates;
+            if relayed || unvalidated || (accepted && self.antispam_applies() && antispam::accepts_unknown_recipients(&self.state)) {
                 // RecipientValidationEnabled is off: accepted here, reported as undeliverable after DATA.
                 let txn = self.txn.as_mut().expect("checked");
                 txn.rcpts.push(Rcpt { addr, dsn: rdsn });
@@ -1155,15 +1190,16 @@ impl Session {
             };
         }
         if known && !self.submission() {
-            // Delivery restrictions of the recipient itself (group sender lists, "require sender authentication",
-            // public folder permission). Exchange accepts the recipient here and bounces after DATA with these very
+            // Delivery restrictions that do not depend on the message ("require sender authentication", public folder
+            // permission; the accept and reject lists judge the P2 sender, which only `DATA` brings). Exchange accepts the recipient here and bounces after DATA with these very
             // codes (live capture); from a sender we cannot send a report to, refuse right away like the unknown
             // recipient above. Submissions get the NDR after DATA instead.
             let sender = if txn.sender.is_empty() { None } else { snap.account_for_address(&txn.sender) };
-            let ctx = ex_directory::SenderContext { account: sender, authenticated: false };
+            let ctx = ex_directory::SenderContext { account: sender, authenticated: false, ..Default::default() };
             let cat = snap.categorize(ctx, &[addr.as_str()]);
             // Only restrictions: a forwarding fault in the directory is the categorizer's, reported after DATA.
-            if let Some(f) = cat.failures.iter().find(|f| f.reason.is_restriction() && f.address.eq_ignore_ascii_case(&addr)) {
+            use ex_directory::FailureReason::{GroupRequiresAuthentication, MailboxRequiresAuthentication, PublicFolderDenied};
+            if let Some(f) = cat.failures.iter().find(|f| matches!(f.reason, GroupRequiresAuthentication | MailboxRequiresAuthentication | PublicFolderDenied) && f.address.eq_ignore_ascii_case(&addr)) {
                 let (code, text) = route::refusal(f.reason);
                 self.tarpit().await;
                 return self.say(550, &format!("{code} {text}"));
@@ -1197,7 +1233,7 @@ impl Session {
         }
         self.say(354, "Start mail input; end with <CRLF>.<CRLF>");
         let started = Instant::now();
-        let max = self.limits.max_message_size;
+        let max = self.message_size_limit().await;
         let mut data: Vec<u8> = Vec::new();
         let (mut too_big, mut bare_lf) = (false, false);
         loop {
@@ -1270,7 +1306,7 @@ impl Session {
             return Ok(Flow::Continue);
         };
         // The chunk bytes follow immediately and must be consumed whatever we answer.
-        let max = self.limits.max_message_size as u64;
+        let max = self.message_size_limit().await as u64;
         if size > max.saturating_mul(2).max(1 << 20) {
             self.say(552, "5.3.4 Message size exceeds fixed maximum message size");
             return Ok(Flow::Close);
@@ -1323,6 +1359,10 @@ impl Session {
         if mime::header_values(&data, "received").len() > 60 {
             return self.say(554, "5.4.14 Hop count exceeded - possible mail loop");
         }
+        // The reply counts the bytes received, not the headers added below.
+        let received = data.len();
+        let data = mime::normalize_headers(data);
+        let data = mime::patch_received(data, &txn.sender, &self.state.config.hostname);
         let helo = self.helo.clone().unwrap_or_default();
         let authenticated = self.auth.is_some();
         // The header firewall comes first: the agents must not see (or trust) organization headers a sender made up.
@@ -1367,7 +1407,7 @@ impl Session {
             // Send As / Send on Behalf, as the receive connector checks them once the message is complete.
             match route::directory(&self.state).snapshot().await {
                 Ok(snap) => {
-                    if let Err(d) = route::verify_client(&snap, &self.state.config.domains, user, &txn.sender, &data) {
+                    if let Err(d) = route::verify_client(&snap, &self.state.accepted_domains(), user, &txn.sender, &data) {
                         let (code, text) = d.reply();
                         return self.say(code, text);
                     }
@@ -1379,8 +1419,8 @@ impl Session {
             }
         }
         // Message tracking: the message was accepted.
-        let internal = INTERNAL_ID.fetch_add(1, Ordering::Relaxed) + 1;
-        let ids = track::Ids::new(internal);
+        // The mail item of a signed-in session is Originating (the lab's rows of such a submission).
+        let ids = track::Ids { originating: authenticated, ..track::Ids::next() };
         {
             let mut e = track::base(&self.state, "RECEIVE", "SMTP", &ids, &data);
             e.client_ip = self.peer.ip().to_string();
@@ -1391,7 +1431,6 @@ impl Session {
             e.return_path = txn.sender.clone();
             e.recipients = rcpts_in.iter().map(|r| r.addr.clone()).collect();
             e.recipient_count = Some(e.recipients.len() as i64);
-            e.directionality = "Incoming".into();
             track::log(&self.state).record(&e);
         }
         let delivered = async {
@@ -1409,15 +1448,15 @@ impl Session {
             Ok(()) => {
                 let mid = mime::header_value(&data, "message-id").unwrap_or_else(|| "<unknown>".into());
                 let secs = started.elapsed().as_secs_f64();
-                let kb = data.len() as f64 / 1024.0;
+                let kb = received as f64 / 1024.0;
                 let rate = if secs > 0.0 { kb / secs } else { kb };
-                let id = internal;
+                let id = ids.internal;
                 self.say(
                     250,
                     &format!(
                         "2.6.0 {mid} [InternalId={id}, Hostname={}] {} bytes in {secs:.3}, {rate:.3} KB/sec Queued mail for delivery",
                         self.fqdn(),
-                        data.len()
+                        received
                     ),
                 );
             }

@@ -355,6 +355,16 @@ impl Session {
     }
 
     async fn run(mut self) -> io::Result<()> {
+        let r = self.run_session().await;
+        // The session's mailbox logon is released when the connection ends (`MapiLogon.OnRelease` ->
+        // `UpdateLastLogoffTime`).
+        if let Some(a) = self.account {
+            let _ = self.state.store.record_logoff(a).await;
+        }
+        r
+    }
+
+    async fn run_session(&mut self) -> io::Result<()> {
         if self.plain_port && self.state.tls.is_none() {
             self.conn.line("-ERR Connection is closed. 13");
             return self.conn.flush().await;
@@ -697,9 +707,9 @@ impl Session {
         };
         let creds = Credentials { username: login.user, password };
         let mailbox = login.mailbox.or(authzid);
-        let result = match ex_auth::authenticate_as(&self.state.store, &creds, self.state.default_domain(), ex_auth::Via::new(ex_auth::AppProtocol::Pop, Some(self.peer.ip()))).await {
+        let result = match ex_auth::authenticate_as(&self.state.store, &creds, self.state.default_domain().as_deref(), ex_auth::Via::new(ex_auth::AppProtocol::Pop, Some(self.peer.ip()))).await {
             Ok(user) => match &mailbox {
-                Some(m) => ex_auth::open_delegate(&self.dir, &self.state.store, &user, m, self.state.default_domain())
+                Some(m) => ex_auth::open_delegate(&self.dir, &self.state.store, &user, m, self.state.default_domain().as_deref())
                     .await
                     .map(|target| (user, target)),
                 None => Ok((user.clone(), user)),
@@ -745,6 +755,9 @@ impl Session {
                 self.slot.authenticated();
                 // The logon runs the store's quota check, which may leave the quota message in the Inbox.
                 let _ = self.state.store.send_quota_report(acct.id).await;
+                // The session is a mailbox logon of ClientType Pop: `MapiLogon.UpdateLastLogonTime`; the logoff time
+                // is written when the session ends.
+                let _ = self.state.store.record_logon(acct.id).await;
                 let loaded = async {
                     let inbox = self.state.store.folder_by_role(acct.id, FolderRole::Inbox).await?;
                     // Messages with MIME, by ImapId (UID).

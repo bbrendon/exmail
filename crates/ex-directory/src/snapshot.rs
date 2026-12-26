@@ -21,6 +21,8 @@ pub struct AccountInfo {
     pub source: Source,
     /// The AD object of the mailbox (`distinguishedName`), when it comes from AD.
     pub ad_dn: Option<String>,
+    /// The AD `objectGUID` of the mailbox (16 bytes as hex), when it comes from AD.
+    pub ad_guid: Option<String>,
     pub aliases: Vec<String>,
     pub attrs: BTreeMap<String, String>,
     /// The mailbox has no password (shared, room, equipment).
@@ -84,7 +86,7 @@ pub struct Expansion {
 }
 
 /// What an SMTP address is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Target {
     Account(i64),
     Group(i64),
@@ -122,6 +124,11 @@ pub struct Snapshot {
     pub(crate) booking: HashMap<i64, BookingPolicy>,
     pub(crate) booking_acls: HashMap<(i64, BookingList), Vec<Trustee>>,
     pub(crate) public_account: Option<i64>,
+    pub(crate) pctx: crate::objprops::PropContext,
+    /// Group ids by member (`memberOf`), built on first use.
+    pub(crate) member_of: OnceLock<HashMap<Target, Vec<i64>>>,
+    /// Reports by manager (`directReports`), built on first use.
+    pub(crate) reports: OnceLock<HashMap<Target, Vec<Target>>>,
 }
 
 /// Is the DN `dn` the DN `base` or below it? RDNs compare case-insensitively, spaces around `,` and `=` are ignored.
@@ -200,6 +207,7 @@ impl Snapshot {
                     hidden: p.hidden,
                     source: p.source,
                     ad_dn: p.ad_dn.clone(),
+                    ad_guid: p.ad_guid.clone(),
                     aliases: Vec::new(),
                     attrs: d
                         .attrs
@@ -366,6 +374,9 @@ impl Snapshot {
             booking: d.booking,
             booking_acls,
             public_account: d.public_account,
+            pctx: Default::default(),
+            member_of: OnceLock::new(),
+            reports: OnceLock::new(),
         }
     }
 
@@ -590,7 +601,8 @@ impl Snapshot {
         match trustee {
             Trustee::Account(a) => a == account_id,
             Trustee::Group(g) => self.is_member(account_id, g),
-            Trustee::Default | Trustee::Anonymous => false,
+            // an owner without a mailbox covers no account
+            Trustee::Contact(_) | Trustee::Default | Trustee::Anonymous => false,
         }
     }
 
@@ -691,7 +703,8 @@ impl Snapshot {
                     alias: attrs.get(attrs::ALIAS).cloned().unwrap_or_else(|| {
                         c.address.split('@').next().unwrap_or(&c.address).to_owned()
                     }),
-                    primary: None,
+                    // lab (`Get-Recipient` of a mail contact and a mail user): `PrimarySmtpAddress` is the external address
+                    primary: Some(c.address.clone()),
                     // `EmailAddresses`: the external address first, then the other proxy addresses.
                     addresses: std::iter::once(c.address.clone()).chain(contact_aliases(&attrs)).collect(),
                     hidden: c.hidden,
@@ -775,6 +788,7 @@ impl Subject for RecipientView<'_> {
                     .get(&id)
                     .map(|g| vec![Val::Bool(g.group.internal_only)])
                     .unwrap_or_default(),
+                Target::Account(_) => vec![Val::Bool(f.attrs.get(ex_store::attrs::REQUIRE_SENDER_AUTH).is_some_and(|v| v == "true"))],
                 _ => Vec::new(),
             },
             "RecipientType" => vec![Val::text(recipient_type::recipient_type_of(f.details))],
@@ -819,8 +833,65 @@ impl Subject for RecipientView<'_> {
                         })
                     })
                     .unwrap_or_default(),
+                // A mail user's `userPrincipalName` (`New-MailUser -UserPrincipalName`).
+                Target::Contact(_) if prop == "UserPrincipalName" => f.attrs.get("user_principal_name").map(|u| text(u)).unwrap_or_default(),
                 _ => Vec::new(),
             },
+            "Guid" => vec![Val::text(self.snap.object_guid(self.target).to_string())],
+            "ExchangeGuid" => vec![Val::text(self.snap.exchange_guid(self.target).to_string())],
+            "ArchiveGuid" => vec![Val::text(self.snap.archive_guid(self.target).to_string())],
+            "EmailAddressPolicyEnabled" => vec![Val::Bool(Snapshot::email_address_policy_enabled(&f))],
+            "UMEnabled" => vec![Val::Bool(false)],
+            "IsInactiveMailbox" => match self.target {
+                Target::Account(_) => vec![Val::Bool(false)],
+                _ => Vec::new(),
+            },
+            "DistinguishedName" | "Id" => self
+                .snap
+                .distinguished_name(self.target)
+                .map(|d| vec![Val::text(crate::objprops::normalize_dn(&d))])
+                .unwrap_or_default(),
+            "Database" => match self.snap.database(self.target) {
+                Some(_) => vec![Val::text(crate::objprops::normalize_dn(&self.snap.database_dn()))],
+                None => Vec::new(),
+            },
+            "Members" => match self.target {
+                Target::Group(id) => self
+                    .snap
+                    .member_dns(id)
+                    .iter()
+                    .map(|d| Val::text(crate::objprops::normalize_dn(d)))
+                    .collect(),
+                _ => Vec::new(),
+            },
+            "ManagedBy" => match self.target {
+                Target::Group(id) => self
+                    .snap
+                    .group_owners(id)
+                    .iter()
+                    .filter_map(|t| match t {
+                        Trustee::Account(a) => self.snap.distinguished_name(Target::Account(*a)),
+                        Trustee::Group(g) => self.snap.distinguished_name(Target::Group(*g)),
+                        Trustee::Contact(c) => self.snap.distinguished_name(Target::Contact(*c)),
+                        _ => None,
+                    })
+                    .map(|d| Val::text(crate::objprops::normalize_dn(&d)))
+                    .collect(),
+                _ => Vec::new(),
+            },
+            "MemberOfGroup" => self
+                .snap
+                .member_of_dns(self.target)
+                .iter()
+                .map(|d| Val::text(crate::objprops::normalize_dn(d)))
+                .collect(),
+            "DirectReports" => self
+                .snap
+                .direct_reports(self.target)
+                .into_iter()
+                .filter_map(|r| self.snap.distinguished_name(r))
+                .map(|d| Val::text(crate::objprops::normalize_dn(&d)))
+                .collect(),
             "ResourceMetaData" => match f.details {
                 "RoomMailbox" => vec![Val::text("ResourceType:Room")],
                 "EquipmentMailbox" => vec![Val::text("ResourceType:Equipment")],

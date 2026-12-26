@@ -212,6 +212,9 @@ impl EasDb {
             "ALTER TABLE device ADD COLUMN access_reason TEXT",
             "ALTER TABLE device ADD COLUMN access_rule TEXT",
             "ALTER TABLE device ADD COLUMN info_received INTEGER NOT NULL DEFAULT 0",
+            // GlobalInfo.LastPolicyXMLHash (a stable hash of the document the device was last given) and DevicePolicyApplied.
+            "ALTER TABLE device ADD COLUMN last_policy_hash INTEGER",
+            "ALTER TABLE device ADD COLUMN policy_applied TEXT",
         ] {
             let _ = sqlx::query(sql).execute(&pool).await;
         }
@@ -283,6 +286,9 @@ pub struct DeviceRow {
     pub policy_key_needed: i64,
     /// The key acknowledged in Provision phase two (0 = never provisioned: `LastPolicyTime` unset).
     pub policy_key: i64,
+    pub last_policy_time: Option<String>,
+    pub last_policy_hash: Option<i64>,
+    pub policy_applied: Option<String>,
     pub hier_key: i64,
     pub hier_modseq: i64,
     pub hier_prev_key: Option<i64>,
@@ -424,6 +430,42 @@ impl EasDb {
     }
 }
 
+impl EasDb {
+    /// Deletes the state of devices whose mailbox is gone: the account no longer exists, or the account with that id
+    /// is younger than the device (ids were reused before they were retired). Returns how many devices went.
+    // The partnerships and sync state of a mailbox go with it (they live on the user object and in the
+    // mailbox), so a new mailbox starts with none.
+    pub async fn forget_removed_mailboxes(&self, store: &ex_store::Store) -> anyhow::Result<usize> {
+        let devices: Vec<(i64, String, String)> = sqlx::query_as("SELECT account_id, device_id, first_seen FROM device").fetch_all(&self.pool).await?;
+        let mut made = HashMap::new();
+        let mut gone = 0;
+        for (account_id, device_id, first_seen) in devices {
+            let created = match made.get(&account_id) {
+                Some(c) => *c,
+                None => {
+                    let c = store.account_created_at(account_id).await?;
+                    made.insert(account_id, c);
+                    c
+                }
+            };
+            let stale = match created {
+                None => true,
+                Some(c) => DateTime::parse_from_rfc3339(&first_seen).is_ok_and(|f| f < c),
+            };
+            if !stale {
+                continue;
+            }
+            let mut tx = self.begin_write().await?;
+            for table in ["device", "folder_map", "collection", "item_map", "sent_mail", "mailbox_log"] {
+                sqlx::query(sqlx::AssertSqlSafe(format!("DELETE FROM {table} WHERE account_id = ? AND device_id = ?"))).bind(account_id).bind(&device_id).execute(&mut *tx).await?;
+            }
+            tx.commit().await?;
+            gone += 1;
+        }
+        Ok(gone)
+    }
+}
+
 impl Dev {
     pub(crate) fn pool(&self) -> &SqlitePool {
         &self.db.pool
@@ -462,7 +504,7 @@ impl Dev {
 
     pub async fn device(&self) -> Result<DeviceRow> {
         sqlx::query_as(
-            "SELECT policy_key_waiting, policy_key_needed, policy_key, hier_key, hier_modseq, hier_prev_key, \
+            "SELECT policy_key_waiting, policy_key_needed, policy_key, last_policy_time, last_policy_hash, policy_applied, hier_key, hier_modseq, hier_prev_key, \
              hier_prev_modseq, ping_hbi, ping_folders, last_sync_request FROM device \
              WHERE account_id = ? AND device_id = ?",
         )
@@ -496,11 +538,13 @@ impl Dev {
         Ok(())
     }
 
-    /// `DetectPolicyChange`: the two keys of the default policy, handed out once per device.
-    pub async fn set_policy_keys(&self, waiting: i64, needed: i64) -> Result<()> {
-        sqlx::query("UPDATE device SET policy_key_waiting = ?, policy_key_needed = ? WHERE account_id = ? AND device_id = ?")
-            .bind(waiting)
-            .bind(needed)
+    /// The keys, the hash and the policy `DetectPolicyChange` settled on.
+    pub async fn save_policy_state(&self, r: &DeviceRow) -> Result<()> {
+        sqlx::query("UPDATE device SET policy_key_waiting = ?, policy_key_needed = ?, last_policy_hash = ?, policy_applied = ? WHERE account_id = ? AND device_id = ?")
+            .bind(r.policy_key_waiting)
+            .bind(r.policy_key_needed)
+            .bind(r.last_policy_hash)
+            .bind(&r.policy_applied)
             .bind(self.account_id)
             .bind(&self.device_id)
             .execute(self.pool())

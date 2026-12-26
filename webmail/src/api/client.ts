@@ -12,6 +12,9 @@ export const API_BASE = '/mail/api/v1';
 /** Most pages followed for one collection (a server bug must not loop the client forever). */
 const MAX_PAGES = 50;
 
+/** The error code of a mailbox whose web access an administrator turned off. */
+export const WEB_ACCESS_DISABLED = 'ErrorWebAccessDisabled';
+
 export class ApiError extends Error {
   readonly status: number;
   readonly code: string;
@@ -31,6 +34,8 @@ export interface ApiClientOptions {
   mailbox?: string | null;
   /** Called when the session ended (any 401 but a failed sign-in). */
   onUnauthenticated?: () => void;
+  /** Called when web access is turned off for the signed-in user or the mailbox asked for, with the server's words. */
+  onWebAccessDisabled?: (message: string) => void;
 }
 
 interface RequestOptions {
@@ -46,11 +51,13 @@ export class ApiClient {
   private csrf: string | null = null;
   private readonly fetchImpl: typeof fetch;
   private readonly onUnauthenticated?: () => void;
+  private readonly onWebAccessDisabled?: (message: string) => void;
   private readonly mailbox: string | null;
 
   constructor(options: ApiClientOptions = {}) {
     this.fetchImpl = options.fetch ?? ((input, init) => globalThis.fetch(input, init));
     this.onUnauthenticated = options.onUnauthenticated;
+    this.onWebAccessDisabled = options.onWebAccessDisabled;
     this.mailbox = options.mailbox ?? null;
   }
 
@@ -198,7 +205,12 @@ export class ApiClient {
       this.csrf = null;
       this.onUnauthenticated?.();
     }
-    if (!resp.ok) throw await toError(resp);
+    if (!resp.ok) {
+      const error = await toError(resp);
+      // A refused sign-in is shown by the sign-in page itself.
+      if (error.code === WEB_ACCESS_DISABLED && !options.signIn) this.onWebAccessDisabled?.(error.message);
+      throw error;
+    }
     if (resp.status === 204 || method === 'HEAD') return undefined as T;
     const text = await resp.text();
     return (text ? JSON.parse(text) : undefined) as T;

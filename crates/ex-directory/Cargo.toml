@@ -7,16 +7,20 @@ publish.workspace = true
 description = "Directory resolution on top of ex-store: groups, permissions, recipient resolution, booking standing, plus the Exchange Management Shell commands of `exmail`"
 
 [dependencies]
+ammonia = "4"
+percent-encoding = "2.3.2"
 base64 = "0.23.1"
 bytes = "1.12.2"
 chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
 ex-core = { version = "0.1.0", path = "../ex-core" }
 ex-cal = { version = "0.1.0", path = "../ex-cal" }
 ex-pim = { version = "0.1.0", path = "../ex-pim" }
+ex-rules = { version = "0.1.0", path = "../ex-rules" }
 ex-store = { version = "0.1.0", path = "../ex-store" }
 http-body-util = "0.1.5"
 hyper = { version = "1.13.0", features = ["client", "http1"] }
 hyper-util = { version = "0.1.21", features = ["tokio"] }
+mail-builder = "2.0.1"
 quick-xml = "0.42.0"
 rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 rustls-native-certs = "0.8.5"
@@ -27,8 +31,10 @@ thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync", "time", "net"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs", "tls12"] }
 tracing = "0.1.44"
-uuid = { version = "1.29.3", features = ["v4"] }
+uuid = { version = "1.29.3", features = ["v4", "v5"] }
+unicode-normalization = "0.1.26"
 regex = "1.13.1"
+url = "2.5.9"
 
 [dev-dependencies]
 tempfile = "3.27.0"

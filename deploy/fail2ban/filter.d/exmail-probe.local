@@ -1,0 +1,29 @@
+# Fail2Ban filter: scanners and exploit probes in exmail's HTTP access log ([logging] http_access, on by default;
+# journal lines "INFO exmail::access: request client=IP https=.. method=.. path=.. query=.. host=.. ua=.. ... status=..").
+#
+# client= is the first field, written by exmail before anything the client sends, and every regex anchors on it:
+# a client can only ever get its own address reported. Requests counted:
+#   - Host header is a bare IP address: real clients use the server's names (exmail.<domain>, autodiscover.<domain>);
+#     internal monitoring comes from private addresses, which the jail ignores
+#   - ASP.NET cookieless-session paths /(X(..)), /(S(..)), ... (IIS code-injection exploits)
+#   - path traversal (../ or %2e%2e)
+#   - ProxyShell-style autodiscover.json?@... (Exchange SSRF exploit)
+#   - files no Exchange server has: *.aspx/.php/.jsp/.cgi at the site root, .env, .git, wp-*, phpMyAdmin, cgi-bin,
+#     actuator, vendor/phpunit, HNAP1, boaform
+# No {n,m} in the regexes: fail2ban reads braces as its own tags.
+
+[Definition]
+_pre = ^\s*(?:\S+\s+)?(?:\S+\s+)?(?:\S+\s+)?INFO\s+exmail::access: request client=<ADDR> https=\S+ method=\S+
+
+failregex = %(_pre)s path=\S* query=\S* host=\[?\d+\.\d+\.\d+\.\d+\]?(?::\d+)?\s
+            %(_pre)s path=\S* query=\S* host=\[[0-9a-fA-F:]+\](?::\d+)?\s
+            %(_pre)s path=/\((?:X|S|A|F)\(
+            %(_pre)s path=\S*(?:\.\./|%%2[eE]%%2[eE])
+            %(_pre)s (?i:path=/autodiscover/autodiscover\.json\S* query=[^\s]*@)
+            %(_pre)s (?i:path=/[^/\s]+\.(?:aspx|php|jsp|cgi)\s)
+            %(_pre)s (?i:path=\S*/(?:\.env|\.git/|wp-admin|wp-login|wp-content|xmlrpc\.php|phpmyadmin|cgi-bin/|actuator|vendor/phpunit|HNAP1|boaform))
+
+ignoreregex =
+
+[Init]
+journalmatch = _SYSTEMD_UNIT=exmail.service

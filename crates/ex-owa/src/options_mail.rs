@@ -103,13 +103,6 @@ pub(crate) async fn set_message(r: &Req, acct: &Account, req: &Value) -> Answer 
     }
 }
 
-pub(crate) async fn save(state: &AppState, acct: &Account, key: &str, v: Map<String, Value>) -> Answer {
-    match state.store.set_config(acct.id, key, Some(&Value::Object(v))).await {
-        Ok(()) => Answer::Json(success(SET_VERSION, json!({}))),
-        Err(_) => Answer::Json(failure(SET_VERSION, 0, "Unexpected error.", false)),
-    }
-}
-
 // ---------------------------------------------------------------------------------------------------------------- calendar
 
 fn calendar_defaults() -> Value {
@@ -279,6 +272,8 @@ pub(crate) async fn set_junk(r: &Req, acct: &Account, req: &Value) -> Answer {
         return Answer::Fault("OwaSerializationException", "Cannot deserialize object of type SetMailboxJunkEmailConfigurationRequest");
     };
     let mut c = stored(&r.state, acct, JUNK_KEY).await;
+    let read = c.clone();
+    let mut given = Vec::new();
     for (k, label, max) in [("BlockedSendersAndDomains", "Blocked Senders", MAX_BLOCKED), ("TrustedSendersAndDomains", "Safe Senders", MAX_TRUSTED), ("TrustedRecipientsAndDomains", "Safe Recipients", MAX_TRUSTED)] {
         if k == "TrustedRecipientsAndDomains" {
             continue;
@@ -300,7 +295,9 @@ pub(crate) async fn set_junk(r: &Req, acct: &Account, req: &Value) -> Answer {
         }
         if k == "TrustedSendersAndDomains" {
             c.insert("TrustedRecipientsAndDomains".into(), json!(out));
+            given.push("TrustedRecipientsAndDomains");
         }
+        given.push(k);
         c.insert(k.into(), json!(out));
     }
     for k in ["ContactsTrusted", "Enabled", "TrustedListsOnly"] {
@@ -308,7 +305,10 @@ pub(crate) async fn set_junk(r: &Req, acct: &Account, req: &Value) -> Answer {
             c.insert(k.into(), json!(b));
         }
     }
-    save(&r.state, acct, JUNK_KEY, c).await
+    match r.state.store.save_junk_config(acct.id, JUNK_KEY, read, c, &given).await {
+        Ok(()) => Answer::Json(success(SET_VERSION, json!({}))),
+        Err(_) => Answer::Json(failure(SET_VERSION, 0, "Unexpected error.", false)),
+    }
 }
 
 /// `AddTrustedSender`: adds the sender of a message to the safe senders list; true when it was added or was there already.
@@ -334,8 +334,9 @@ pub(crate) async fn add_trusted_sender(r: &Req, acct: &Account, req: &Value) -> 
     if list.len() >= MAX_TRUSTED {
         return Answer::Json(json!(false));
     }
+    let read = c.clone();
     list.push(sender);
     // Only the senders list is touched (`TrustedSenderEmailCollection`).
     c.insert("TrustedSendersAndDomains".into(), json!(list));
-    Answer::Json(json!(r.state.store.set_config(acct.id, JUNK_KEY, Some(&Value::Object(c))).await.is_ok()))
+    Answer::Json(json!(r.state.store.save_junk_config(acct.id, JUNK_KEY, read, c, &[]).await.is_ok()))
 }

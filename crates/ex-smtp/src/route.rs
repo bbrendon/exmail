@@ -26,6 +26,18 @@ pub(crate) fn refusal(reason: FailureReason) -> (&'static str, &'static str) {
         ),
         FailureReason::GroupRejectedSender => ("5.7.121", "RESOLVER.RST.NotAuthorizedRejectMessageFromForGroup; explicit RejectMessageFrom of sender for this group"),
         FailureReason::GroupRejectedSenderGroup => ("5.7.122", "RESOLVER.RST.NotAuthorizedRejectMessagesFromDLMembers; sender is member of rejected group(s)"),
+        FailureReason::MailboxRequiresAuthentication => (
+            "5.7.134",
+            "RESOLVER.RST.SenderNotAuthenticatedForMailbox; authentication required; Delivery restriction check failed because the sender was not authenticated when sending to this mailbox",
+        ),
+        FailureReason::MailboxRestricted => (
+            "5.7.129",
+            "RESOLVER.RST.RestrictedToRecipientsPermission; not authorized to send to recipient because the sender isn't on the recipient's list of senders to accept mail from",
+        ),
+        FailureReason::MailboxRejectedSender => (
+            "5.7.130",
+            "RESOLVER.RST.NotAuthorizedRejectMessageFromForMailbox; not authorized to send to this mailbox because the mailbox is set up to reject mail from certain senders",
+        ),
         FailureReason::ForwardingLoop => ("5.4.6", "RESOLVER.FWD.Loop; there is a forwarding loop configured in the directory"),
         FailureReason::ForwardingTargetNotFound => ("5.2.14", "RESOLVER.FWD.NotFound; misconfigured forwarding address"),
         FailureReason::PublicFolderDenied => (
@@ -37,6 +49,10 @@ pub(crate) fn refusal(reason: FailureReason) -> (&'static str, &'static str) {
 
 /// The reply for an address of an accepted domain that matches nothing (`LocalRecipientAddressUnknown`).
 pub(crate) const NOT_FOUND: (&str, &str) = ("5.1.10", "RESOLVER.ADR.RecipientNotFound; Recipient not found by SMTP address lookup");
+
+/// A mailbox refuses a message with several From addresses and no Sender (`SmtpResponse.MultipleP2FromDenied`; the
+/// lab takes it at submission and fails it at mailbox delivery).
+pub(crate) const MULTIPLE_FROM: &str = "550 5.1.20 SMTP; Multiple From addresses are not allowed without a Sender address";
 
 /// Delivery to a mailbox over its ProhibitSendReceiveQuota.
 pub(crate) const MAILBOX_FULL: (&str, &str) = (
@@ -52,6 +68,9 @@ pub(crate) fn friendly(diagnostic: &str) -> Option<&'static str> {
         Some("Your message couldn't be delivered because delivery to this group is restricted to authenticated senders. If the problem continues, please contact your email admin.")
     } else if d.starts_with("RESOLVER.RST.RestrictedToGroupPermission") {
         Some("Your message couldn't be delivered because you don't have permission to send to this distribution list. Ask the owner of the distribution list to grant you permission and then try again.")
+    } else if diagnostic == MULTIPLE_FROM {
+        // The NDR of the lab; `{server}` is this server's name.
+        Some("Your message was rejected by the recipient email system. Please check the recipient's email address and try resending your message, or contact the recipient directly. The following organization rejected your message: {server}.")
     } else if d.starts_with("mailbox full;") {
         Some("The recipient's mailbox is full and can't accept messages now. Please try resending your message later, or contact the recipient directly.")
     } else {
@@ -82,12 +101,13 @@ impl Denied {
 /// An authenticated client (no `AcceptAnySender`
 /// permission, as on the Client Frontend connector) may use an address of an accepted domain only when it is
 /// its own or it holds SendAs on that mailbox (directly or through a group). Anything else is refused.
-fn sender_ok(snap: &Snapshot, domains: &[String], user: i64, address: &str) -> bool {
+fn sender_ok(snap: &Snapshot, domains: &ex_store::accepted_domains::DomainSet, user: i64, address: &str) -> bool {
     if !valid_address(address) {
         return false;
     }
     let domain = address.rsplit_once('@').map_or("", |(_, d)| d);
-    if !domains.iter().any(|d| d.eq_ignore_ascii_case(domain)) {
+    // The sender address must be one of an accepted domain (`AcceptedDomainMap.CheckAccepted`).
+    if !domains.is_accepted(domain) {
         return false;
     }
     matches!(snap.send_permission(user, address), SendPermission::Own | SendPermission::SendAs)
@@ -138,7 +158,7 @@ fn on_behalf_ok(snap: &Snapshot, raw: &[u8]) -> Result<(), Denied> {
 /// when it differs from P1. `Denied::reply` is the answer to DATA.
 /// (`VerifyMultipleP2From` is behind a feature flag that is off in the lab: a message with two From addresses and
 /// no Sender is accepted there, so it is here.)
-pub(crate) fn verify_client(snap: &Snapshot, domains: &[String], user: i64, p1: &str, raw: &[u8]) -> Result<(), Denied> {
+pub(crate) fn verify_client(snap: &Snapshot, domains: &ex_store::accepted_domains::DomainSet, user: i64, p1: &str, raw: &[u8]) -> Result<(), Denied> {
     on_behalf_ok(snap, raw)?;
     if !p1.is_empty() && !sender_ok(snap, domains, user, p1) {
         return Err(Denied::SendAs);

@@ -525,8 +525,9 @@ pub fn to_props_with(class: &str, subject: &str, props: &Value, named: &NamedMap
             put(Some(0x1000), body_value(&t.body));
             put(Some(0x1013), html_value(&t.body));
             put(Some(0x1016), native_value(&t.body));
-            put(named_id(named, &nd::LID_TASK_START_DATE), t.start.map(time));
-            put(named_id(named, &nd::LID_TASK_DUE_DATE), t.due.map(time));
+            let local = |k: &str, utc: Option<DateTime<Utc>>| t.extra.get(k).and_then(serde_json::Value::as_str).and_then(|v| v.parse::<DateTime<Utc>>().ok()).filter(|_| utc.is_some()).or(utc);
+            put(named_id(named, &nd::LID_TASK_START_DATE), local("local_start_date", t.start).map(time));
+            put(named_id(named, &nd::LID_TASK_DUE_DATE), local("local_due_date", t.due).map(time));
             put(named_id(named, &nd::LID_COMMON_START), t.start.map(time));
             put(named_id(named, &nd::LID_COMMON_END), t.due.map(time));
             put(named_id(named, &nd::LID_TASK_COMPLETE), Some(PropValue::Bool(t.complete)));
@@ -1090,9 +1091,11 @@ pub fn apply(class: &str, subject: &str, props: &Value, set: &PropMap, deleted: 
             }
             if let Some(v) = take(named_id(named, &nd::LID_TASK_START_DATE)) {
                 t.start = v.as_ref().and_then(time_of);
+                t.extra.remove("local_start_date");
             }
             if let Some(v) = take(named_id(named, &nd::LID_TASK_DUE_DATE)) {
                 t.due = v.as_ref().and_then(time_of);
+                t.extra.remove("local_due_date");
             }
             let status = take(named_id(named, &nd::LID_TASK_STATUS));
             let complete = take(named_id(named, &nd::LID_TASK_COMPLETE));

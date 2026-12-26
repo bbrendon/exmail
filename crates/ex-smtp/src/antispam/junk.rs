@@ -163,7 +163,7 @@ pub async fn load(state: &AppState, account_id: i64) -> Lists {
         }
     }
     let own_addresses = state.store.addresses(account_id).await.unwrap_or_default();
-    Lists { config, contacts, own_addresses, accepted_domains: state.config.domains.clone() }
+    Lists { config, contacts, own_addresses, accepted_domains: state.accepted_domains().names() }
 }
 
 /// The SCL a delivered message carries, as the store driver reads it (`X-MS-Exchange-Organization-SCL`, -1..9).

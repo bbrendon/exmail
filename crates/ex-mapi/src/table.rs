@@ -1193,7 +1193,12 @@ impl TableObj {
         for col in columns {
             let col = col.without_mvi();
             let v = row_value(env, &mut self.rows[idx], col).await;
+            let message_view = matches!(self.source, Source::Contents { .. });
             out.push(match v {
+                Some(v) if message_view => match pv::message_table_value(col, v) {
+                    Ok(v) => Cell::Value(v),
+                    Err(code) => Cell::Error(code),
+                },
                 Some(v) => Cell::Value(pv::truncate_table_value(v)),
                 None => Cell::Error(ec::NOT_FOUND),
             });

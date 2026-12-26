@@ -142,7 +142,7 @@ async fn parse_member(state: &AppState, account: &Account, v: &Value) -> Result<
         return Ok(Member { name: display_of(&c), email, routing_type: "SMTP".into(), mailbox_type: "Contact".into(), contact_item: Some(item.id) });
     }
     let (email, name) = event::parse_email_address(v).ok_or_else(|| bad("ErrorInvalidMailbox", "A member needs a valid e-mail address."))?;
-    let internal = email.rsplit_once('@').is_some_and(|(_, d)| state.config.domains.iter().any(|x| x.eq_ignore_ascii_case(d)));
+    let internal = email.rsplit_once('@').is_some_and(|(_, d)| state.accepted_domains().is_internal(d));
     Ok(Member { name: if name.is_empty() { email.clone() } else { name }, email, routing_type: "SMTP".into(), mailbox_type: if internal { "Mailbox" } else { "OneOff" }.into(), contact_item: None })
 }
 

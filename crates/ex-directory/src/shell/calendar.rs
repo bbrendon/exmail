@@ -50,7 +50,8 @@ fn ranged(b: &Bound, param: &str, lo: i64, hi: i64) -> Result<Option<i32>, Error
 pub(crate) async fn set_calendar_processing(ctx: &mut Ctx<'_>, b: Bound) -> Result<Out, Error> {
     let snap = ctx.snapshot().await?;
     let id = mailbox_of(ctx, &snap, b.str("Identity").unwrap_or_default())?;
-    let mut p = policy_of(ctx, &snap, id).await?;
+    let read = policy_of(ctx, &snap, id).await?;
+    let mut p = ex_store::Loaded::new(read.clone(), &read);
     if let Some(a) = b.str("AutomateProcessing") {
         p.automate_processing = match a {
             "AutoAccept" => Processing::AutoAccept,
@@ -124,20 +125,24 @@ pub(crate) async fn set_calendar_processing(ctx: &mut Ctx<'_>, b: Bound) -> Resu
                 .into_iter()
                 .filter_map(target_of)
                 .collect();
+            let read = trustees_of(&current);
             lists.push((
                 list,
                 apply_targets(&snap, ctx, current, m, Scope::Principal)?,
+                read,
+                super::common::is_replaced(&b, param),
             ));
         }
     }
-    ctx.store.set_booking_policy(id, &p).await?;
-    for (list, wanted) in lists {
+    ctx.store.save_booking_policy(id, &p).await?;
+    for (list, wanted, read, replaced) in lists {
         let have = ctx.store.booking_trustees(id, list).await?;
         let wanted = trustees_of(&wanted);
-        for t in have.iter().filter(|t| !wanted.contains(t)) {
+        // With `@{..}` only what this command took away is removed; what another one added meanwhile stays.
+        for t in have.iter().filter(|t| !wanted.contains(t) && (replaced || read.contains(t))) {
             ctx.store.remove_booking_trustee(id, list, *t).await?;
         }
-        for t in wanted.iter().filter(|t| !have.contains(t)) {
+        for t in wanted.iter().filter(|t| !have.contains(t) && (replaced || !read.contains(t))) {
             ctx.store.add_booking_trustee(id, list, *t).await?;
         }
     }
@@ -436,6 +441,7 @@ pub(crate) async fn set_junk(ctx: &mut Ctx<'_>, b: Bound) -> Result<Out, Error> 
     let snap = ctx.snapshot().await?;
     let id = mailbox_of(ctx, &snap, b.str("Identity").unwrap_or_default())?;
     let mut v = junk_config(ctx, id).await?;
+    let read = v.as_object().cloned().unwrap_or_default();
     let all_of = |a: &crate::snapshot::AccountInfo| {
         std::iter::once(a.address.clone())
             .chain(a.aliases.iter().cloned())
@@ -470,7 +476,7 @@ pub(crate) async fn set_junk(ctx: &mut Ctx<'_>, b: Bound) -> Result<Out, Error> 
                 true,
                 &own,
                 &in_org,
-                &ctx.env.domains,
+                &ctx.accepted_names(),
                 JUNK_MAX_BLOCKED,
             )
             .map_err(|e| prop_error("BlockedSendersAndDomains", &e))?,
@@ -483,7 +489,7 @@ pub(crate) async fn set_junk(ctx: &mut Ctx<'_>, b: Bound) -> Result<Out, Error> 
             false,
             &own,
             &in_org,
-            &ctx.env.domains,
+            &ctx.accepted_names(),
             JUNK_MAX_TRUSTED,
         )
         .map_err(|e| prop_error("TrustedSendersAndDomains", &e))?,
@@ -499,7 +505,16 @@ pub(crate) async fn set_junk(ctx: &mut Ctx<'_>, b: Bound) -> Result<Out, Error> 
     }
     v["TrustedSendersAndDomains"] = json!(trusted);
     v["TrustedRecipientsAndDomains"] = json!(trusted);
-    ctx.store.set_config(id, JUNK_KEY, Some(&v)).await?;
+    // `-P a,b` replaces a list, `@{..}` changes what is stored now.
+    let mut replaced = Vec::new();
+    if super::common::is_replaced(&b, "BlockedSendersAndDomains") {
+        replaced.push("BlockedSendersAndDomains");
+    }
+    if super::common::is_replaced(&b, "TrustedSendersAndDomains") {
+        replaced.extend(["TrustedSendersAndDomains", "TrustedRecipientsAndDomains"]);
+    }
+    let after = v.as_object().cloned().unwrap_or_default();
+    ctx.store.save_junk_config(id, JUNK_KEY, read, after, &replaced).await?;
     Ok(Out::none())
 }
 

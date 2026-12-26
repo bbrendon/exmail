@@ -415,7 +415,7 @@ pub async fn populate(
 /// Test helper: forgets every stored conversation id, as a store migrated from before the column has them.
 pub async fn clear_conversation_ids(store: &Store) -> Result<()> {
     sqlx::query("UPDATE item SET conv_id = NULL")
-        .execute(store.pool())
+        .execute(store.writer())
         .await?;
     Ok(())
 }

@@ -59,6 +59,8 @@ pub struct DelegateSettings {
 
 #[derive(Debug, Clone, Default)]
 struct DelegateList {
+    /// The stored object as it was read.
+    read: serde_json::Map<String, Value>,
     /// Meeting request delivery (`DeliverMeetingRequestsType`); Exchange's default rule is ForwardAndDelete.
     rule: String,
     /// Delegate account id -> settings, in the order they were added.
@@ -87,13 +89,18 @@ async fn load_list(ctx: &Ctx) -> R<DelegateList> {
                 .collect()
         })
         .unwrap_or_default();
-    Ok(DelegateList { rule, users })
+    let mut read = v.as_object().cloned().unwrap_or_default();
+    // A list that was never written has the default rule; writing it back unchanged is no change.
+    read.entry("rule").or_insert_with(|| json!(rule));
+    Ok(DelegateList { read, rule, users })
 }
 
 async fn save_list(ctx: &Ctx, l: &DelegateList) -> R<()> {
     let users: Vec<Value> = l.users.iter().map(|(id, s)| json!({"id": id, "view_private": s.view_private, "copies": s.copies})).collect();
     let v = json!({"rule": l.rule, "users": users});
-    ctx.store().set_config(ctx.aid(), "delegates", Some(&v)).await?;
+    const LIST: ex_store::Shape = ex_store::Shape::Record(&[("users", ex_store::Shape::Objects { id: "id", name: None, item: &ex_store::Shape::Record(&[]) })]);
+    let after = v.as_object().cloned().unwrap_or_default();
+    ctx.store().save_config_object(ctx.aid(), "delegates", l.read.clone(), after, LIST, &[]).await?;
     Ok(())
 }
 

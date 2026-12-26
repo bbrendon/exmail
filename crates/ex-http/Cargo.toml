@@ -21,8 +21,10 @@ thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["io-util", "time", "rt", "macros"] }
 tokio-rustls = "0.26.6"
 tracing = "0.1.44"
+x509-parser = "0.18"
 uuid = { version = "1.29.3", features = ["v4"] }
 
 [dev-dependencies]
 tempfile = "3"
+rcgen = "0.14.11"
 tokio = { version = "1.54.1", features = ["test-util"] }

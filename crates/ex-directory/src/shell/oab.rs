@@ -179,9 +179,7 @@ pub(crate) async fn get_oab(ctx: &mut Ctx<'_>, b: Bound) -> Result<Out, Error> {
     // The OAB of an
     // Exchange 2013 or later organization has no server, so the filter matches nothing (lab capture).
     if let Some(server) = b.str("Server") {
-        let host = ctx.env.hostname.as_str();
-        let short = host.split('.').next().unwrap_or(host);
-        if !server.eq_ignore_ascii_case(host) && !server.eq_ignore_ascii_case(short) {
+        if !super::server::matches_server(ctx, server) {
             return Err(Error::new(format!(
                 "Exchange server \"{server}\" was not found. Please make sure you typed the name correctly."
             )));

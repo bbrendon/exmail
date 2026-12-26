@@ -48,8 +48,8 @@ const READ_RECEIPT_REQUESTED: u32 = 0x0029_000B;
 // ---------------------------------------------------------------------------------------------- limits
 
 struct Limits {
-    /// Largest message (raw MIME) that may be sent: `min(receive connector MaxMessageSize, TransportConfig
-    /// .MaxSendSize)`, the bound `ex_smtp::submit` checks.
+    /// Largest message (raw MIME) that may be sent: `min(receive connector MaxMessageSize, the submitter's
+    /// MaxSendSize, else TransportConfig.MaxSendSize)`, the bound `ex_smtp::submit` checks.
     message: usize,
     /// Recipients of one message (`TransportConfig.MaxRecipientEnvelopeLimit`, 500 by default).
     recipients: usize,
@@ -63,9 +63,11 @@ impl Limits {
     }
 }
 
-async fn limits(state: &AppState) -> Limits {
+async fn limits(state: &AppState, actor: &Account) -> Limits {
     let cfg = ex_directory::transport::config::load(&state.store).await.unwrap_or_default();
-    let send = cfg.max_send_size.map_or(usize::MAX, |n| usize::try_from(n).unwrap_or(usize::MAX));
+    // A directory that cannot be read leaves the organization's: `ex_smtp::submit` judges the message again.
+    let own = ex_http::directory(state).snapshot().await.ok().and_then(|s| s.mailbox_limits(actor.id).max_send);
+    let send = own.or(cfg.max_send_size).map_or(usize::MAX, |n| usize::try_from(n).unwrap_or(usize::MAX));
     Limits {
         message: ex_smtp::Limits::default().max_message_size.min(send),
         recipients: cfg.max_recipient_envelope_limit.map_or(MAX_RECIPIENTS_UNLIMITED, |n| (n as usize).min(MAX_RECIPIENTS_UNLIMITED)),
@@ -759,8 +761,8 @@ async fn load_draft(state: &AppState, account: &Account, id: &str) -> Result<(It
 // ---------------------------------------------------------------------------------------------- handlers
 
 /// `POST /me/messages`: a new draft in Drafts; 201 with the message.
-pub async fn create(state: &AppState, account: &Account, body: Body) -> Response {
-    let limits = limits(state).await;
+pub async fn create(state: &AppState, actor: &Account, account: &Account, body: Body) -> Response {
+    let limits = limits(state, actor).await;
     let o = tri!(read_json(body, limits.request()).await);
     let f = tri!(fields(&o, &limits, true));
     let deferred = f.deferred;
@@ -778,8 +780,8 @@ pub async fn create(state: &AppState, account: &Account, body: Body) -> Response
 
 /// `PATCH /me/messages/{id}`: `isRead` / `flag` of any message; `subject`, `body`, the recipients and `importance`
 /// of a draft only (Graph: a sent or received message keeps them).
-pub async fn patch(state: &AppState, account: &Account, id: &str, body: Body) -> Response {
-    let limits = limits(state).await;
+pub async fn patch(state: &AppState, actor: &Account, account: &Account, id: &str, body: Body) -> Response {
+    let limits = limits(state, actor).await;
     let o = tri!(read_json(body, limits.request()).await);
     if !COMPOSE_FIELDS.iter().any(|k| o.contains_key(*k)) {
         if o.contains_key("attachments") {
@@ -813,8 +815,8 @@ pub async fn patch(state: &AppState, account: &Account, id: &str, body: Body) ->
 }
 
 /// `POST /me/messages/{id}/attachments`: a file attachment added to a draft; 201 with the attachment.
-pub async fn add_attachment(state: &AppState, account: &Account, id: &str, body: Body) -> Response {
-    let limits = limits(state).await;
+pub async fn add_attachment(state: &AppState, actor: &Account, account: &Account, id: &str, body: Body) -> Response {
+    let limits = limits(state, actor).await;
     let o = tri!(read_json(body, limits.request()).await);
     let att = tri!(file_attachment(&o, &limits));
     let (item, mut d) = tri!(load_draft(state, account, id).await);
@@ -967,14 +969,14 @@ fn push_unique(into: &mut Vec<Addr>, p: &Addr, skip: &str) {
 /// original's attachments; a reply carries the images of the quoted body.
 ///
 /// The quoted `Sent:` line is in the zone of `Prefer: outlook.timezone="<IANA or Windows name>"` (UTC without one).
-pub async fn create_answer(state: &AppState, account: &Account, id: &str, which: &str, headers: &axum::http::HeaderMap, body: Body) -> Response {
+pub async fn create_answer(state: &AppState, actor: &Account, account: &Account, id: &str, which: &str, headers: &axum::http::HeaderMap, body: Body) -> Response {
     let zone = crate::event::prefer_zone(headers).zone;
     let kind = match which {
         "createReply" => Kind::Reply,
         "createReplyAll" => Kind::ReplyAll,
         _ => Kind::Forward,
     };
-    let limits = limits(state).await;
+    let limits = limits(state, actor).await;
     let o = tri!(read_json(body, limits.request()).await);
     let comment = match o.get("comment") {
         None | Some(Value::Null) => String::new(),
@@ -1079,6 +1081,8 @@ async fn submit(state: &AppState, actor: &Account, account: &Account, raw: &[u8]
         let requested = |h: &str| messages::header_value(&sent, h).is_some_and(|v| !v.trim().is_empty());
         let marks = Draft { delivery_receipt: requested("Return-Receipt-To"), read_receipt: requested("Disposition-Notification-To"), ..Default::default() };
         mark_originated(state, account, copy.id, &marks).await;
+    } else if let Err(e) = state.store.keep_sent_without_copy(account.id, &sent).await {
+        tracing::warn!(error = %e, "web mail: a sent message of a held mailbox was not kept");
     }
     Ok(())
 }
@@ -1094,7 +1098,7 @@ fn save_to_sent(o: &Map<String, Value>) -> Result<bool, Response> {
 /// `POST /me/messages/{id}/send`: sends a draft; 202. The draft is consumed: its sent copy goes to Sent Items, and
 /// the message it answers is marked replied to / forwarded.
 pub async fn send(state: &AppState, actor: &Account, account: &Account, id: &str, body: Body) -> Response {
-    let limits = limits(state).await;
+    let limits = limits(state, actor).await;
     let o = tri!(read_json(body, 16 << 10).await);
     let save = tri!(save_to_sent(&o));
     let (item, mut d) = tri!(load_draft(state, account, id).await);
@@ -1123,7 +1127,8 @@ pub async fn send(state: &AppState, actor: &Account, account: &Account, id: &str
     }
     tri!(submit(state, actor, account, &raw, save).await);
     mark_answered_by(state, account, &item).await;
-    if let Err(e) = state.store.purge_item(account.id, item.id).await {
+    // `submit` kept what was sent (the copy, or in Purges under a hold): the draft is not a second one.
+    if let Err(e) = state.store.destroy_item(account.id, item.id).await {
         tracing::warn!(error = %e, "web mail: a sent draft could not be removed");
     }
     accepted()
@@ -1143,7 +1148,7 @@ async fn mark_answered_by(state: &AppState, account: &Account, item: &Item) {
 /// `POST /me/sendMail` with `message` (the fields of a new message, attachments included) and `saveToSentItems`
 /// (default true): sends without a draft; 202.
 pub async fn send_mail(state: &AppState, actor: &Account, account: &Account, body: Body) -> Response {
-    let limits = limits(state).await;
+    let limits = limits(state, actor).await;
     let o = tri!(read_json(body, limits.request()).await);
     let save = tri!(save_to_sent(&o));
     let Some(Value::Object(m)) = o.get("message") else { return bad("ErrorInvalidPropertyValue", "message is required.") };

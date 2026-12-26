@@ -14,10 +14,6 @@ pub(crate) fn enabled(state: &AppState) -> bool {
     state.config.owa.client_dir.is_some()
 }
 
-pub(crate) fn owa_url(host: &str) -> String {
-    format!("https://{host}/owa/")
-}
-
 /// One end user option link (the `Ecp*UrlFragment` and `Internal/ExternalEcp*Url` settings).
 pub(crate) struct Fragment {
     /// `Ecp...UrlFragment` setting name.

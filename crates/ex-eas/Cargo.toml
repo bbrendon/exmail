@@ -34,6 +34,10 @@ ex-ews = { version = "0.1.0", path = "../ex-ews" }
 x509-parser = { version = "0.18", features = ["verify"] }
 
 [dev-dependencies]
+ex-autodiscover = { path = "../ex-autodiscover" }
+ex-mapi = { path = "../ex-mapi" }
+ex-owa = { path = "../ex-owa" }
+ex-ecp = { path = "../ex-ecp" }
 http-body-util = "0.1.5"
 rcgen = "0.14.11"
 tempfile = "3.27.0"

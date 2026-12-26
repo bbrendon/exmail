@@ -3,6 +3,7 @@
 
 pub mod authlog;
 pub mod backend_cookie;
+pub mod clientcert;
 pub mod iis;
 pub mod ntlm;
 pub mod oauth;
@@ -28,9 +29,18 @@ pub struct AppState {
 }
 
 impl AppState {
-    /// The domain used to complete bare or `DOMAIN\user` logins.
-    pub fn default_domain(&self) -> Option<&str> {
-        self.config.domains.first().map(String::as_str)
+    /// The accepted domains every component of mail flow reads (`AcceptedDomainTable`): the cached set; for a store
+    /// nobody seeded yet (tests, the first moments of a process) the `domains` of the config file.
+    pub fn accepted_domains(&self) -> std::sync::Arc<ex_store::accepted_domains::DomainSet> {
+        self.store
+            .accepted_domains_cached()
+            .unwrap_or_else(|| std::sync::Arc::new(ex_store::accepted_domains::DomainSet::from_names(&self.config.domains)))
+    }
+
+    /// The domain used to complete bare or `DOMAIN\user` logins: the default accepted domain
+    /// (`AcceptedDomainTable.DefaultDomainName`).
+    pub fn default_domain(&self) -> Option<String> {
+        self.accepted_domains().default_name().map(str::to_owned)
     }
 
     /// Authenticates the request from its `Authorization` header: Basic, or NTLM / Negotiate (the handshake is
@@ -54,7 +64,15 @@ impl AppState {
             // identity for the life of the connection).
             if let Some(id) = ntlm::connection_account() {
                 return match self.store.account(id).await {
-                    Ok(a) => Ok((a, true)),
+                    // Disabled or gone in AD since the handshake: the connection's identity no longer signs in.
+                    Ok(a) => match self.store.account_sign_in_refused(a.id).await {
+                        Ok(false) => Ok((a, true)),
+                        Ok(true) => Err(self.challenge()),
+                        Err(e) => {
+                            tracing::error!(error = %e, "store error during authentication");
+                            Err(StatusCode::INTERNAL_SERVER_ERROR.into_response())
+                        }
+                    },
                     Err(ex_store::Error::NotFound) => Err(self.challenge()),
                     Err(e) => {
                         tracing::error!(error = %e, "store error during authentication");
@@ -78,7 +96,7 @@ impl AppState {
             };
         }
         let creds = Credentials::from_basic_header(value).map_err(|_| self.challenge())?;
-        match ex_auth::authenticate_as(&self.store, &creds, self.default_domain(), ex_auth::Via { protocol: ntlm::current_protocol().and_then(app_protocol), ip: proxy::current_client() }).await {
+        match ex_auth::authenticate_as(&self.store, &creds, self.default_domain().as_deref(), ex_auth::Via { protocol: ntlm::current_protocol().and_then(app_protocol), ip: proxy::current_client() }).await {
             Ok(a) => Ok((a, true)),
             Err(AuthError::Store(e)) => {
                 tracing::error!(error = %e, "store error during authentication");
@@ -144,7 +162,7 @@ fn app_protocol(p: ex_core::Protocol) -> Option<ex_auth::AppProtocol> {
         P::ActiveSync => A::ActiveSync,
         P::Ews => A::Ews,
         P::MapiEmsmdb | P::MapiNspi | P::Oab | P::RpcHttp => A::Mapi,
-        P::Owa => A::Owa,
+        P::Owa | P::Ecp => A::Owa,
     })
 }
 

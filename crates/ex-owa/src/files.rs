@@ -37,6 +37,15 @@ fn content_type(ext: &str) -> Option<&'static str> {
     })
 }
 
+/// The downloads of the S/MIME control, typed only under `smime/`.
+fn smime_type(ext: &str) -> Option<&'static str> {
+    match ext {
+        "msi" | "appxbundle" => Some("application/octet-stream"),
+        "crx" => Some("application/x-chrome-extension"),
+        _ => None,
+    }
+}
+
 /// Maps `/owa/<rel>` to a file below `base`; `None` for anything that could leave the directory.
 fn resolve(base: &Path, rel: &str) -> Option<PathBuf> {
     let mut p = base.to_path_buf();
@@ -55,15 +64,17 @@ pub async fn serve(r: &Req, anonymous_only: bool) -> Response {
     let Some(dir) = r.state.config.owa.client_dir.clone() else { return StatusCode::NOT_FOUND.into_response() };
     // The router only sends `/owa/...` here (any case); the first five bytes are that prefix.
     let Some(rel) = r.lpath.starts_with("/owa/").then(|| r.path.get(5..)).flatten() else { return StatusCode::NOT_FOUND.into_response() };
-    if anonymous_only && !r.lpath.starts_with("/owa/auth/") {
+    let smime = r.lpath.starts_with("/owa/smime/");
+    if anonymous_only && !r.lpath.starts_with("/owa/auth/") && !smime {
         return StatusCode::NOT_FOUND.into_response();
     }
     let rel = rel.to_owned();
     let ext = rel.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
-    let Some(ct) = content_type(&ext) else { return StatusCode::NOT_FOUND.into_response() };
+    let Some(ct) = content_type(&ext).or_else(|| smime.then(|| smime_type(&ext)).flatten()) else { return StatusCode::NOT_FOUND.into_response() };
     let versioned = r.lpath.starts_with("/owa/prem/");
     // The static files of the front end pages (`/owa/auth/<version>/...`) are served by IIS itself.
-    let auth = r.lpath.starts_with("/owa/auth/");
+    // Lab: `/owa/smime/...` has the same headers.
+    let auth = r.lpath.starts_with("/owa/auth/") || smime;
     let head = r.method == Method::HEAD;
     let res = tokio::task::spawn_blocking(move || {
         let path = resolve(&dir, &rel)?;
@@ -104,16 +115,16 @@ pub async fn serve(r: &Req, anonymous_only: bool) -> Response {
     if let Ok(v) = HeaderValue::from_str(&tag) {
         h.insert(header::ETAG, v);
     }
-    // Versioned build folders never change; everything else is revalidated.
+    // Versioned build folders never change. The other files of the vdir are cached for 30 days.
     // Lab: `/owa/auth/<version>/...` answers `public,max-age=2592000`.
     h.insert(
         header::CACHE_CONTROL,
-        HeaderValue::from_static(if auth {
+        HeaderValue::from_static(if auth && !smime {
             "public,max-age=2592000"
         } else if versioned {
             "public, max-age=31536000"
         } else {
-            "private, max-age=0"
+            "public, max-age=2592000"
         }),
     );
     resp

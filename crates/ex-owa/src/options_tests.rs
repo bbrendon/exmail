@@ -626,10 +626,10 @@ async fn language_change_sets_the_culture_cookies() {
     }
 }
 
-/// `GetAccountInformationCommand`: `Statistics.StorageLimitStatus` is the mailbox's status (`NullStorageLimitStatus` -1 while
-/// it is below its limits), with the database quotas, the mailbox's own quotas and `TotalItemSize` next to it.
+/// `GetAccountInformationCommand`: `Statistics.StorageLimitStatus` is `NullStorageLimitStatus` (-1) whatever the quotas are (the store
+/// never sets `PidTagStorageLimitInformation`), with the database quotas, the mailbox's own quotas and `TotalItemSize` next to it.
 #[tokio::test]
-async fn my_account_storage_status_follows_the_quotas() {
+async fn my_account_storage_status_is_always_null_and_the_quotas_are_reported() {
     use ex_store::{Flags, FolderRole, Limit, Source};
     let e = env().await;
     let (cookies, canary) = login(&e).await;
@@ -666,14 +666,14 @@ async fn my_account_storage_status_follows_the_quotas() {
     d.issue_warning = Limit::bytes(size - 1);
     store.set_database_defaults(&d).await.unwrap();
     let a = info().await;
-    assert_eq!(a["Statistics"]["StorageLimitStatus"], 2, "IssueWarning");
+    assert_eq!(a["Statistics"]["StorageLimitStatus"], -1, "over the warning quota: still null");
     assert_eq!(a["Statistics"]["DatabaseIssueWarningQuota"], limited(size - 1));
     d.prohibit_send = Limit::bytes(size - 1);
     store.set_database_defaults(&d).await.unwrap();
-    assert_eq!(info().await["Statistics"]["StorageLimitStatus"], 4, "ProhibitSend");
+    assert_eq!(info().await["Statistics"]["StorageLimitStatus"], -1, "ProhibitSend: null");
     d.prohibit_send_receive = Limit::bytes(size - 1);
     store.set_database_defaults(&d).await.unwrap();
-    assert_eq!(info().await["Statistics"]["StorageLimitStatus"], 16, "ProhibitSendReceive: MailboxDisabled");
+    assert_eq!(info().await["Statistics"]["StorageLimitStatus"], -1, "ProhibitSendReceive: null");
     // Unlimited database quotas: never a status.
     d.issue_warning = Limit::UNLIMITED;
     d.prohibit_send = Limit::UNLIMITED;
@@ -693,12 +693,12 @@ async fn my_account_storage_status_follows_the_quotas() {
     set("quota.prohibit_send", "unlimited".into()).await;
     set("quota.prohibit_send_receive", "unlimited".into()).await;
     let a = info().await;
-    assert_eq!(a["Statistics"]["StorageLimitStatus"], 2);
+    assert_eq!(a["Statistics"]["StorageLimitStatus"], -1);
     assert_eq!(a["Mailbox"], json!({"IssueWarningQuota": limited(size - 1), "ProhibitSendQuota": unlimited, "ProhibitSendReceiveQuota": unlimited, "UseDatabaseQuotaDefaults": false}));
     set("quota.prohibit_send", (size - 1).to_string()).await;
-    assert_eq!(info().await["Statistics"]["StorageLimitStatus"], 4);
+    assert_eq!(info().await["Statistics"]["StorageLimitStatus"], -1);
     set("quota.prohibit_send_receive", (size - 1).to_string()).await;
-    assert_eq!(info().await["Statistics"]["StorageLimitStatus"], 16);
+    assert_eq!(info().await["Statistics"]["StorageLimitStatus"], -1);
     set("quota.prohibit_send_receive", size.to_string()).await;
     set("quota.prohibit_send", size.to_string()).await;
     set("quota.issue_warning", size.to_string()).await;
@@ -967,4 +967,26 @@ async fn saving_the_reminder_keeps_the_other_entries_of_the_calendar_configurati
     assert_eq!(get("OtherSetting"), Some(json!({"type": "Boolean", "values": ["true"]})));
     assert_eq!(get("Colors"), Some(json!({"type": "StringArray", "values": ["red", "blue"]})));
     assert_eq!(get("Stamp"), Some(json!({"type": "Integer64", "values": ["1234567890123"]})));
+}
+
+#[tokio::test]
+async fn archive_shows_in_the_session_settings_and_folder_service() {
+    let e = env().await;
+    let (cookies, canary) = login(&e).await;
+    let s = |cfg: &Value| (cfg["SessionSettings"]["HasArchive"].clone(), cfg["SessionSettings"]["ArchiveDisplayName"].clone());
+    let cfg = service(&e, &cookies, &canary, "GetOwaUserConfiguration", &json!({})).await.json();
+    assert_eq!(s(&cfg), (json!(false), json!("")));
+    let alice = e.state.store.account_by_address("alice@example.test").await.unwrap().unwrap();
+    e.state.store.enable_archive(alice.id, None, "Online Archive - alice").await.unwrap();
+    let cfg = service(&e, &cookies, &canary, "GetOwaUserConfiguration", &json!({})).await.json();
+    assert_eq!(s(&cfg), (json!(true), json!("Online Archive - alice")));
+    // The client then asks for archivemsgfolderroot (EWS GetFolder behind service.svc).
+    let body = json!({"__type": "GetFolderJsonRequest:#Exchange", "Header": hdr(), "Body": {"__type": "GetFolderRequest:#Exchange",
+        "FolderShape": {"__type": "FolderResponseShape:#Exchange", "BaseShape": "IdOnly"},
+        "FolderIds": [{"__type": "DistinguishedFolderId:#Exchange", "Id": "archivemsgfolderroot"}]}});
+    let v = service(&e, &cookies, &canary, "GetFolder", &body).await.json();
+    assert_eq!(v["Body"]["ResponseMessages"]["Items"][0]["ResponseClass"], "Success", "{v}");
+    e.state.store.disable_archive(alice.id).await.unwrap();
+    let cfg = service(&e, &cookies, &canary, "GetOwaUserConfiguration", &json!({})).await.json();
+    assert_eq!(s(&cfg), (json!(false), json!("")));
 }

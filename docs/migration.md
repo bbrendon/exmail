@@ -475,3 +475,12 @@ read-only query. The sync state lives in the tool's state directory, not on the 
 - Exchange 2007 and older are not supported (no impersonation by address or no `SyncFolderItems` shape used here).
 - Mailboxes with several hundred thousand items work, but the first pass is bounded by the server's EWS throttling:
   expect roughly 20-60 items/s on a lab-sized server. The tool never holds a whole mailbox in memory.
+
+## Migrated In-Place Archives and exmail's own archive
+
+`exmail-migrate` copies a 2016 In-Place Archive into the folder "Online Archive" of the main mailbox. exmail also has real
+archive mailboxes (`Enable-Mailbox <mailbox> -Archive`, see docs/admin.md). The two do not interact: enabling an archive does
+not move the "Online Archive" folder, and exmail never moves migrated data by itself. To use the real archive for that data,
+enable the archive and drag the "Online Archive" folder into "Online Archive - <name>" in Outlook (or OWA), then delete the
+empty folder. Note that the Managed Folder Assistant moves items older than the default archive tag's age (2 years in
+`Default MRM Policy`) out of the primary mailbox, including out of the "Online Archive" folder.

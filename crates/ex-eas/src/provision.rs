@@ -1,10 +1,7 @@
-//! Provision (two-phase policy handshake with a permissive policy) and Settings.
-//!
-//! Exchange ships a default mobile mailbox policy (`AllowNonProvisionableDevices` is true), so a device that
-//! never provisions is served; one that sends `X-MS-PolicyKey` must have completed the handshake below
-//! (see the policy check in `lib.rs`). The policy handed out requires nothing.
+//! Provision (the two-phase policy handshake with the mailbox's mobile device mailbox policy, see `policy.rs`) and Settings.
 
-use crate::{Ctx, Fail, Reply, Res, db::DeviceInfo, random_nonzero, status_only, take_root};
+use crate::{Ctx, Fail, Reply, Res, db::DeviceInfo, status_only, take_root};
+use axum::http::StatusCode;
 use ex_pim::{Audience, Oof, OofState};
 use ex_wbxml::{
     Element,
@@ -12,71 +9,6 @@ use ex_wbxml::{
 };
 
 const POLICY_TYPE: &str = "MS-EAS-Provisioning-WBXML";
-
-/// `eas-provisioningdoc` with the values of Exchange's default policy and nothing enforced
-/// (analysis/11 5.3). Checked against the lab's `Get-MobileDeviceMailboxPolicy` (every Allow*/Require* flag,
-/// AttachmentsEnabled, history, truncation and S/MIME defaults agree). Live capture: the unlimited
-/// values (MinDevicePasswordLength, MaxDevicePasswordFailedAttempts, ...) are empty elements.
-fn provisioning_doc(version: u16) -> Element {
-    let flag = |t, v: i32| Element::text(t, v);
-    let unlimited = Element::new;
-    let mut d = Element::new(p::EAS_PROVISIONINGDOC)
-        .with(flag(p::DEVICE_PASSWORD_ENABLED, 0))
-        .with(flag(p::ALPHANUMERIC_DEVICE_PASSWORD_REQUIRED, 0))
-        .with(flag(p::PASSWORD_RECOVERY_ENABLED, 0))
-        .with(flag(p::REQUIRE_STORAGE_CARD_ENCRYPTION, 0))
-        .with(flag(p::ATTACHMENTS_ENABLED, 1))
-        .with(unlimited(p::MIN_DEVICE_PASSWORD_LENGTH))
-        .with(unlimited(p::MAX_INACTIVITY_TIME_DEVICE_LOCK))
-        .with(unlimited(p::MAX_DEVICE_PASSWORD_FAILED_ATTEMPTS))
-        .with(unlimited(p::MAX_ATTACHMENT_SIZE))
-        .with(flag(p::ALLOW_SIMPLE_DEVICE_PASSWORD, 1))
-        .with(unlimited(p::DEVICE_PASSWORD_EXPIRATION))
-        .with(flag(p::DEVICE_PASSWORD_HISTORY, 0));
-    if version >= 121 {
-        for (t, v) in [
-            (p::ALLOW_STORAGE_CARD, 1),
-            (p::ALLOW_CAMERA, 1),
-            (p::REQUIRE_DEVICE_ENCRYPTION, 0),
-            (p::ALLOW_UNSIGNED_APPLICATIONS, 1),
-            (p::ALLOW_UNSIGNED_INSTALLATION_PACKAGES, 1),
-            (p::MIN_DEVICE_PASSWORD_COMPLEX_CHARACTERS, 1),
-            (p::ALLOW_WI_FI, 1),
-            (p::ALLOW_TEXT_MESSAGING, 1),
-            (p::ALLOW_POPIMAP_EMAIL, 1),
-            (p::ALLOW_BLUETOOTH, 2),
-            (p::ALLOW_IR_DA, 1),
-            (p::REQUIRE_MANUAL_SYNC_WHEN_ROAMING, 0),
-            (p::ALLOW_DESKTOP_SYNC, 1),
-        ] {
-            d.push(flag(t, v));
-        }
-        // Live: the default policy sends 0 (all) for the age filters, an empty element for the numeric limits.
-        d.push(flag(p::MAX_CALENDAR_AGE_FILTER, 0));
-        d.push(flag(p::ALLOW_HTML_EMAIL, 1));
-        d.push(flag(p::MAX_EMAIL_AGE_FILTER, 0));
-        d.push(flag(p::MAX_EMAIL_BODY_TRUNCATION_SIZE, -1));
-        d.push(flag(p::MAX_EMAIL_HTML_BODY_TRUNCATION_SIZE, -1));
-        for (t, v) in [
-            (p::REQUIRE_SIGNED_SMIME_MESSAGES, 0),
-            (p::REQUIRE_ENCRYPTED_SMIME_MESSAGES, 0),
-            (p::REQUIRE_SIGNED_SMIME_ALGORITHM, 0),
-            (p::REQUIRE_ENCRYPTION_SMIME_ALGORITHM, 0),
-            (p::ALLOW_SMIME_ENCRYPTION_ALGORITHM_NEGOTIATION, 2),
-            (p::ALLOW_SMIME_SOFT_CERTS, 1),
-            (p::ALLOW_BROWSER, 1),
-            (p::ALLOW_CONSUMER_EMAIL, 1),
-            (p::ALLOW_REMOTE_DESKTOP, 1),
-            (p::ALLOW_INTERNET_SHARING, 1),
-        ] {
-            d.push(flag(t, v));
-        }
-        // Both lists, empty for the default policy.
-        d.push(Element::new(p::UNAPPROVED_IN_ROM_APPLICATION_LIST));
-        d.push(Element::new(p::APPROVED_APPLICATION_LIST));
-    }
-    d
-}
 
 fn device_info_from(set: &Element) -> DeviceInfo {
     let t = |tag| set.text_of(tag).map(str::to_owned);
@@ -114,14 +46,11 @@ pub async fn provision(ctx: &Ctx, body: Option<Element>) -> Res {
         return protocol_error();
     }
     let _guard = ctx.db.lock(ctx.aid(), &ctx.dev.device_id).await;
-    // The first time a device meets the (never changing) default policy
-    // it is given the key it must acknowledge and the key it will hold afterwards.
     let mut dev = ctx.dev.device().await?;
-    if dev.policy_key_needed == 0 {
-        let (waiting, needed) = (i64::from(random_nonzero()), i64::from(random_nonzero()));
-        ctx.dev.set_policy_keys(waiting, needed).await?;
-        dev.policy_key_waiting = waiting;
-        dev.policy_key_needed = needed;
+    let pol_data = crate::policy::effective(&ctx.state, ctx.aid()).await?;
+    if !crate::policy::detect_change(&ctx.dev, &mut dev, pol_data.as_ref(), ctx.version).await? {
+        ctx.dev.set_policy_status(1).await?;
+        return Err(Fail::new(StatusCode::FORBIDDEN, crate::policy::DEVICE_NOT_FULLY_PROVISIONABLE));
     }
 
     let policy = root.find(p::POLICIES).and_then(|ps| ps.find(p::POLICY));
@@ -180,8 +109,8 @@ pub async fn provision(ctx: &Ctx, body: Option<Element>) -> Res {
                 return protocol_error();
             }
             if i64::from(key) == dev.policy_key_waiting {
-                ctx.dev.set_policy_on_device(dev.policy_key_needed).await?;
-                ctx.dev.set_last_policy_time().await?;
+                // What the device made of the policy, and the key it
+                // holds from now on (none for "policy ignored").
                 ctx.dev.set_policy_status(match client_status {
                     1 => 2,
                     2 => 3,
@@ -189,8 +118,31 @@ pub async fn provision(ctx: &Ctx, body: Option<Element>) -> Res {
                     _ => 1,
                 })
                 .await?;
+                let mut response_key = None;
+                match &pol_data {
+                    Some(pd) => {
+                        if client_status == 4 && !pd.allow_external_device_management {
+                            return Err(Fail::new(StatusCode::FORBIDDEN, crate::policy::EXTERNALLY_MANAGED_DEVICES_NOT_ALLOWED));
+                        }
+                        if client_status == 1 || client_status == 4 || (client_status == 2 && pd.allow_non_provisionable_devices) {
+                            response_key = Some(dev.policy_key_needed);
+                            ctx.dev.set_last_policy_time().await?;
+                            ctx.dev.set_policy_on_device(dev.policy_key_needed).await?;
+                        } else if client_status == 2 {
+                            ctx.dev.set_policy_status(1).await?;
+                            return Err(Fail::new(StatusCode::FORBIDDEN, crate::policy::DEVICE_NOT_FULLY_PROVISIONABLE));
+                        }
+                    }
+                    None => {
+                        response_key = Some(0);
+                        ctx.dev.set_policy_on_device(0).await?;
+                        ctx.dev.set_last_policy_time().await?;
+                    }
+                }
                 pol.push(Element::text(p::STATUS, POLICY_SUCCESS));
-                pol.push(Element::text(p::POLICY_KEY, dev.policy_key_needed));
+                if let Some(k) = response_key {
+                    pol.push(Element::text(p::POLICY_KEY, k));
+                }
             } else {
                 pol.push(Element::text(p::STATUS, POLICY_KEY_MISMATCH));
             }
@@ -227,13 +179,23 @@ pub async fn provision(ctx: &Ctx, body: Option<Element>) -> Res {
     let mut pol = Element::new(p::POLICY).with(Element::text(p::POLICY_TYPE, ptype));
     if !ptype.eq_ignore_ascii_case(POLICY_TYPE) {
         pol.push(Element::text(p::STATUS, POLICY_UNKNOWN_TYPE));
-    } else {
-        // `PolicyKeyNeeded` is always set here, so the device gets the full policy and the key to acknowledge.
+    } else if dev.policy_key_needed != 0 {
+        // The policy of the mailbox, and the key to acknowledge.
         pol.push(Element::text(p::STATUS, POLICY_SUCCESS));
         pol.push(Element::text(p::POLICY_KEY, dev.policy_key_waiting));
-        pol.push(Element::new(p::DATA).with(provisioning_doc(ctx.version)));
+        if let Some(pd) = &pol_data {
+            pol.push(Element::new(p::DATA).with(crate::policy::build_doc(pd, ctx.version).0));
+        }
+    } else if dev.policy_key != 0 || ctx.header_policy_key.is_some_and(|k| k != 0) {
+        // No policy applies any more, but the device holds a key: it is told to drop its policy.
+        pol.push(Element::text(p::STATUS, POLICY_SUCCESS));
+        pol.push(Element::text(p::POLICY_KEY, dev.policy_key_waiting));
+        pol.push(Element::new(p::DATA).with(
+            Element::new(p::EAS_PROVISIONINGDOC).with(Element::text(p::DEVICE_PASSWORD_ENABLED, 0)),
+        ));
+    } else {
+        pol.push(Element::text(p::STATUS, POLICY_NO_POLICY));
     }
-    let _ = POLICY_NO_POLICY;
     out.push(Element::new(p::POLICIES).with(pol));
     append_wipe_if_needed(ctx, &mut out).await?;
     Ok(Reply::Xml(out))

@@ -87,15 +87,17 @@ pub fn html_text(b: &[u8], cpid: Option<i64>) -> String {
     }
 }
 
-/// Property values returned in tables are cut to 510 bytes (MS-OXCTABL 2.2.2.5.2).
+/// Property values returned in tables are cut: a string longer than 255 characters to its first 255, a binary to 510 bytes.
+/// A string8 is cut at 255 bytes (the characters of the
+/// code page are not known here).
 pub fn truncate_table_value(v: PropValue) -> PropValue {
     match v {
-        PropValue::Unicode(s) if s.encode_utf16().count() * 2 > 508 => {
-            let units: Vec<u16> = s.encode_utf16().take(254).collect();
+        PropValue::Unicode(s) if s.encode_utf16().count() > 255 => {
+            let units: Vec<u16> = s.encode_utf16().take(255).collect();
             PropValue::Unicode(String::from_utf16_lossy(&units))
         }
-        PropValue::Str8(mut b) if b.len() > 509 => {
-            b.truncate(509);
+        PropValue::Str8(mut b) if b.len() > 255 => {
+            b.truncate(255);
             PropValue::Str8(b)
         }
         PropValue::Binary(mut b) if b.len() > 510 => {
@@ -103,6 +105,28 @@ pub fn truncate_table_value(v: PropValue) -> PropValue {
             PropValue::Binary(b)
         }
         other => other,
+    }
+}
+
+/// A value of a message contents table column. Of a rule message, the
+/// provider and name strings longer than 255 characters and the extended rule condition, actions and provider data longer
+/// than 25600 bytes are the error `ecNotEnoughMemory` (a client opens the property as a stream); those three binaries are
+/// otherwise returned whole (any other binary is cut to 510 bytes). Every other value is cut as `truncate_table_value`.
+pub fn message_table_value(tag: PropTag, v: PropValue) -> Result<PropValue, u32> {
+    const EXT_ACTIONS: u16 = 0x0E99;
+    const EXT_CONDITION: u16 = 0x0E9A;
+    const RULE_PROVIDER: u16 = 0x65EB;
+    const RULE_NAME: u16 = 0x65EC;
+    const RULE_PROVIDER_DATA: u16 = 0x65EE;
+    const NOT_ENOUGH_MEMORY: u32 = 0x8007_000E;
+    match (&v, tag.id()) {
+        (PropValue::Unicode(s), RULE_PROVIDER | RULE_NAME) if s.encode_utf16().count() > 255 => Err(NOT_ENOUGH_MEMORY),
+        (PropValue::Str8(b), RULE_PROVIDER | RULE_NAME) if b.len() > 255 => Err(NOT_ENOUGH_MEMORY),
+        (PropValue::Unicode(_) | PropValue::Str8(_), RULE_PROVIDER | RULE_NAME) => Ok(v),
+        (PropValue::Binary(b), EXT_ACTIONS | EXT_CONDITION | RULE_PROVIDER_DATA) => {
+            if b.len() > 25600 { Err(NOT_ENOUGH_MEMORY) } else { Ok(v) }
+        }
+        _ => Ok(truncate_table_value(v)),
     }
 }
 
@@ -237,6 +261,17 @@ pub fn split_subject(subject: &str) -> (String, String) {
 mod tests {
     use super::*;
 
+    /// `ex_store::userconfig` writes and reads the configuration messages with its own copy of this codec (ex-store sits below
+    /// ex-mapi); the bytes must be the ones of this module.
+    #[test]
+    fn userconfig_blobs_equal_the_store_form() {
+        for v in [PropValue::Binary(vec![1, 2, 3]), PropValue::Binary(Vec::new()), PropValue::Binary(vec![9; 70_000]), PropValue::I32(7), PropValue::I32(-1)] {
+            assert_eq!(ex_store::userconfig::to_blob(0x7C07, &v), to_blob(0x7C07, &v));
+            let blobs = [to_blob(0x7C06, &v)];
+            assert_eq!(ex_store::userconfig::from_blobs(&blobs), from_blobs(&blobs));
+        }
+    }
+
     #[test]
     fn overlay_round_trip_keeps_big_values() {
         let big = PropValue::Binary(vec![7; 100_000]);
@@ -287,11 +322,21 @@ mod tests {
     }
 
     #[test]
-    fn table_values_are_cut_at_510_bytes() {
+    fn table_values_are_cut_at_255_characters_or_510_bytes() {
         let long = PropValue::Unicode("x".repeat(400));
         let PropValue::Unicode(s) = truncate_table_value(long) else { panic!() };
-        assert_eq!(s.len(), 254);
+        assert_eq!(s.len(), 255);
+        // Exactly 255 characters stay whole.
+        assert_eq!(truncate_table_value(PropValue::Unicode("y".repeat(255))), PropValue::Unicode("y".repeat(255)));
         assert_eq!(truncate_table_value(PropValue::Binary(vec![0; 600])), PropValue::Binary(vec![0; 510]));
         assert_eq!(truncate_table_value(PropValue::I32(3)), PropValue::I32(3));
+        // A rule message's condition is whole up to 25600 bytes, an error above; its name is an error above 255 characters.
+        let cond = PropTag::new(0x0E9A, pt::BINARY);
+        assert_eq!(message_table_value(cond, PropValue::Binary(vec![1; 25600])), Ok(PropValue::Binary(vec![1; 25600])));
+        assert_eq!(message_table_value(cond, PropValue::Binary(vec![1; 25601])), Err(0x8007_000E));
+        let name = PropTag::new(0x65EC, pt::UNICODE);
+        assert_eq!(message_table_value(name, PropValue::Unicode("x".repeat(256))), Err(0x8007_000E));
+        assert_eq!(message_table_value(name, PropValue::Unicode("x".repeat(255))), Ok(PropValue::Unicode("x".repeat(255))));
+        assert_eq!(message_table_value(PropTag::new(0x3701, pt::BINARY), PropValue::Binary(vec![0; 600])), Ok(PropValue::Binary(vec![0; 510])));
     }
 }

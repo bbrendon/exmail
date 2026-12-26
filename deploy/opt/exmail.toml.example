@@ -63,6 +63,11 @@ synchronous = "full"
 # external_dns_servers = ["10.0.0.53"]
 # external_dns_protocol_option = "Any"  # Any | UseUdpOnly | UseTcpOnly
 
+# HTTP access log, like IIS's W3C log: one INFO line per HTTPS request (target exmail::access) in the journal,
+# whatever RUST_LOG / `vm.sh debug` set for the diagnostic log. fail2ban's exmail-probe jail reads it (deploy/fail2ban).
+# [logging]
+# http_access = true
+
 # Exchange's anti-spam agents on port 25 (anonymous mail only; authenticated and internal mail bypasses them).
 # Not installed by default, as on Exchange before Install-AntiSpamAgents.ps1 is run. Every sub-table is the object of
 # the cmdlet named, with its defaults. Full reference: docs/antispam.md.
@@ -98,6 +103,22 @@ synchronous = "full"
 # [[antispam.content_filter.phrases]]   # Add-ContentFilterPhrase
 # phrase = "lottery winner"
 # influence = "BadWord"                 # BadWord: SCL 9; GoodWord: SCL 0
+
+# Exchange admin center (/ecp). Also not part of exmail: copy `V15/ClientAccess/ecp` from your own Exchange installation (the whole
+# folder: pages, DDI/*.xaml, App_Themes and bin/ with the control panel assemblies) and name the directory here.
+# Texts that Exchange reads from libraries outside that folder are looked up in `<client_dir>/bin` when the install layout
+# (`V15/Bin`, `V15/ClientAccess/Owa/Bin` next to the folder) is not there. Copy these files into `<client_dir>/bin`:
+# The folder's own bin/ holds Microsoft.Exchange.Management.ControlPanel.dll and
+# Microsoft.Exchange.Management.ControlPanel.OwaOptionStrings.dll. exmail warns at start about any of these that is missing.
+#   from V15/Bin:  Microsoft.Exchange.Data.Storage.dll, Microsoft.Exchange.Data.Storage.ClientStrings.dll,
+#                  Microsoft.Exchange.Core.Strings.dll, Microsoft.Exchange.MessagingPolicies.Rules.dll,
+#                  Microsoft.Exchange.Rules.Common.dll (mail flow rule details),
+#                  Microsoft.Exchange.AirSync.Common.dll, Microsoft.Exchange.Data.Directory.dll (retention tag texts)
+#   from V15/ClientAccess/Owa/Bin:  Microsoft.Exchange.Clients.Strings.dll (rich text editor tooltips of the options pages)
+# A missing file makes the pages that need its texts answer like a missing role, never with made-up text; it is looked
+# for once, so restart exmail after copying it.
+# [ecp]
+# client_dir = "/opt/exmail/ecp"
 
 # Outlook on the web (/owa). The OWA client files are not part of exmail: copy `V15/ClientAccess/Owa` from your own
 # Exchange installation to this server and name the directory here (see analysis/90-owa.md).

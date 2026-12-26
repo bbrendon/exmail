@@ -4,12 +4,14 @@
 //! (`TagProvisioner`, `MrmFaiFormatter.Serialize`), stamps the retention properties on folders
 //! (`FolderPropertySynchronizer`) and items (`ItemPropertySynchronizer`, start dates by `ItemStartDateCalculator`) and
 //! enforces the Delete actions (`ExpirationTagEnforcer`, `TagExpirationExecutor`: `DeleteAndAllowRecovery` is a soft
-//! delete into Recoverable Items, `PermanentlyDelete` a hard delete). `MoveToArchive` tags are provisioned and stamped but
-//! never executed: exmail has no archive mailboxes.
+//! delete into Recoverable Items, `PermanentlyDelete` a hard delete). The default archive tag (`MoveToArchive` on a type All
+//! tag) moves old items into the mailbox's In-Place Archive (`CollectItemsToMoveByDefault`, `LocalArchiveProcessor.MoveToArchive`);
+//! a mailbox without an archive is left alone. Personal archive tags are provisioned but not stamped on items.
 
 use chrono::{DateTime, Duration, TimeZone, Utc};
 use ex_store::mrm::{MrmConfig, RetentionProps, StoreContent, StoreTag, flags};
 use ex_store::{Folder, FolderRole, Item, Store};
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::retention::{self, ALL_CONTENT, Policy, Tag, VOICE_MAIL};
@@ -33,6 +35,8 @@ pub struct Stats {
     pub items_hard_deleted: usize,
     /// Items the pass could not process (quota, vanished).
     pub items_skipped: usize,
+    /// Items moved to the In-Place Archive.
+    pub items_archived: usize,
 }
 
 /// The tags of a mailbox's policy, resolved.
@@ -64,6 +68,17 @@ impl PolicyTags {
             return Some(t);
         }
         pick(ALL_CONTENT)
+    }
+
+    /// `ElcUserTagInformation.MinDefaultMovePeriod`: the age (days) of the default archive tag (a type All tag with an enabled
+    /// MoveToArchive setting) for all content.
+    fn default_archive_age_days(&self) -> Option<i32> {
+        self.tags
+            .iter()
+            .filter(|t| t.kind == "All" && t.retention_enabled && t.action == "MoveToArchive" && t.message_class == ALL_CONTENT)
+            .filter_map(|t| t.age_secs)
+            .map(|s| (s / 86_400).min(i64::from(i32::MAX)) as i32)
+            .min()
     }
 
     /// The tag of a system folder type (`FolderPropertySynchronizer.GetAdTagGuidForSystemFolder`).
@@ -295,19 +310,159 @@ fn store_tag(t: &Tag, prev: Option<&StoreTag>) -> StoreTag {
     }
 }
 
-/// `TagProvisioner`: the `MRM` configuration of a mailbox from its policy.
-fn build_config(policy: &Policy, tags: &[Tag], prev: Option<&MrmConfig>) -> MrmConfig {
+/// `TagProvisioner`: the `MRM` configuration of a mailbox from its policy and the personal tags its user opted in to.
+fn build_config(policy: &Policy, tags: &[Tag], prev: Option<&MrmConfig>, opted: &[OptIn]) -> MrmConfig {
     let mut cfg = prev.cloned().unwrap_or_default();
-    let mut out = Vec::new();
-    for name in &policy.links {
-        let Some(t) = tags.iter().find(|t| t.name.eq_ignore_ascii_case(name)) else { continue };
+    let mut out: Vec<StoreTag> = Vec::new();
+    let previous = |id: Uuid| prev.and_then(|c| c.tags.iter().find(|x| x.retention_id == id));
+    let linked = policy_tags(policy, tags).tags;
+    for t in &linked {
+        let t = honoured(t, opted);
         // The default archive tag is not part of the list a client shows.
-        let p = prev.and_then(|c| c.tags.iter().find(|x| x.retention_id == t.retention_uuid()));
-        out.push(store_tag(t, p));
+        let mut st = store_tag(&t, previous(t.retention_uuid()));
+        if opted.iter().any(|o| o.visible && o.is(st.retention_id)) {
+            st.is_visible = true;
+        }
+        out.push(st);
     }
-    // Tags a user opted in to that the policy does not link are no longer offered: the assistant drops them.
+    // `ADChangeDetector.UpdateStoreTags`: a personal tag the user opted in to stays, hidden once he opted out. Any other
+    // tag that the policy does not link is dropped (an `OptedInto` that some other writer put there does not count).
+    for o in opted {
+        if linked.iter().any(|t| o.is(t.retention_uuid())) {
+            continue;
+        }
+        let Some(t) = tags.iter().find(|t| o.is(t.retention_uuid()) && t.kind == "Personal") else { continue };
+        let t = honoured(t, opted);
+        let mut st = store_tag(&t, previous(t.retention_uuid()));
+        st.is_visible = o.visible;
+        st.opted_into = true;
+        out.push(st);
+    }
+    // `ADChangeDetector.UpdateStoreTags`: a personal tag that was listed and is no longer linked stays, not visible,
+    // while the tag exists (lab: GetUserRetentionPolicyTags lists it with IsVisible false).
+    for p in prev.map(|c| c.tags.as_slice()).unwrap_or_default() {
+        if p.kind != "Personal" || out.iter().any(|t| t.retention_id == p.retention_id) || opted.iter().any(|o| o.is(p.retention_id)) {
+            continue;
+        }
+        let Some(t) = tags.iter().find(|t| t.retention_uuid() == p.retention_id && t.kind == "Personal") else { continue };
+        let mut st = store_tag(&honoured(t, opted), Some(p));
+        st.is_visible = false;
+        st.opted_into = false;
+        out.push(st);
+    }
     cfg.tags = out;
     cfg
+}
+
+/// The personal tags a user opted in to (`Set-RetentionPolicyTag -Mailbox -OptionalInMailbox`), a mailbox setting that only
+/// that task writes: what some other writer put into the `MRM` configuration is not taken for a choice of the user.
+pub const OPTED_IN_KEY: &str = "retention.opted_in";
+/// Records kept for one mailbox (the hidden ones included).
+const MAX_OPTED_IN: usize = 1000;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OptIn {
+    /// The tag's `RetentionId`, hyphenated.
+    pub retention_id: String,
+    pub name: String,
+    /// `StoreTagData.IsVisible`: false once the user opted out. The items he tagged keep the tag and its setting.
+    pub visible: bool,
+    /// The tag deleted nothing when the user chose it. It then never deletes in this mailbox, whatever the administrator
+    /// does with the tag later (changes it, or removes it).
+    pub never_delete: bool,
+}
+
+impl OptIn {
+    pub fn is(&self, id: Uuid) -> bool {
+        Uuid::parse_str(&self.retention_id).is_ok_and(|x| x == id)
+    }
+}
+
+/// Whether the tag's content setting deletes.
+fn deletes(t: &Tag) -> bool {
+    t.retention_enabled && t.age_secs.is_some() && matches!(t.action.as_str(), "DeleteAndAllowRecovery" | "PermanentlyDelete")
+}
+
+/// `t` as this mailbox takes it: a tag chosen as one that deletes nothing stays so.
+fn honoured(t: &Tag, opted: &[OptIn]) -> Tag {
+    let mut t = t.clone();
+    if deletes(&t) && opted.iter().any(|o| o.never_delete && o.is(t.retention_uuid())) {
+        t.age_secs = None;
+    }
+    t
+}
+
+/// The stored records. One that cannot be read is an error, never an empty list: without its `never_delete` records mail
+/// the user asked to keep could be deleted.
+fn records(stored: Option<serde_json::Value>) -> ex_store::Result<Vec<OptIn>> {
+    Ok(stored.map(serde_json::from_value).transpose()?.unwrap_or_default())
+}
+
+/// The opted-in records of a mailbox.
+pub async fn opted_in(store: &Store, account_id: i64) -> ex_store::Result<Vec<OptIn>> {
+    records(store.get_config(account_id, OPTED_IN_KEY).await?)
+}
+
+/// `SetRetentionPolicyTag.ProcessOptionalTags`: `requested` (personal tags) is the whole list of tags the user is opted
+/// into afterwards; an earlier choice that is not in it is hidden. A tag the policy links is offered anyway and gets no
+/// record. Then writes the `MRM` configuration (`StoreRetentionPolicyTagHelper.Save`).
+pub async fn set_opted_in(store: &Store, account_id: i64, policy: &Policy, requested: &[Tag]) -> ex_store::Result<()> {
+    let all = retention::load_tags(store).await?;
+    let linked: Vec<Uuid> = policy_tags(policy, &all).tags.iter().map(Tag::retention_uuid).collect();
+    store
+        .update_config_strict(account_id, OPTED_IN_KEY, |current| {
+            let mut records = self::records(current)?;
+            // A record of a removed tag is only of use where it keeps the items from being deleted.
+            records.retain(|o| o.never_delete || all.iter().any(|t| o.is(t.retention_uuid())));
+            for o in &mut records {
+                o.visible = false;
+            }
+            for t in requested {
+                let id = t.retention_uuid();
+                if let Some(o) = records.iter_mut().find(|o| o.is(id)) {
+                    o.visible = true;
+                    o.name.clone_from(&t.name);
+                } else if !linked.contains(&id) {
+                    records.push(OptIn { retention_id: id.to_string(), name: t.name.clone(), visible: true, never_delete: !deletes(t) });
+                }
+            }
+            if records.len() > MAX_OPTED_IN {
+                return Err(ex_store::Error::Refused("Too many retention tags.".into()));
+            }
+            Ok(Some(Some(serde_json::json!(records))))
+        })
+        .await?;
+    let stored = opted_in(store, account_id).await?;
+    let prev = store.mrm_config(account_id).await?;
+    store.set_mrm_config(account_id, &build_config(policy, &all, prev.as_ref(), &stored)).await?;
+    Ok(())
+}
+
+/// The tags whose settings are enforced in a mailbox: the policy's and those its user opted in to.
+fn mailbox_tags(policy: &Policy, all: &[Tag], opted: &[OptIn]) -> PolicyTags {
+    let mut tags: Vec<Tag> = policy_tags(policy, all).tags.iter().map(|t| honoured(t, opted)).collect();
+    for o in opted {
+        let found = all.iter().find(|t| o.is(t.retention_uuid()));
+        let listed = tags.iter().any(|t| o.is(t.retention_uuid()));
+        match found {
+            Some(t) if t.kind == "Personal" => {
+                if !listed {
+                    tags.push(honoured(t, opted));
+                }
+            }
+            // Removed, or no personal tag any more: the items the user chose "never delete" for keep a tag that does
+            // nothing, instead of falling back to the folder's or the default tag.
+            _ if o.never_delete => {
+                tags.retain(|t| !o.is(t.retention_uuid()));
+                let mut t = Tag::new(&o.name);
+                t.retention_id.clone_from(&o.retention_id);
+                t.action = "DeleteAndAllowRecovery".into();
+                tags.push(t);
+            }
+            _ => {}
+        }
+    }
+    PolicyTags { tags }
 }
 
 /// The tags of a policy (the ones that exist).
@@ -385,10 +540,28 @@ pub async fn run_mailbox(store: &Store, account_id: i64, now: DateTime<Utc>) -> 
         return Ok(stats);
     };
     let all = retention::load_tags(store).await?;
-    let pt = policy_tags(&policy, &all);
+    let opted = match opted_in(store, account_id).await {
+        Ok(o) => o,
+        Err(e) => {
+            // Nothing of the mailbox is stamped or expired in this pass.
+            let mailbox = store.account(account_id).await.map(|a| a.primary_address).unwrap_or_else(|_| account_id.to_string());
+            tracing::warn!(%mailbox, "retention: the mailbox is skipped, its opted-in tags cannot be read: {e}");
+            return Err(e);
+        }
+    };
+    let mut pt = mailbox_tags(&policy, &all, &opted);
+    // `PropertySynchronizerBase.AddAdriftTagToFai` (`ItemPropertySynchronizer`, `FolderPropertySynchronizer`): a tag of
+    // the directory set on an item or folder stays in force with its own period, although the mailbox's policy does not
+    // link it (any more); it is not replaced by the default tag (lab: "1 Week", "6 Month" and "Never Delete" unlinked).
+    let adrift: Vec<Tag> = all
+        .iter()
+        .filter(|t| t.kind == "Personal" && !t.is_archive() && pt.by_id(t.retention_uuid()).is_none())
+        .cloned()
+        .collect();
+    pt.tags.extend(adrift);
     // Provision the tag list.
     let prev = store.mrm_config(account_id).await?;
-    let cfg = build_config(&policy, &all, prev.as_ref());
+    let cfg = build_config(&policy, &all, prev.as_ref(), &opted);
     stats.config_written = store.set_mrm_config(account_id, &cfg).await?;
 
     let folders = pass_folders(store, account_id).await?;
@@ -406,6 +579,11 @@ pub async fn run_mailbox(store: &Store, account_id: i64, now: DateTime<Utc>) -> 
     let day_start = day_floor(now);
     let mut soft: Vec<i64> = Vec::new();
     let mut hard: Vec<i64> = Vec::new();
+    // `ExpirationTagEnforcer`: archiving runs only when the mailbox has an archive (and is not one) and a default archive tag.
+    let archive = store.archive_of(account_id).await?;
+    let default_archive = pt.default_archive_age_days().filter(|_| archive.is_some());
+    let mut to_archive: Vec<(i64, i64)> = Vec::new();
+    let by_id: std::collections::HashMap<i64, &Folder> = ordered.iter().map(|f| (f.id, *f)).collect();
     for f in &ordered {
         let fprops = folder_props.get(&f.id).cloned().unwrap_or_default();
         let items = store.items(account_id, f.id).await?;
@@ -426,6 +604,17 @@ pub async fn run_mailbox(store: &Store, account_id: i64, now: DateTime<Utc>) -> 
                     Err(e) => return Err(e),
                 }
             }
+            let expired = new.retention_date.is_some_and(|d| d <= day_start) && new.policy_tag.is_some();
+            // `CollectItemsToMoveByDefault`: an item the retention date has not claimed, older than the default archive tag's age.
+            if let Some(days) = default_archive
+                && !expired
+                && !conflictable(&item.item_class)
+                && archivable_folder(f, &by_id)
+                && item.size < i64::from(i32::MAX)
+                && now - item.received_at > Duration::days(i64::from(days))
+            {
+                to_archive.push((item.id, f.id));
+            }
             // `ExpirationTagEnforcer.EnlistItem`: a tagged item whose retention date is today or earlier, and a tag with an
             // enabled content setting.
             let (Some(g), Some(date)) = (new.policy_tag, new.retention_date) else { continue };
@@ -441,8 +630,11 @@ pub async fn run_mailbox(store: &Store, account_id: i64, now: DateTime<Utc>) -> 
             }
         }
     }
-    // `litigation hold` keeps what a hard delete would destroy (the item goes to Recoverable Items, which the hold keeps).
-    let held = store.attrs(account_id).await?.iter().any(|a| a.name == ex_store::quota::attrs::LITIGATION_HOLD && a.value == "1");
+    if let Some(link) = archive {
+        move_to_archive(store, account_id, link.archive_id, &by_id, &to_archive, &mut stats).await?;
+    }
+    // Under a hold `purge_item` keeps what a permanent delete would destroy, in Recoverable Items\\Purges.
+    let held = store.hold(account_id).await?.any();
     for batch in soft.chunks(BATCH) {
         for id in batch {
             match store.delete_item(account_id, *id).await {
@@ -453,7 +645,7 @@ pub async fn run_mailbox(store: &Store, account_id: i64, now: DateTime<Utc>) -> 
     }
     for batch in hard.chunks(BATCH) {
         for id in batch {
-            let r = if held { store.delete_item(account_id, *id).await } else { store.purge_item(account_id, *id).await };
+            let r = store.purge_item(account_id, *id).await;
             match r {
                 Ok(()) if held => stats.items_soft_deleted += 1,
                 Ok(()) => stats.items_hard_deleted += 1,
@@ -462,6 +654,113 @@ pub async fn run_mailbox(store: &Store, account_id: i64, now: DateTime<Utc>) -> 
         }
     }
     Ok(stats)
+}
+
+/// `UserRetentionPolicyCache.typeFoldersToSkip`: no archive tag is applied to these folders, nor to anything below them.
+fn archive_skips(role: Option<FolderRole>) -> bool {
+    matches!(
+        role,
+        Some(
+            FolderRole::Drafts
+                | FolderRole::Calendar
+                | FolderRole::Tasks
+                | FolderRole::Contacts
+                | FolderRole::DeletedItems
+                | FolderRole::JunkEmail
+                | FolderRole::Outbox
+                | FolderRole::SentItems
+        )
+    )
+}
+
+/// `TagAssistantHelper.IsRetainableItem` walks up the parents: a folder below a skipped one is skipped as well.
+fn archivable_folder(f: &Folder, by_id: &std::collections::HashMap<i64, &Folder>) -> bool {
+    let mut cur = Some(f);
+    let mut hops = 0;
+    while let Some(x) = cur {
+        if archive_skips(x.role.0) {
+            return false;
+        }
+        hops += 1;
+        if hops > 256 {
+            return false;
+        }
+        cur = x.parent_id.and_then(|p| by_id.get(&p).copied());
+    }
+    true
+}
+
+/// `LocalArchiveProcessor.MoveToArchive`: the source folder's path below the IPM root is looked up in the archive's IPM root by
+/// display name (`FolderHelper.GetTargetFolder`, `LooseStringComparer`), missing folders are created as plain folders
+/// (`CreateAndUpdateFolderInArchive`), the item is copied (`CopyItems`: a new item with the same content) and then hard
+/// deleted from the source (`DeleteItemFlags.HardDelete`: no Deleted Items, no dumpster). A failed copy keeps the source.
+async fn move_to_archive(
+    store: &Store,
+    _account_id: i64,
+    archive_id: i64,
+    by_id: &std::collections::HashMap<i64, &Folder>,
+    items: &[(i64, i64)],
+    stats: &mut Stats,
+) -> ex_store::Result<()> {
+    let ipm = store.folder_by_role(archive_id, FolderRole::MsgFolderRoot).await?;
+    let mut targets: std::collections::HashMap<i64, i64> = std::collections::HashMap::new();
+    for batch in items.chunks(BATCH) {
+        for (item_id, folder_id) in batch {
+            let target = match targets.get(folder_id) {
+                Some(t) => *t,
+                None => {
+                    let t = archive_folder_for(store, archive_id, ipm.id, *folder_id, by_id).await?;
+                    targets.insert(*folder_id, t);
+                    t
+                }
+            };
+            match store.copy_item_across(_account_id, *item_id, archive_id, target).await {
+                Ok(_) => match store.destroy_item(_account_id, *item_id).await {
+                    Ok(()) => stats.items_archived += 1,
+                    Err(_) => stats.items_skipped += 1,
+                },
+                Err(_) => stats.items_skipped += 1,
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `FolderHelper.LooseStringComparer`: case, accents, symbols and kana width are ignored (here: case and symbols).
+fn loose_eq(a: &str, b: &str) -> bool {
+    let key = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect::<String>();
+    a == b || key(a) == key(b)
+}
+
+async fn archive_folder_for(
+    store: &Store,
+    archive_id: i64,
+    ipm_id: i64,
+    source: i64,
+    by_id: &std::collections::HashMap<i64, &Folder>,
+) -> ex_store::Result<i64> {
+    // The names from the folder up to (not including) the IPM root.
+    let mut path: Vec<&Folder> = Vec::new();
+    let mut cur = by_id.get(&source).copied();
+    while let Some(f) = cur {
+        if f.role.0 == Some(FolderRole::MsgFolderRoot) || f.role.0 == Some(FolderRole::Root) || path.len() > 64 {
+            break;
+        }
+        path.push(f);
+        cur = f.parent_id.and_then(|p| by_id.get(&p).copied());
+    }
+    path.reverse();
+    let mut parent = ipm_id;
+    for src in path {
+        let existing = store.folders(archive_id).await?;
+        let found = existing.iter().find(|c| c.parent_id == Some(parent) && !c.hidden && loose_eq(&c.display_name, &src.display_name));
+        parent = match found {
+            Some(c) => c.id,
+            // A created folder is a plain folder; the container class is copied from the source.
+            None => store.create_folder(archive_id, parent, &src.display_name, &src.folder_class).await?.id,
+        };
+    }
+    Ok(parent)
 }
 
 /// Marks the pass in the mailbox's attributes (the work cycle bookkeeping).
@@ -503,11 +802,11 @@ pub async fn run_due(store: &Store, now: DateTime<Utc>, force: bool) -> Vec<(i64
 /// Why a tag could not be assigned (the EWS `ErrorInvalidRetentionTag*` family of `RetentionTagPropertyBase.SetProperty`).
 #[derive(Debug)]
 pub enum AssignError {
-    /// The mailbox has no tag list, or the tag is not in it (`ErrorInvalidRetentionTagNone`).
+    /// The mailbox has no tag list (`ErrorInvalidRetentionTagNone`).
     UnknownTag,
     /// The tag is not visible to users (`ErrorInvalidRetentionTagInvisible`).
     Invisible,
-    /// An archive tag where a delete tag is meant (`ErrorInvalidRetentionTagTypeMismatch`).
+    /// The tag is not among the list's delete tags: unknown, or an archive tag (`ErrorInvalidRetentionTagTypeMismatch`).
     TypeMismatch,
     Store(ex_store::Error),
 }
@@ -522,7 +821,8 @@ impl From<ex_store::Error> for AssignError {
 /// (`MailboxSession.GetPolicyTagList`), visible, and not an archive tag.
 async fn user_tag(store: &Store, account_id: i64, id: Uuid) -> Result<StoreTag, AssignError> {
     let cfg = store.mrm_config(account_id).await?.ok_or(AssignError::UnknownTag)?;
-    let t = cfg.tags.into_iter().find(|t| t.retention_id == id).ok_or(AssignError::UnknownTag)?;
+    // A list without the tag answers as a tag of the other kind does (`GetPolicyTagList(action).TryGetValue`; lab).
+    let t = cfg.tags.into_iter().find(|t| t.retention_id == id).ok_or(AssignError::TypeMismatch)?;
     if t.is_archive {
         return Err(AssignError::TypeMismatch);
     }
@@ -530,6 +830,11 @@ async fn user_tag(store: &Store, account_id: i64, id: Uuid) -> Result<StoreTag, 
         return Err(AssignError::Invisible);
     }
     Ok(t)
+}
+
+/// Whether a user may apply the tag `id` for deletion in this mailbox (checked before a request changes anything).
+pub async fn check_delete_tag(store: &Store, account_id: i64, id: Uuid) -> Result<(), AssignError> {
+    user_tag(store, account_id, id).await.map(|_| ())
 }
 
 /// `TimeSpanForRetention` of a tag: the age of its content setting, in whole days.
@@ -554,10 +859,9 @@ pub async fn assign_item_tag(store: &Store, account_id: i64, item_id: i64, tag: 
         }
         Some(id) => {
             let t = user_tag(store, account_id, id).await?;
-            // `HasNoRetentionAction`: a tag that does nothing leaves the item as it is.
-            if t.content.is_empty() {
-                return Ok(());
-            }
+            // A tag that deletes nothing (retention disabled) is put on the item like any other, with a period of 0, which
+            // holds against the folder's and the default tag. (`SetPolicyTagForDeleteOnItem` skips `HasNoRetentionAction`
+            // only, which a compliance label of the unified policy has, not a tag of a retention policy.)
             let days = tag_days(&t);
             new.policy_tag = Some(id);
             // The start date and its default period stay when the item has them; else the received time and the tag's days.

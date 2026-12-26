@@ -35,12 +35,23 @@ impl Store {
         sqlx::query("INSERT OR IGNORE INTO dir_meta (key, value) VALUES (?, ?)")
             .bind(key)
             .bind(value)
-            .execute(self.pool())
+            .execute(self.writer())
             .await?;
         Ok(self
             .dir_meta(key)
             .await?
             .unwrap_or_else(|| value.to_owned()))
+    }
+
+    /// Unix seconds since which this server's configuration objects exist: `whenChanged` of one that nothing stamped (the
+    /// default connectors, one stored by an earlier build). The first call records it: the offline address book's creation
+    /// if there is one, else now.
+    pub async fn server_installed(&self) -> Result<i64> {
+        let first = match self.dir_meta(OAB_CREATED).await? {
+            Some(v) => v,
+            None => std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()).to_string(),
+        };
+        Ok(self.dir_meta_init("server.installed", &first).await?.parse().unwrap_or(0))
     }
 
     /// The GUID of the default offline address book (`/OAB/<guid>/`), created on first use.

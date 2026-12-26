@@ -1,6 +1,6 @@
 //! Device access control (allow / block / quarantine) and the ActiveSync mailbox log.
 //!
-//! The quarantine mail (`ABQMailState`) and the automatic blocking by request behaviour (`PerformAutoBlockCheck`) are not
+//! The quarantine mail is in `abq.rs`; the automatic blocking by request behaviour (`PerformAutoBlockCheck`) are not
 //! implemented.
 
 use crate::db::Dev;
@@ -42,7 +42,9 @@ pub(crate) async fn decide(state: &AppState, account: &Account, dev: &Dev, devic
 
 impl Dev {
     /// Stamps the state on the device when it changed.
-    pub(crate) async fn stamp_access(&self, v: &Verdict) -> Result<(), Fail> {
+    /// Returns the access state stored before (`PreviousAccessState`, `None` for a device never stamped).
+    pub(crate) async fn stamp_access(&self, v: &Verdict) -> Result<Option<String>, Fail> {
+        let previous: Option<String> = sqlx::query_scalar("SELECT access_state FROM device WHERE account_id = ? AND device_id = ?").bind(self.account_id).bind(&self.device_id).fetch_optional(self.pool()).await?.flatten();
         sqlx::query(
             "UPDATE device SET access_state = ?3, access_reason = ?4, access_rule = ?5 WHERE account_id = ?1 AND device_id = ?2 \
              AND (access_state IS NOT ?3 OR access_reason IS NOT ?4 OR access_rule IS NOT ?5)",
@@ -54,7 +56,7 @@ impl Dev {
         .bind(v.rule.as_deref())
         .execute(self.pool())
         .await?;
-        Ok(())
+        Ok(previous)
     }
 
     /// Adds an entry to the mailbox log and drops the oldest ones beyond the limits.

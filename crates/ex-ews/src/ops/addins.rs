@@ -452,7 +452,7 @@ pub async fn get_app_marketplace_url(ctx: &Ctx, req: &Node) -> R<String> {
         let address = ctx.caller.primary_address.clone();
         let realm = address.rsplit_once('@').map(|(_, d)| d.to_owned()).unwrap_or_default();
         // `ExtensionDataHelper.GetDeploymentId`: the default accepted domain, else the sender's domain.
-        let deployment = ctx.state.config.domains.first().cloned().unwrap_or_else(|| realm.clone());
+        let deployment = ctx.state.default_domain().unwrap_or_else(|| realm.clone());
         // `GenerateFullEncodedOfficeCallbackUrl`: the OWA url with the `path` query, then realm and deployId, all encoded.
         let mut callback = format!("https://{host}/owa/?path={}", url_encode("/options/manageapps/action/installFromURL.slab"));
         for (k, v) in [("realm", realm.as_str()), ("deployId", deployment.as_str())] {

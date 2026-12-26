@@ -527,12 +527,14 @@ fn apply(t: &mut Task, subject: &mut String, o: &Map<String, Value>) -> Result<(
     let (start, due) = (date_of(o, "startDateTime")?, date_of(o, "dueDateTime")?);
     if let Some(d) = due {
         t.due = d;
+        t.extra.remove("local_due_date");
         if d.is_none() {
             t.start = None;
         }
     }
     if let Some(s) = start {
         t.start = s;
+        t.extra.remove("local_start_date");
     }
     if let (Some(s), Some(d)) = (t.start, t.due)
         && s > d

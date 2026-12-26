@@ -26,7 +26,7 @@ impl Store {
             .bind(folder_ltid)
             .bind(replica_guid)
             .bind(idset)
-            .execute(self.pool())
+            .execute(self.writer())
             .await?;
         Ok(())
     }

@@ -10,7 +10,7 @@ use super::perms::{
 };
 use super::{Ctx, Error, Out};
 use crate::snapshot::Snapshot;
-use ex_store::{Folder, Trustee, folder_rights};
+use ex_store::{Folder, Trustee};
 
 const PF_VIEW: &[&str] = &["Name", "ParentPath"];
 const STAT_VIEW: &[&str] = &["Name", "ItemCount", "TotalItemSize", "LastModificationTime"];
@@ -21,6 +21,25 @@ fn not_found(ident: &str) -> Error {
     Error::new(format!(
         "Couldn't find public folder \"{ident}\". Please make sure you typed the name correctly."
     ))
+}
+
+/// exmail has one folder store: the guid is
+/// fixed and the counter is the folder's id.
+pub fn entry_id(folder_id: i64) -> String {
+    const PROVIDER: &str = "1A447390AA6611CD9BC800AA002FC45A";
+    const STORE: &str = "0A1B2C3D4E5F4A6B8C7D9E0F1A2B3C4D";
+    format!("00000000{PROVIDER}0300{STORE}{:012X}0000", folder_id.max(0) as u64 & 0xFFFF_FFFF_FFFF)
+}
+
+/// The folder id of an entry id this server made (`None` for anything else).
+fn folder_of_entry_id(text: &str) -> Option<i64> {
+    let t = text.trim();
+    let head = format!("00000000{}0300", "1A447390AA6611CD9BC800AA002FC45A");
+    let rest = t.strip_prefix(&head).or_else(|| t.get(..head.len()).filter(|h| h.eq_ignore_ascii_case(&head)).map(|_| &t[head.len()..]))?;
+    if rest.len() != 32 + 12 + 4 || !rest.is_ascii() {
+        return None;
+    }
+    i64::from_str_radix(&rest[32..44], 16).ok()
 }
 
 fn segments(path: &str) -> Vec<&str> {
@@ -43,14 +62,14 @@ fn path_of(all: &[Folder], f: &Folder, root: i64) -> String {
     format!("\\{}", parts.join("\\"))
 }
 
-struct Tree {
+pub(super) struct Tree {
     account: i64,
-    root: Folder,
+    pub(super) root: Folder,
     all: Vec<Folder>,
 }
 
 impl Tree {
-    async fn load(ctx: &Ctx<'_>) -> Result<Tree, Error> {
+    pub(super) async fn load(ctx: &Ctx<'_>) -> Result<Tree, Error> {
         let account = ctx.store.public_account().await?.id;
         let root = ctx.store.public_root().await?;
         let all: Vec<Folder> = ctx
@@ -63,7 +82,10 @@ impl Tree {
         Ok(Tree { account, root, all })
     }
 
-    fn find(&self, ident: &str) -> Result<Folder, Error> {
+    pub(super) fn find(&self, ident: &str) -> Result<Folder, Error> {
+        if let Some(id) = folder_of_entry_id(ident) {
+            return self.all.iter().find(|f| f.id == id).cloned().ok_or_else(|| not_found(ident));
+        }
         let mut cur = self.root.clone();
         for seg in segments(ident) {
             cur = self
@@ -112,6 +134,9 @@ async fn pf_obj(ctx: &Ctx<'_>, t: &Tree, f: &Folder) -> Result<Obj, Error> {
         Some((p, _)) => p.to_owned(),
     };
     let mail = ctx.store.public_folder_addresses(f.id).await?;
+    let l = ctx.store.pf_limits(f.id).await?;
+    let size = |kb: Option<i32>| Cell::text(ex_store::Limit(kb.filter(|k| *k >= 0).map(|k| k as u64 * 1024)).to_string());
+    let span = |secs: Option<i32>| Cell::text(secs.map(|s| super::quota::fmt_timespan(std::time::Duration::from_secs(s.max(0) as u64))).unwrap_or_default());
     Ok(Obj::new()
         .with(
             "Name",
@@ -131,7 +156,23 @@ async fn pf_obj(ctx: &Ctx<'_>, t: &Tree, f: &Folder) -> Result<Obj, Error> {
             }),
         )
         .with("FolderClass", Cell::text(&f.folder_class))
+        .with("FolderPath", Cell::text(&identity))
+        .with("PerUserReadStateEnabled", Cell::Bool(!l.per_user_read_disabled))
+        .with("AgeLimit", span(l.age_limit_secs))
+        .with("RetainDeletedItemsFor", span(l.retention_secs))
+        .with("ProhibitPostQuota", size(l.prohibit_post_kb))
+        .with("IssueWarningQuota", size(l.issue_warning_kb))
+        .with("MaxItemSize", size(l.max_item_kb))
+        .with("EntryId", Cell::text(entry_id(f.id)))
+        // exmail has
+        // one public folder mailbox (`New-Mailbox -PublicFolder`); the store it creates by itself has none to name.
+        .with("ContentMailboxName", Cell::text(content_mailbox_name(ctx, t.account).await?))
         .with("MailEnabled", Cell::Bool(!mail.is_empty())))
+}
+
+async fn content_mailbox_name(ctx: &Ctx<'_>, account: i64) -> Result<String, Error> {
+    let a = ctx.store.account(account).await?;
+    Ok(if a.primary_address == ex_store::PUBLIC_ACCOUNT_ADDRESS { String::new() } else { a.display_name })
 }
 
 pub(crate) async fn new_public_folder(ctx: &mut Ctx<'_>, b: Bound) -> Result<Out, Error> {
@@ -148,10 +189,6 @@ pub(crate) async fn new_public_folder(ctx: &mut Ctx<'_>, b: Bound) -> Result<Out
     let f = ctx
         .store
         .create_public_folder(parent.id, name, "IPF.Note")
-        .await?;
-    // A new public folder gives everybody Author rights and anonymous users none.
-    ctx.store
-        .set_folder_ace(f.id, Trustee::Default, folder_rights::ROLE_AUTHOR)
         .await?;
     let tree = Tree::load(ctx).await?;
     let f = tree.all.iter().find(|x| x.id == f.id).cloned().unwrap_or(f);
@@ -206,6 +243,17 @@ pub(crate) async fn remove_public_folder(ctx: &mut Ctx<'_>, b: Bound) -> Result<
     Ok(Out::none())
 }
 
+fn mail_display_name(f: &Folder) -> String {
+    f.display_name.trim().chars().take(256).collect()
+}
+
+/// Whether `ident` names a mail-enabled public folder.
+pub(super) async fn is_mail_public_folder(ctx: &Ctx<'_>, ident: &str) -> Result<bool, Error> {
+    let tree = Tree::load(ctx).await?;
+    let Ok(f) = tree.find(ident) else { return Ok(false) };
+    Ok(!ctx.store.public_folder_addresses(f.id).await?.is_empty())
+}
+
 pub(crate) async fn enable_mail_public_folder(ctx: &mut Ctx<'_>, b: Bound) -> Result<Out, Error> {
     let tree = Tree::load(ctx).await?;
     let f = tree.find(b.str("Identity").unwrap_or_default())?;
@@ -215,6 +263,7 @@ pub(crate) async fn enable_mail_public_folder(ctx: &mut Ctx<'_>, b: Bound) -> Re
     let snap = ctx.snapshot().await?;
     let address = default_address(ctx, &snap, &alias_of(&f.display_name));
     ctx.store.add_public_folder_address(f.id, &address).await?;
+    ctx.store.set_public_folder_display_name(f.id, Some(&mail_display_name(&f))).await?;
     Ok(Out::none())
 }
 
@@ -224,6 +273,7 @@ pub(crate) async fn disable_mail_public_folder(ctx: &mut Ctx<'_>, b: Bound) -> R
     for a in ctx.store.public_folder_addresses(f.id).await? {
         ctx.store.remove_public_folder_address(&a).await?;
     }
+    ctx.store.set_public_folder_display_name(f.id, None).await?;
     Ok(Out::none())
 }
 
@@ -247,6 +297,7 @@ pub(crate) async fn get_mail_public_folder(ctx: &mut Ctx<'_>, b: Bound) -> Resul
         objs.push(
             Obj::new()
                 .with("Name", Cell::text(&f.display_name))
+                .with("DisplayName", Cell::text(ctx.store.public_folder_display_name(f.id).await?.unwrap_or_else(|| mail_display_name(&f))))
                 .with("Alias", Cell::text(alias_of(&f.display_name)))
                 .with(
                     "EmailAddresses",
@@ -391,12 +442,19 @@ pub(crate) async fn get_pf_statistics(ctx: &mut Ctx<'_>, b: Bound) -> Result<Out
     for f in &folders {
         let items = ctx.store.items(tree.account, f.id).await?;
         let total: i64 = items.iter().map(|i| i.size).sum();
-        let last = items.iter().map(|i| i.received_at).max();
+        let modified = ctx.store.folder_ics(tree.account, f.id).await?.meta.modified_ms;
+        let last = chrono::DateTime::from_timestamp_millis(modified).filter(|t| t.timestamp() > 0);
         objs.push(
             Obj::new()
                 .with("Name", Cell::text(&f.display_name))
                 .with("FolderPath", Cell::multi(tree.path(f).split('\\').filter(|s| !s.is_empty()).map(str::to_owned)))
                 .with("ItemCount", Cell::Int(items.len() as i64))
+                .with("AssociatedItemCount", Cell::Int(0))
+                .with("ContactCount", Cell::Int(items.iter().filter(|i| i.item_class.to_ascii_lowercase().starts_with("ipm.contact")).count() as i64))
+                .with("DeletedItemCount", Cell::Int(0))
+                .with("OwnerCount", Cell::Int(0))
+                .with("TotalAssociatedItemSize", Cell::text(super::inboxrule::size_text(0)))
+                .with("TotalDeletedItemSize", Cell::text(super::inboxrule::size_text(0)))
                 .with("TotalItemSize", Cell::text(super::inboxrule::size_text(total.max(0) as u64)))
                 .with("LastModificationTime", Cell::opt(last.map(|t| t.format("%-m/%-d/%Y %-I:%M:%S %p").to_string()).as_deref())),
         );

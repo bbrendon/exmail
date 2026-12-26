@@ -72,7 +72,7 @@ const VIEW: &[&str] = &[
 ];
 
 /// `Unlimited<ByteQuantifiedSize>` with `RangedUnlimitedConstraint(0 KB, 2097151 KB)`.
-fn size(param: &str, text: &str) -> Result<Option<u64>, Error> {
+pub(super) fn size(param: &str, text: &str) -> Result<Option<u64>, Error> {
     let l = parse_quota(param, text)?;
     const MAX: u64 = 2_097_151 * 1024;
     match l.0 {
@@ -122,6 +122,10 @@ fn object(c: &TransportConfig) -> Obj {
             "OpenDomainRoutingEnabled",
             Cell::Bool(c.open_domain_routing_enabled),
         )
+        .with(
+            "JournalingReportNdrTo",
+            Cell::text(c.journaling_report_ndr_to.as_deref().unwrap_or("<>")),
+        )
 }
 
 /// `-Identity` of the singleton: `Transport Settings`.
@@ -143,7 +147,7 @@ pub(crate) async fn get_transport_config(ctx: &mut Ctx<'_>, b: Bound) -> Result<
 
 pub(crate) async fn set_transport_config(ctx: &mut Ctx<'_>, b: Bound) -> Result<Out, Error> {
     check_identity(ctx, &b)?;
-    let mut c = config::load(ctx.store).await?;
+    let mut c = config::edit(ctx.store).await?;
     if let Some(v) = b.str("MaxReceiveSize") {
         c.max_receive_size = size("MaxReceiveSize", v)?;
     }
@@ -198,10 +202,30 @@ pub(crate) async fn set_transport_config(ctx: &mut Ctx<'_>, b: Bound) -> Result<
         }
         c.external_postmaster_address = Some(v.to_owned());
     }
+    if let Some(v) = b.str("JournalingReportNdrTo") {
+        let v = v.trim();
+        if v == "<>" {
+            c.journaling_report_ndr_to = None;
+        } else {
+            let ok = v.split_once('@').is_some_and(|(l, d)| !l.is_empty() && d.contains('.') && !d.contains('@') && !v.contains(char::is_whitespace) && v.len() <= 320);
+            if !ok {
+                return Err(Error::new(format!(
+                    "Cannot process argument transformation on parameter 'JournalingReportNdrTo'. Cannot convert value \"{v}\" to type \"Microsoft.Exchange.Data.SmtpAddress\". Error: \"The email address \"{v}\" isn't correct. Please use this format: user name, the @ sign, followed by the domain name. For example, tonysmith@contoso.com or tony.smith@contoso.com.\""
+                )));
+            }
+            let snap = ctx.snapshot().await?;
+            let contact = matches!(snap.resolve(v), Some(crate::Recipient::Contact { .. }));
+            if !contact {
+                ctx.warn("Any mail sent to the address used for undeliverable journal reports won't be journaled and won't honor transport and mailbox rules settings. It's recommended that you create a dedicated mailbox for undeliverable journal reports.");
+            }
+            c.journaling_report_ndr_to = Some(v.to_owned());
+        }
+    }
     if let Some(v) = b.str("MaxDumpsterTime") {
         let d = parse_timespan("MaxDumpsterTime", v)?;
         c.max_dumpster_time = d.as_secs();
     }
-    config::save(ctx.store, &c).await?;
+    super::common::mark_replaced(&b, &mut c, &[("InternalSMTPServers", "/internal_smtp_servers".into())]);
+    config::save_changes(ctx.store, &c).await?;
     Ok(Out::none())
 }

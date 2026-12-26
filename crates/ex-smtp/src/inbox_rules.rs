@@ -292,7 +292,7 @@ fn add_entry_ids(msg: &mut Msg, dir: &AddressDirectory) {
 
 /// The address of a group: its own, else its handle in the first domain (as the address book shows it).
 fn group_address(g: &ex_store::Group, state: &AppState) -> String {
-    g.address.clone().unwrap_or_else(|| format!("{}@{}", g.name, state.config.domains.first().map_or("localhost", String::as_str)))
+    g.address.clone().unwrap_or_else(|| format!("{}@{}", g.name, state.default_domain().as_deref().unwrap_or("localhost")))
 }
 
 /// Resolves the distribution lists the rules of a folder test membership of (`RELOP_MEMBER_OF_DL`): the list's legacy
@@ -645,7 +645,8 @@ async fn forward(state: &AppState, account: &Account, raw: &[u8], job: &Job, age
     let preserve = job.action.flavor & FWD_PRESERVE_SENDER != 0 || job.action.kind == rule::op::DELEGATE;
     // A forward, a forward as attachment and a redirect are auto-forwarded (the remote domain's AutoForwardEnabled
     // applies); a delegate's copy is not.
-    let forwarding = delivery::Forwarding { auto_forwarded: job.action.kind != rule::op::DELEGATE, agent: agent.clone(), ..Default::default() };
+    let stamp = rule_stamp(job, raw, job.action.kind != rule::op::DELEGATE);
+    let forwarding = delivery::Forwarding { auto_forwarded: job.action.kind != rule::op::DELEGATE, agent: agent.clone(), rule: Some(stamp.clone()), ..Default::default() };
     if preserve {
         // A redirect keeps the message and its sender; the envelope sender is the mailbox and the recipients are the rule's.
         let mut msg = format!("Resent-From: {owner}\r\n{loop_line}").into_bytes();
@@ -670,7 +671,11 @@ async fn forward(state: &AppState, account: &Account, raw: &[u8], job: &Job, age
             forwarding,
         };
         let rcpts: Vec<delivery::Rcpt> = to.iter().map(|a| delivery::Rcpt::new(a)).collect();
-        return Box::pin(delivery::deliver(state, &inb, owner, Some(account.id), &rcpts, &msg)).await;
+        // Its own mail item in the tracking log: the redirect is not part of the original sender's delivery report
+        let ids = crate::track::Ids { originating: true, ..crate::track::Ids::next() };
+        crate::track::mailbox_rule(state, &ids, &msg, &msg, owner, &to, &stamp);
+        crate::track::rule_received(state, &ids, &msg, owner, &to);
+        return crate::track::CURRENT.scope(ids, Box::pin(delivery::deliver(state, &inb, owner, Some(account.id), &rcpts, &msg))).await;
     }
     // A forward is a new message from the mailbox owner that carries the original.
     let zone = mailbox_zone(state, account.id).await;
@@ -688,6 +693,16 @@ async fn forward(state: &AppState, account: &Account, raw: &[u8], job: &Job, age
     // A message that cannot be parsed still goes out whole, as an attachment.
     let message = composed.unwrap_or_else(|| crate::forward::forward_as_attachment(raw, &options));
     crate::delivery::submit_with_history(state, account, &message, &to, job.rule_history.clone(), forwarding).await.map(|_| ()).map_err(|e| anyhow::anyhow!("{e}"))
+}
+
+/// What the tracking log says about the rule that generated a message from `original`; `forwards`: the action is
+/// `OP_FORWARD` (a forward or a redirect).
+fn rule_stamp(job: &Job, original: &[u8], forwards: bool) -> delivery::InboxRule {
+    delivery::InboxRule {
+        id: job.rule_id,
+        forward_rule: forwards.then(|| job.rule_name.clone()),
+        original_message_id: mime::header_value(original, "message-id").unwrap_or_default(),
+    }
 }
 
 /// The time zone of the mailbox: the one its OWA options name, else the server's.
@@ -778,7 +793,7 @@ async fn oof_reply(state: &AppState, account: &Account, raw: &[u8], job: &Job, a
     // the legacy type does not travel in MIME), `IPM.Note.Rules.ExternalOofTemplate.*` an external one.
     let class = item.item_class.to_ascii_lowercase();
     let msg_type = if class.starts_with("ipm.note.rules.externaloof") { Some(delivery::MsgType::ExternalOof) } else if class.starts_with("ipm.note.rules.ooftemplate.") { Some(delivery::MsgType::InternalOof) } else { None };
-    let sent = crate::delivery::submit_with_history(state, account, &out, std::slice::from_ref(&sender), job.rule_history.clone(), delivery::Forwarding { msg_type, agent: agent.clone(), ..Default::default() }).await.map(|_| ()).map_err(|e| anyhow::anyhow!("{e}"));
+    let sent = crate::delivery::submit_with_history(state, account, &out, std::slice::from_ref(&sender), job.rule_history.clone(), delivery::Forwarding { msg_type, agent: agent.clone(), rule: Some(rule_stamp(job, raw, false)), ..Default::default() }).await.map(|_| ()).map_err(|e| anyhow::anyhow!("{e}"));
     if sent.is_ok()
         && let (Some((h, folder)), Some((who, rid))) = (history.as_mut(), &ids)
     {
@@ -837,7 +852,7 @@ async fn reply(state: &AppState, account: &Account, envelope_sender: &str, raw: 
     // `IPM.Note.Rules.ReplyTemplate.*` message as an automatic reply (`ResolverMessage.GetMessageType` -> AutoReply,
     // gated by the remote domain's AutoReplyEnabled). A stock reply's template is IPM.Note (`CreateStockReply`).
     let auto_reply = job.action.flavor & rule::REPLY_STOCK_TEMPLATE == 0 && is_rule_reply_class(&item.item_class);
-    let forwarding = delivery::Forwarding { msg_type: auto_reply.then_some(delivery::MsgType::AutoReply), agent: agent.clone(), ..Default::default() };
+    let forwarding = delivery::Forwarding { msg_type: auto_reply.then_some(delivery::MsgType::AutoReply), agent: agent.clone(), rule: Some(rule_stamp(job, raw, false)), ..Default::default() };
     crate::delivery::submit_with_history(state, account, &out, &envelope, job.rule_history.clone(), forwarding).await.map(|_| ()).map_err(|e| anyhow::anyhow!("{e}"))
 }
 

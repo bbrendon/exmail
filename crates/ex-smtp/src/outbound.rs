@@ -674,6 +674,39 @@ impl Writer {
     }
 }
 
+/// The From and the Sender of a submitted message as the store's converter takes them: of each header the last one,
+/// and of that its first mailbox. Read with the parser [`render`] uses, so what is judged is what is written.
+pub(crate) fn originators(raw: &[u8]) -> (Option<Mailbox>, Option<Mailbox>) {
+    let (head, _) = split_head(raw);
+    let head = [head, b"\r\n"].concat();
+    let Some(msg) = mail_parser::MessageParser::new().parse_headers(&head) else { return (None, None) };
+    let first = |list: Option<mail_parser::AddressList<'_>>| {
+        list?.mailboxes().find_map(|m| {
+            let addr = m.address()?.trim().to_owned();
+            (!addr.is_empty() && plain(&addr)).then(|| (m.name().map(str::to_owned), addr))
+        })
+    };
+    (first(msg.from()), first(msg.sender()))
+}
+
+/// `raw` with `who` as its one From header and no Sender header.
+pub(crate) fn with_originator(raw: &[u8], who: &Mailbox) -> Vec<u8> {
+    let mut out = address_header("From", std::slice::from_ref(who)).into_bytes();
+    out.extend_from_slice(&mime::remove_header(&mime::remove_header(raw, "from"), "sender"));
+    out
+}
+
+/// ActiveSync `SendMail`, `SmartReply` and `SmartForward`: the From of the client's MIME is dropped when the message
+/// has a Sender header, and the Sender is who the message is from (and is checked for the right to send as it).
+// Lab (2026-12-24):
+// From another user + Sender self goes out as self; From self + Sender another user is refused (SendAsDeniedException).
+pub fn sender_as_from(raw: &[u8]) -> Vec<u8> {
+    match originators(raw).1 {
+        Some(sender) => with_originator(raw, &sender),
+        None => raw.to_vec(),
+    }
+}
+
 /// Regenerates the MIME of a message a mailbox client submitted.
 ///
 /// A Bcc header of `raw` is written after Cc (the converted item keeps its Bcc recipients); a caller that relays

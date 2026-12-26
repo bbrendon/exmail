@@ -24,7 +24,7 @@ pub const RECIPIENT_TYPES: [&str; 18] = [
     "None",
 ];
 
-pub const DETAILS: [(&str, u64); 43] = [
+pub const DETAILS: [(&str, u64); 47] = [
     ("None", 0),
     ("UserMailbox", 1),
     ("LinkedMailbox", 2),
@@ -65,7 +65,11 @@ pub const DETAILS: [(&str, u64); 43] = [
     ("RemoteTeamMailbox", 0x4000000000),
     ("MonitoringMailbox", 0x8000000000),
     ("GroupMailbox", 0x10000000000),
+    ("LinkedRoomMailbox", 0x20000000000),
     ("AuditLogMailbox", 0x40000000000),
+    ("RemoteGroupMailbox", 0x80000000000),
+    ("SchedulingMailbox", 0x100000000000),
+    ("GuestMailUser", 0x200000000000),
     ("AuxAuditLogMailbox", 0x400000000000),
     ("SupervisoryReviewPolicyMailbox", 0x800000000000),
 ];

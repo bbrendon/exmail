@@ -39,18 +39,14 @@ fn read_text(r: &mut Reader<'_>, unicode: bool, cpid: u32) -> WireResult<String>
     if unicode { r.utf16z() } else { Ok(crate::props::decode_string8(r.cstr()?, cpid)) }
 }
 
-/// Creates a subfolder. In the public folder store the new folder starts with its parent's ACL (a new
-/// public folder inherits the permissions of its parent). A generic folder created through MAPI has no
+/// Creates a subfolder (in the public folders with the parent's permissions, [`ex_store::Store::create_client_folder`]).
+/// A generic folder created through MAPI has no
 /// container class (lab: PidTagContainerClass is ecNotFound until a client sets it).
 async fn create_in(env: &Env, parent: i64, name: &str, search: bool) -> Result<ex_store::Folder, ex_store::Error> {
     if search {
         return env.store().create_search_folder(env.account(), parent, name).await;
     }
-    if env.store().public_account_id().await?.is_some_and(|p| p == env.account()) {
-        env.store().create_public_folder(parent, name, "").await
-    } else {
-        env.store().create_folder(env.account(), parent, name, "").await
-    }
+    env.store().create_client_folder(env.account(), parent, name, "", env.access.user).await
 }
 
 /// Removes a message the way the ROP asks. A message inside
@@ -429,7 +425,7 @@ impl EmsmdbSession {
                 clean = false;
                 continue;
             }
-            let Ok(nf) = env.store().create_folder(env.account(), to_parent, &nm, &class).await else {
+            let Ok(nf) = env.store().create_client_folder(env.account(), to_parent, &nm, &class, env.access.user).await else {
                 clean = false;
                 continue;
             };

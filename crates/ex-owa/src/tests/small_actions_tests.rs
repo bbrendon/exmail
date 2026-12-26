@@ -281,3 +281,53 @@ async fn mobile_device_statistics_lists_own_devices_and_pairs_with_clear() {
     assert_eq!(service(&e, &a, &ac, "RemoveMobileDevice", &rm).await.json()["WasSuccessful"], true);
     assert_eq!(stats().await["MobileDeviceStatisticsCollection"]["MobileDevices"], json!([]));
 }
+
+/// "Assign policy" as the client sends it: the message (`UpdateItem`), the folder (`UpdateFolder`) and the conversation
+/// (`ApplyConversationAction`).
+#[tokio::test]
+async fn assign_policy_reaches_the_item_the_folder_and_the_conversation() {
+    let e = env().await;
+    let a = logon(&e, "alice@example.test", "secret", "4").await;
+    let (a, ac) = get_canary(&e, &a).await;
+    let store = &e.state.store;
+    let alice = store.account_by_address("alice@example.test").await.unwrap().unwrap().id;
+    let pols = ex_directory::retention::load_policies(store).await.unwrap();
+    let policy = pols.iter().find(|p| p.name == "Default MRM Policy").unwrap();
+    store.set_attr(alice, ex_directory::retention::POLICY_ATTR, &policy.guid, ex_store::Source::Local).await.unwrap();
+    ex_directory::mrm::run_mailbox(store, alice, chrono::Utc::now()).await.unwrap();
+    let week = "2d26745c-8566-4dc3-85b7-a88f56443b7b";
+    let inbox = store.folder_by_role(alice, ex_store::FolderRole::Inbox).await.unwrap().id;
+    let item = store.append_message(alice, inbox, b"Subject: tag me\r\n\r\nx\r\n", ex_store::Flags::default(), &[], None).await.unwrap().id;
+    let r = service(&e, &a, &ac, "FindItem", &json!({"Header": hdr(), "Body": {"ItemShape": {"BaseShape": "AllProperties"}, "Traversal": "Shallow",
+        "ParentFolderIds": [{"__type": "DistinguishedFolderId:#Exchange", "Id": "inbox"}]}})).await.json();
+    let found = r["Body"]["ResponseMessages"]["Items"][0]["RootFolder"]["Items"][0].clone();
+    let tag = json!({"__type": "RetentionTagType:#Exchange", "IsExplicit": true, "Value": week});
+    let ok = |r: Resp| {
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+        assert_eq!(r.json()["Body"]["ResponseMessages"]["Items"][0]["ResponseCode"], "NoError", "{}", r.body);
+    };
+
+    ok(service(&e, &a, &ac, "UpdateItem", &json!({"Header": hdr(), "Body": {"ConflictResolution": "AlwaysOverwrite", "MessageDisposition": "SaveOnly",
+        "ItemChanges": [{"__type": "ItemChange:#Exchange", "ItemId": found["ItemId"], "Updates": [{"__type": "SetItemField:#Exchange",
+            "Path": {"__type": "PropertyUri:#Exchange", "FieldURI": "PolicyTag"}, "Item": {"__type": "Message:#Exchange", "PolicyTag": tag}}]}]}})).await);
+    assert_eq!(store.item_retention(alice, item).await.unwrap().policy_tag.map(|g| g.to_string()).as_deref(), Some(week));
+
+    let folder = service(&e, &a, &ac, "GetFolder", &json!({"Header": hdr(), "Body": {"FolderShape": {"BaseShape": "IdOnly"},
+        "FolderIds": [{"__type": "DistinguishedFolderId:#Exchange", "Id": "drafts"}]}})).await.json()["Body"]["ResponseMessages"]["Items"][0]["Folders"][0]["FolderId"].clone();
+    let r = service(&e, &a, &ac, "UpdateFolder", &json!({"Header": hdr(), "Body": {"FolderChanges": [{"__type": "FolderChange:#Exchange",
+        "FolderId": folder, "Updates": [{"__type": "SetFolderField:#Exchange",
+            "Path": {"__type": "PropertyUri:#Exchange", "FieldURI": "FolderPolicyTag"}, "Folder": {"__type": "Folder:#Exchange", "PolicyTag": tag}}]}]}})).await;
+    ok(r);
+    let drafts = store.folder_by_role(alice, ex_store::FolderRole::Drafts).await.unwrap().id;
+    assert_eq!(store.folder_retention(alice, drafts).await.unwrap().policy_tag.map(|g| g.to_string()).as_deref(), Some(week));
+
+    let other = store.append_message(alice, inbox, b"Subject: a talk\r\n\r\nx\r\n", ex_store::Flags::default(), &[], None).await.unwrap().id;
+    let conv = service(&e, &a, &ac, "FindConversation", &json!({"Header": hdr(), "Body": {"ConversationShape": {"BaseShape": "Default"},
+        "ParentFolderId": {"__type": "TargetFolderId:#Exchange", "BaseFolderId": {"__type": "DistinguishedFolderId:#Exchange", "Id": "inbox"}}}})).await.json();
+    let conv = conv["Body"]["Conversations"].as_array().unwrap().iter().find(|c| c["ConversationTopic"] == "a talk").cloned().unwrap();
+    let r = service(&e, &a, &ac, "ApplyConversationAction", &json!({"__type": "ApplyConversationActionJsonRequest:#Exchange", "Header": hdr(),
+        "Body": {"__type": "ApplyConversationActionRequest:#Exchange", "ConversationActions": [{"__type": "ConversationAction:#Exchange", "Action": "SetRetentionPolicy",
+            "ConversationId": conv["ConversationId"], "RetentionPolicyType": "Delete", "RetentionPolicyTagId": week}]}})).await;
+    ok(r);
+    assert_eq!(store.item_retention(alice, other).await.unwrap().policy_tag.map(|g| g.to_string()).as_deref(), Some(week));
+}

@@ -20,6 +20,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use ex_http::AppState;
+use ex_store::{VdirSide, VdirUrls};
 
 /// Exchange's file version, which several responses echo.
 pub(crate) const VERSION: (u32, u32, u32, u32) = (15, 2, 2562, 57);
@@ -185,29 +186,51 @@ async fn static_file(state: &AppState, headers: &HeaderMap, body: &'static str) 
     }
 }
 
-/// Public URLs of this server's services. Single host, like a one-server Exchange org.
+/// Public URLs of this server's services. Single host, like a one-server Exchange org. The virtual directory URLs are
+/// those of `ex_store::VdirUrls`; a `None` is an `InternalUrl`/`ExternalUrl` that was set to `$null`, which Exchange
+/// leaves out (`ServiceTopology` has no service of that `ClientAccessType`).
 pub(crate) struct Urls {
     pub host: String,
+    vdir: VdirUrls,
 }
 
 impl Urls {
-    pub fn new(state: &AppState) -> Self {
-        Self { host: state.config.hostname.clone() }
+    pub async fn new(state: &AppState) -> Self {
+        // A read failure leaves every URL at its never-set value.
+        let vdir = state.store.vdir_urls().await.unwrap_or_default();
+        Self { host: state.config.hostname.clone(), vdir }
     }
-    pub fn ews(&self) -> String {
-        format!("https://{}/EWS/Exchange.asmx", self.host)
+    pub fn ews(&self, side: VdirSide) -> Option<String> {
+        self.vdir.url("ews", side, &self.host)
     }
-    pub fn oab(&self, guid: impl std::fmt::Display) -> String {
-        format!("https://{}/OAB/{guid}/", self.host)
+    pub fn owa(&self, side: VdirSide) -> Option<String> {
+        let mut url = self.vdir.url("owa", side, &self.host)?;
+        if !url.ends_with('/') {
+            url.push('/');
+        }
+        Some(url)
     }
-    pub fn activesync(&self) -> String {
-        format!("https://{}/Microsoft-Server-ActiveSync", self.host)
+    pub fn oab(&self, side: VdirSide, guid: impl std::fmt::Display) -> Option<String> {
+        let mut url = self.vdir.url("oab", side, &self.host)?;
+        if !url.ends_with('/') {
+            url.push('/');
+        }
+        if !url.to_ascii_lowercase().ends_with("/oab/") {
+            url.push_str("OAB/");
+        }
+        Some(format!("{url}{guid}/"))
+    }
+    pub fn mapi_host(&self, side: VdirSide) -> Option<String> {
+        self.vdir.host("mapi", side, &self.host)
+    }
+    pub fn activesync(&self) -> Option<String> {
+        self.vdir.url("activesync", VdirSide::External, &self.host)
+    }
+    pub fn v2_host(&self, key: &str) -> Option<String> {
+        self.vdir.host(key, VdirSide::External, &self.host).or_else(|| self.vdir.host(key, VdirSide::Internal, &self.host))
     }
     pub fn autodiscover(&self) -> String {
         format!("https://{}/autodiscover/autodiscover.xml", self.host)
-    }
-    pub fn rest(&self) -> String {
-        format!("https://{}/api", self.host)
     }
 }
 

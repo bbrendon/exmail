@@ -171,22 +171,22 @@ impl Store {
 
     /// Stores the index row of an item in the transaction that writes the item.
     pub(crate) async fn index_put(
-        tx: &mut sqlx::Transaction<'static, sqlx::Sqlite>,
+        tx: &mut sqlx::SqliteConnection,
         item_id: i64,
         tokens: &str,
     ) -> Result<()> {
         sqlx::query("DELETE FROM item_fts WHERE rowid = ?")
             .bind(item_id)
-            .execute(&mut **tx)
+            .execute(&mut *tx)
             .await?;
         sqlx::query("INSERT INTO item_fts (rowid, body) VALUES (?, ?)")
             .bind(item_id)
             .bind(tokens)
-            .execute(&mut **tx)
+            .execute(&mut *tx)
             .await?;
         sqlx::query("INSERT OR REPLACE INTO item_fts_done (item_id) VALUES (?)")
             .bind(item_id)
-            .execute(&mut **tx)
+            .execute(&mut *tx)
             .await?;
         Ok(())
     }

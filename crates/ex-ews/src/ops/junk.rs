@@ -102,6 +102,7 @@ pub async fn mark_as_junk(ctx: &Ctx, req: &Node) -> R<String> {
                 Some(Value::Object(m)) => m,
                 _ => Map::new(),
             };
+            let read = cfg.clone();
             let mut changed;
             let mut problem = Problem::NoError;
             // A junk mark takes the sender off the trusted lists, a "not junk" mark off the blocked list.
@@ -127,7 +128,7 @@ pub async fn mark_as_junk(ctx: &Ctx, req: &Node) -> R<String> {
             }
             let mut moved = None;
             if changed {
-                ctx.store().set_config(ctx.aid(), KEY, Some(&Value::Object(cfg))).await?;
+                ctx.store().save_junk_config(ctx.aid(), KEY, read.clone(), cfg.clone(), &[]).await?;
                 if move_item {
                     let dest = ctx.store().folder_by_role(ctx.aid(), if is_junk { FolderRole::JunkEmail } else { FolderRole::Inbox }).await?;
                     moved = Some(ctx.store().move_item(ctx.aid(), it.id, dest.id).await?);

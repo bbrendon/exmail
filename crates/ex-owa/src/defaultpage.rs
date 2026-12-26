@@ -1,4 +1,5 @@
-//! The values of `/owa/` (default.aspx): what Exchange's `Default` / `DefaultPageBase` page class provides to the
+//! The values of the pages of the `Default` / `DefaultPageBase` class: `/owa/` (default.aspx) and the pop-out window
+//! (projection.aspx). What the class provides to the
 //! template, evaluated by [`crate::template`] against the template of the client directory.
 //!
 //! Where a value depends on a setting exmail does not have (flighting, CDN, DAG, AD forest) it takes the value of the
@@ -60,6 +61,8 @@ struct Resources {
     manifest: Manifest,
     features: Vec<String>,
     rtl: bool,
+    /// deeplink.aspx, the page of class `Deeplink`.
+    deeplink: bool,
 }
 
 fn js_string_encode(s: &str) -> String {
@@ -116,11 +119,25 @@ impl Resources {
             None => Some(format!("{}/resources/images/{}/{name}", self.rel(), self.locale_dir())),
         }
     }
-    /// `InlineStyles`: the file wrapped in `<style>`, empty when it does not exist.
+    /// `ThemedResource.GetFontLocale`: the style folder of the culture's script.
+    fn font_locale(&self) -> &'static str {
+        let c = self.ctx.culture.to_ascii_lowercase();
+        let mut parts = c.split('-');
+        let lang = parts.next().unwrap_or("");
+        let traditional = parts.any(|p| matches!(p, "tw" | "hk" | "mo" | "hant" | "cht"));
+        match lang {
+            "ja" => "ja",
+            "ko" => "ko",
+            "zh" if traditional => "zht",
+            "zh" => "zhs",
+            _ => "0",
+        }
+    }
+    /// `DefaultPageBase.InlineStyles`: the file wrapped in `<style>`, empty when it does not exist.
     fn inline_styles(&self, name: &str, locale_folder: bool, layout_specific: bool) -> Option<String> {
         let mut p = self.prem().join("resources/styles");
         if locale_folder {
-            p = p.join("0");
+            p = p.join(self.font_locale());
         }
         let mut file = safe(name)?.to_owned();
         if layout_specific && let Some(i) = file.rfind('.') {
@@ -359,6 +376,8 @@ impl Page for Resources {
             "BootThemedTokenImagesFolder" => s(format!("{rel}/resources/themes/@theme/images/{}", self.locale_dir())),
             "LogoImageFileName" => s("owa_logo.mouse.png"),
             "SlabsManifest" => self.manifest.slabs_json(&self.features).ok().map(Val::Str),
+            // `Deeplink.ServerSettings` (the lean boot of `leanMode` needs `OwaLeanBootFraming`, which is off).
+            "ServerSettings" if self.deeplink => s(self.server_settings() + ",'bootType': 'StandardDeepLinkCompose',"),
             "ServerSettings" => s(self.server_settings()),
             // switches (variant configuration defaults of an on-premises server, as recorded)
             "IsCacheEnabledClient" | "IsFastClientAuthRedirectEnabled" | "CompositeSessionData" | "RecoveryBoot" | "IsClientInOfflineMode"
@@ -377,6 +396,9 @@ impl Page for Resources {
             "InlineJavascript" => self.inline_javascript(&a0).map(Val::Str),
             "InlineImage" => self.inline_image(&a0).map(Val::Str),
             "InlineStyles" => self.inline_styles(&a0, args.get(1) == Some(&Val::Bool(true)), args.get(2) == Some(&Val::Bool(true))).map(Val::Str),
+            // `DefaultPageBase.InlineFontCss` / `InlineFabricCss` (the theme is `base`).
+            "InlineFontCss" => self.inline_styles(&format!("fabric.font.{}.css", self.font_locale()), false, false).map(Val::Str),
+            "InlineFabricCss" => self.inline_styles("fabric.color.theme.base.css", false, false).map(Val::Str),
             "InlineBase64EncodedManifest" => {
                 let p = self.ctx.client_dir.join(safe(&a0)?);
                 s(base64::engine::general_purpose::STANDARD.encode(std::fs::read(p).ok()?))
@@ -419,16 +441,17 @@ impl Resources {
     }
 }
 
-/// Renders default.aspx of the client directory for a user. `Err`: the client files are missing or unusable.
-pub fn render(ctx: Context) -> Result<String, String> {
+/// Renders a page of the client directory (`default.aspx`, `projection.aspx`, `deeplink.aspx`) for a user. `Err`: the client files are
+/// missing or unusable.
+pub fn render(ctx: Context, page: &str) -> Result<String, String> {
     let version = client_version(&ctx.client_dir).ok_or("no OWA client version in the client directory")?;
-    let template = std::fs::read_to_string(ctx.client_dir.join("default.aspx")).map_err(|e| format!("default.aspx: {e}"))?;
+    let template = std::fs::read_to_string(ctx.client_dir.join(page)).map_err(|e| format!("{page}: {e}"))?;
     let template = Template::parse(template.trim_start_matches('\u{feff}'))?;
     let features = enabled_features();
     let manifest = Manifest::load(&ctx.client_dir, &version)?;
     let boot = manifest.boot_slab(&features)?;
     let rtl = ctx.rtl;
-    let res = Resources { ctx, version, boot, manifest, features, rtl };
+    let res = Resources { ctx, version, boot, manifest, features, rtl, deeplink: page == "deeplink.aspx" };
     template.render(&res)
 }
 
@@ -486,7 +509,7 @@ mod tests {
     #[test]
     fn the_template_of_the_client_directory_is_filled_with_our_values() {
         let dir = client();
-        let html = render(ctx(dir.path())).unwrap();
+        let html = render(ctx(dir.path()), "default.aspx").unwrap();
         // The newest version is used, a BOM of the script is dropped, directives leave no lines, files are found in any case.
         assert!(html.starts_with("\r\n<html dir=\"ltr\">") || html.starts_with("<html dir=\"ltr\">"), "{html}");
         assert!(html.contains("online"), "{html}");
@@ -500,14 +523,14 @@ mod tests {
     #[test]
     fn a_missing_client_directory_is_an_error_not_a_blank_page() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(render(ctx(dir.path())).is_err());
+        assert!(render(ctx(dir.path()), "default.aspx").is_err());
     }
 
     #[test]
     fn a_template_value_we_do_not_have_is_an_error() {
         let dir = client();
         std::fs::write(dir.path().join("default.aspx"), "<%= SomethingNew %>").unwrap();
-        assert!(render(ctx(dir.path())).unwrap_err().contains("SomethingNew"));
+        assert!(render(ctx(dir.path()), "default.aspx").unwrap_err().contains("SomethingNew"));
     }
 
     #[test]

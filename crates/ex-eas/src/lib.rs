@@ -9,6 +9,7 @@
 //! [`itemops`], [`provision`] (Provision, Settings), [`meeting`] (MeetingResponse, the `MeetingRequest` element) and
 //! [`misc`] (Search and ResolveRecipients).
 
+mod abq;
 mod access;
 mod calatt;
 mod db;
@@ -25,9 +26,19 @@ mod mime;
 mod misc;
 mod occurrence;
 mod pim;
+mod policy;
 mod provision;
 mod wipe;
 pub use wipe::EasDevices;
+
+/// Start-up sweep of `eas.db` for state of mailboxes that were removed ([`db::EasDb::forget_removed_mailboxes`]).
+pub async fn forget_removed_mailboxes(data_dir: &std::path::Path, store: &ex_store::Store) -> anyhow::Result<()> {
+    let n = db::EasDb::for_data_dir(data_dir).await?.forget_removed_mailboxes(store).await?;
+    if n > 0 {
+        tracing::info!(devices = n, "ActiveSync: dropped devices of removed mailboxes");
+    }
+    Ok(())
+}
 pub mod rtf;
 mod search;
 pub use search::enable_search_index;
@@ -81,15 +92,35 @@ fn policy_key(headers: &axum::http::HeaderMap, query: &Query) -> Option<u32> {
 pub async fn handle(state: AppState, req: Request) -> Response {
     let (parts, body) = req.into_parts();
     let gzip = http::accepts_gzip(&parts.headers);
-    let account = match state.authenticate(&parts.headers).await {
-        Ok(a) => a,
-        Err(resp) => return resp,
+    let account = match ex_http::clientcert::eas_logon(&state, &parts).await {
+        ex_http::clientcert::Logon::Done(a) => a,
+        ex_http::clientcert::Logon::Refuse(resp) => return resp,
+        ex_http::clientcert::Logon::Normal => match state.authenticate(&parts.headers).await {
+            Ok(a) => a,
+            Err(resp) => return resp,
+        },
+    };
+    let enabled = match ex_directory::casmailbox::load(&state.store, account.id).await {
+        Ok(s) => s.active_sync,
+        Err(e) => {
+            tracing::error!(error = %e, "protocol switches");
+            return http::error_response(StatusCode::INTERNAL_SERVER_ERROR);
+        }
     };
     // The logon runs the store's quota check, which may leave the quota message in the Inbox.
-    let _ = state.store.send_quota_report(account.id).await;
+    if enabled {
+        let _ = state.store.send_quota_report(account.id).await;
+    }
+    // The command opens a mailbox session of ClientType AirSync (a user client type): LastLogonTime / LastLogoffTime.
+    if enabled && parts.method != Method::OPTIONS {
+        state.store.record_session(account.id, ex_store::activity::SessionKind::ActiveSync).await;
+    }
     let version_header = parts.headers.get("ms-asprotocolversion").and_then(|v| v.to_str().ok()).map(str::to_owned);
 
     if parts.method == Method::OPTIONS {
+        if !enabled {
+            return http::error_response(StatusCode::FORBIDDEN);
+        }
         return http::options_response(version_header.as_deref());
     }
     let query = Query::parse(parts.uri.query().unwrap_or(""));
@@ -109,6 +140,12 @@ pub async fn handle(state: AppState, req: Request) -> Response {
     };
     if version == 10 {
         return http::error_response(StatusCode::HTTP_VERSION_NOT_SUPPORTED);
+    }
+    if !enabled {
+        // DeprecateVersion10 test and before the command is looked at (lab: an unknown command or version 99.0 is the
+        // bare 403, 14.0+ commands get `<Status>126`, 12.1 the bare 403).
+        let cmd = query.cmd_parsed.filter(|_| version <= 161);
+        return failure_response(Fail::new(StatusCode::FORBIDDEN, 126), cmd, version);
     }
     if parts.method != Method::POST {
         // Any other method leaves CommandType Unknown -> 501, after the version check (lab: a GET
@@ -243,9 +280,11 @@ pub async fn handle(state: AppState, req: Request) -> Response {
         }
     });
     if !wipe_requested {
-        if let Err(e) = dev.stamp_access(&verdict).await {
-            return fail(e);
-        }
+        let previous = match dev.stamp_access(&verdict).await {
+            Ok(p) => p,
+            Err(e) => return fail(e),
+        };
+        abq::notify(&state, &account, &dev, previous.as_deref(), &verdict, (&query.device_type, user_agent.as_deref(), version)).await;
         match verdict.state {
             AccessState::Blocked => {
                 let mut r = fail(Fail::new(StatusCode::FORBIDDEN, access::DEVICE_BLOCKED));
@@ -266,24 +305,11 @@ pub async fn handle(state: AppState, req: Request) -> Response {
             _ => {}
         }
     }
-    // The default mobile mailbox policy exists (AllowNonProvisionableDevices
-    // is true), so a request without `X-MS-PolicyKey` is always compliant; one that carries a key must carry
-    // the key from the last completed Provision. Provision and Ping do not require a policy check.
+    // Provision and Ping do not require a policy check.
     if !matches!(cmd, Cmd::Provision | Cmd::Ping)
-        && let Some(key) = policy_key(&parts.headers, &query)
+        && let Err(f) = policy::check(&state, &db, &dev, account.id, version, policy_key(&parts.headers, &query)).await
     {
-        let row = match dev.device().await {
-            Ok(r) => r,
-            Err(e) => return fail(e.into()),
-        };
-        if row.policy_key == 0 {
-            // LastPolicyTime unset: DeviceNotProvisioned.
-            return fail(Fail::new(StatusCode::from_u16(449).unwrap_or(StatusCode::BAD_REQUEST), 142));
-        }
-        if i64::from(key) != row.policy_key {
-            // The key the device holds is not the one handed out: InvalidPolicyKey.
-            return fail(Fail::new(StatusCode::from_u16(449).unwrap_or(StatusCode::BAD_REQUEST), 144));
-        }
+        return fail(f);
     }
 
     // A hierarchy sync from key 0 (FolderCommand) or a device whose sync storage is new (Command.OpenSyncStorage)
@@ -297,7 +323,8 @@ pub async fn handle(state: AppState, req: Request) -> Response {
     }
     // Exactly "T" or "t".
     let accept_multipart = parts.headers.get("ms-asacceptmultipart").and_then(|v| v.to_str().ok()).is_some_and(|v| v == "T" || v == "t");
-    let ctx = Ctx { state, db, dev, account, version, query, user_agent, raw_len: raw.len(), accept_multipart, quarantined };
+    let header_policy_key = policy_key(&parts.headers, &query);
+    let ctx = Ctx { state, db, dev, account, version, query, user_agent, raw_len: raw.len(), accept_multipart, quarantined, header_policy_key };
     let result = match cmd {
         Cmd::FolderSync => folders::folder_sync(&ctx, doc).await,
         Cmd::FolderCreate => folders::folder_create(&ctx, doc).await,

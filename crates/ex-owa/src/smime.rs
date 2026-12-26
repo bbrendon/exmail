@@ -8,6 +8,10 @@
 //! separate getter operation exists in `IOWAService`).
 
 use crate::{Req, actions::Answer};
+use axum::{
+    http::{StatusCode, header},
+    response::{IntoResponse, Response},
+};
 use serde_json::{Value, json};
 
 /// `GetCertsErrorStatus`.
@@ -56,3 +60,39 @@ pub(crate) async fn get_certs(r: &Req, req: &Value) -> Answer {
         None => Answer::FaultOwned("NullReferenceException", "Object reference not set to an instance of an object.".into()),
     }
 }
+
+/// `SmimeCrxUpdate.ashx`: where Chrome and Edge ask for a newer S/MIME extension. The extension's id and version are those
+/// of the client directory's own handler (they belong to the `.crx` beside it).
+pub(crate) async fn crx_update(r: &Req) -> Response {
+    let Some(dir) = r.state.config.owa.client_dir.clone() else { return StatusCode::NOT_FOUND.into_response() };
+    let source = tokio::fs::read_to_string(dir.join("SmimeCrxUpdate.ashx")).await.unwrap_or_default();
+    let constant = |name: &str| {
+        let value = source.split_once(&format!("{name} = \""))?.1.split_once('"')?.0;
+        (!value.is_empty() && value.len() <= 64 && value.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.')).then(|| value.to_owned())
+    };
+    let (Some(id), Some(version)) = (constant("smimeExtensionId"), constant("smimeExtensionVersion")) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    // Only Windows has the extension: another reported system is told of no update.
+    let app = if r.query("os").is_none_or(|os| os == "win") {
+        let url = format!("{}://{}{}", r.scheme, r.host, r.path);
+        let folder = url.rsplit_once('/').map_or("", |(f, _)| f);
+        let codebase = folder.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;");
+        format!(
+            "  <app appid=\"{id}\">\r\n    <updatecheck prodversionmin=\"57\" version=\"{version}\" codebase=\"{codebase}/smime/Microsoft.Outlook.Smime.crx\" />\r\n  </app>"
+        )
+    } else {
+        format!("  <app appid=\"{id}\" />")
+    };
+    let xml = format!(
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\r\n<gupdate protocol=\"2.0\" xmlns=\"http://www.google.com/update2/response\">\r\n{app}\r\n</gupdate>"
+    );
+    let headers = [
+        (header::CONTENT_TYPE, "application/xml; charset=utf-8"),
+        (header::CACHE_CONTROL, "no-cache"),
+        (header::PRAGMA, "no-cache"),
+        (header::EXPIRES, "-1"),
+    ];
+    (headers, xml).into_response()
+}
+

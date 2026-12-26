@@ -136,3 +136,22 @@ async fn grouped_item_action_deletes_and_sets_read_state() {
     assert_eq!(r.json()["Body"]["ResponseMessages"]["Items"][0]["ResponseClass"], "Success", "{}", r.body);
     assert!(st.item(acct.id, items[2].id).await.is_err());
 }
+
+/// A permanent delete from a view of a held mailbox keeps the message in Recoverable Items\Purges.
+#[tokio::test]
+async fn a_hold_keeps_a_hard_delete() {
+    let e = env().await;
+    let a = logon(&e, "alice@example.test", "secret", "4").await;
+    let (a, ac) = get_canary(&e, &a).await;
+    let acct = account(&e, "alice@example.test").await;
+    let st = &e.state.store;
+    st.set_attr(acct.id, ex_store::quota::attrs::LITIGATION_HOLD, "true", ex_store::Source::Local).await.unwrap();
+    let inbox = st.folder_by_role(acct.id, FolderRole::Inbox).await.unwrap();
+    let item = st.append_message(acct.id, inbox.id, &mime("bob@example.test", "beta"), Flags::default(), &[], None).await.unwrap();
+    let parent = json!({"__type": "TargetFolderId:#Exchange", "BaseFolderId": fid(&ex_ews::EwsIds::new(&acct).folder(inbox.id))});
+    let body = json!({"GroupValues": ["beta"], "ParentFolderId": parent, "GroupByProperty": {"__type": "PropertyUri:#Exchange", "FieldURI": "Subject"}, "GroupAction": {"Action": "Delete", "DeleteType": "HardDelete"}});
+    let r = service(&e, &a, &ac, "ApplyGroupedItemAction", &json!({"Header": {"RequestServerVersion": "Exchange2013"}, "Body": body})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let purges = st.dumpster_folder(acct.id, ex_store::DumpsterFolder::Purges).await.unwrap();
+    assert_eq!(st.item(acct.id, item.id).await.unwrap().folder_id, purges.id);
+}

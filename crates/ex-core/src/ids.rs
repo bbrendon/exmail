@@ -9,7 +9,42 @@ const NAMESPACE: Uuid = Uuid::from_u128(0x6f1c_2b4e_93d7_4a0b_8e52_d1f0_7a3c_9e4
 /// The mailbox GUID (Exchange `ExchangeGuid`) of an account, from its primary SMTP address.
 /// Case-insensitive, so it survives capitalisation changes of the address.
 pub fn mailbox_guid(primary_address: &str) -> Uuid {
+    // An archive mailbox's account has the synthetic address `<archiveGuid>@archive.invalid`: its mailbox GUID is the
+    // ArchiveGuid.
+    if let Some(g) = archive_guid_of_address(primary_address) {
+        return g;
+    }
     Uuid::new_v5(&NAMESPACE, format!("mailbox:{}", primary_address.to_ascii_lowercase()).as_bytes())
+}
+
+/// Domain of the synthetic address of an archive mailbox account (never routable).
+pub const ARCHIVE_DOMAIN: &str = "archive.invalid";
+
+/// The synthetic account address of the archive mailbox with this GUID.
+pub fn archive_address(guid: Uuid) -> String {
+    format!("{guid}@{ARCHIVE_DOMAIN}")
+}
+
+/// The ArchiveGuid an archive account address carries.
+pub fn archive_guid_of_address(address: &str) -> Option<Uuid> {
+    let (l, d) = address.rsplit_once('@')?;
+    if !d.eq_ignore_ascii_case(ARCHIVE_DOMAIN) {
+        return None;
+    }
+    Uuid::parse_str(l).ok()
+}
+
+/// The legacyDN Outlook sends to log on to an archive: the owner's DN plus `/guid=<ArchiveGuid>`
+pub fn archive_legacy_dn(owner_address: &str, guid: Uuid) -> String {
+    format!("{}/guid={guid}", legacy_dn(owner_address))
+}
+
+/// Splits `<dn>/guid=<guid>`.
+pub fn split_guid_dn(dn: &str) -> Option<(&str, Uuid)> {
+    let lower = dn.to_ascii_lowercase();
+    let i = lower.rfind("/guid=")?;
+    let g = Uuid::parse_str(dn.get(i + 6..)?).ok()?;
+    Some((&dn[..i], g))
 }
 
 /// The organisation GUID (Exchange `DeploymentId`), from the server host name.

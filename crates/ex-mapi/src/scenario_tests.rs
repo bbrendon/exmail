@@ -2361,7 +2361,7 @@ async fn a_table_row_notification_over_64_kib_is_dropped_not_sent_as_table_chang
     let inbox = inbox_row(&e, acct).await;
     let mut ol = Ol::start(&e, ALICE).await;
     ol.exec(open_folder(0, 1, ol.inbox())).await;
-    // 300 subject columns of 254 characters: a row of about 150 KB.
+    // 300 subject columns of 255 characters: a row of about 150 KB.
     let mut cols = vec![t::MID];
     cols.extend(std::iter::repeat_n(t::SUBJECT, 300));
     let mut req = contents_table(1, 2, 0);
@@ -2674,4 +2674,115 @@ async fn a_held_message_with_delete_after_submit_keeps_no_sent_copy() {
     assert_eq!(count_in(&e, bob, FolderRole::Inbox).await, 1);
     assert_eq!(count_in(&e, alice, FolderRole::SentItems).await, 0);
     assert_eq!(count_in(&e, alice, FolderRole::Outbox).await, 0);
+}
+
+/// Under a hold RopHardDeleteMessages keeps the message in Recoverable Items\Purges; a second one there is refused as a
+/// partial completion with the message still in place.
+#[tokio::test]
+async fn a_hold_keeps_a_hard_delete_in_purges() {
+    let e = env().await;
+    let acct = account_id(&e, ALICE).await;
+    let ids = seed_inbox(&e, acct).await;
+    let store = &e.state.store;
+    store.set_attr(acct, ex_store::quota::attrs::LITIGATION_HOLD, "true", ex_store::Source::Local).await.unwrap();
+    let mut ol = Ol::start(&e, ALICE).await;
+    let mid = mid_for_item_row(ids[0]);
+    let purges = store.dumpster_folder(acct, ex_store::DumpsterFolder::Purges).await.unwrap();
+
+    let mut req = open_folder(0, 1, ol.inbox());
+    let mut dm = Writer::new();
+    dm.u8(id::HARD_DELETE_MESSAGES).u8(0).u8(1).u8(0).u8(0);
+    dm.bytes(&mid_list(&[mid]));
+    req.extend(dm.into_vec());
+    ol.exec(req).await;
+    assert_eq!(store.item(acct, ids[0]).await.unwrap().folder_id, purges.id);
+
+    let mut req = open_folder(0, 2, fid_for_folder_row(purges.id));
+    let mut dm = Writer::new();
+    dm.u8(id::HARD_DELETE_MESSAGES).u8(0).u8(2).u8(0).u8(0);
+    dm.bytes(&mid_list(&[mid]));
+    req.extend(dm.into_vec());
+    let out = ol.exec(req).await;
+    let mut r = Reader::new(&out);
+    Rsp::next(&mut r, id::OPEN_FOLDER);
+    r.skip(2).unwrap();
+    let rsp = Rsp::next(&mut r, id::HARD_DELETE_MESSAGES);
+    assert_eq!(rsp.code, 0);
+    assert_eq!(rsp.r.clone().u8().unwrap(), 1, "partial completion");
+    assert_eq!(store.item(acct, ids[0]).await.unwrap().folder_id, purges.id);
+}
+
+/// A save from a MAPI client versions a tracked change under a litigation hold and is refused inside Recoverable Items.
+#[tokio::test]
+async fn a_hold_versions_a_mapi_change() {
+    let e = env().await;
+    let acct = account_id(&e, ALICE).await;
+    let ids = seed_inbox(&e, acct).await;
+    let store = &e.state.store;
+    store.set_attr(acct, ex_store::quota::attrs::LITIGATION_HOLD, "true", ex_store::Source::Local).await.unwrap();
+    let subject = |s: &str| ex_store::PropBlob { tag: 0x0037_001F, value: s.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect() };
+    let importance = ex_store::PropBlob { tag: 0x0017_0003, value: 2i32.to_le_bytes().to_vec() };
+    let versions = store.dumpster_folder(acct, ex_store::DumpsterFolder::Versions).await.unwrap().id;
+    store.set_item_overlay(acct, ids[0], std::slice::from_ref(&importance), &[]).await.unwrap();
+    assert!(store.items(acct, versions).await.unwrap().is_empty());
+    store.set_item_overlay(acct, ids[0], &[subject("changed")], &[]).await.unwrap();
+    assert_eq!(store.items(acct, versions).await.unwrap().len(), 1);
+    let kept = store.items(acct, versions).await.unwrap()[0].id;
+    let refused = store.set_item_overlay(acct, kept, &[subject("again")], &[]).await;
+    assert!(matches!(refused, Err(ex_store::Error::DumpsterUpdate(_))), "{:?}", refused.map(|i| i.id));
+}
+
+/// "Never Delete" from desktop
+/// PidTagRetentionFlags with the explicit bit. The assistant takes both as set by the user.
+#[tokio::test]
+async fn never_delete_as_outlook_writes_it_keeps_messages() {
+    let e = env().await;
+    let acct = account_id(&e, ALICE).await;
+    let store = &e.state.store;
+    let shell = ex_directory::shell::Env {
+        hostname: e.state.config.hostname.clone(),
+        domains: e.state.config.domains.clone(),
+        hash_password: Box::new(ex_auth::hash_password),
+        nt_hash: Box::new(ex_auth::nt_hash),
+        data_dir: e.state.config.data_dir.clone(),
+        devices: None,
+        inbox_rules: None,
+    };
+    for args in [
+        &["New-RetentionPolicyTag", "all30", "-Type", "All", "-RetentionEnabled", "$true", "-AgeLimitForRetention", "30", "-RetentionAction", "DeleteAndAllowRecovery"][..],
+        &["New-RetentionPolicyTag", "keep", "-Type", "Personal", "-RetentionEnabled", "$false", "-RetentionAction", "DeleteAndAllowRecovery"],
+        &["New-RetentionPolicy", "p", "-RetentionPolicyTagLinks", "all30,keep"],
+        &["Set-Mailbox", "alice", "-RetentionPolicy", "p"],
+    ] {
+        let args: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
+        ex_directory::shell::run(store, &shell, &args, &mut Vec::new(), &mut Vec::new()).await.unwrap();
+    }
+    let keep = ex_directory::retention::load_tags(store).await.unwrap().into_iter().find(|t| t.name == "keep").unwrap().retention_uuid();
+    let ids = seed_inbox(&e, acct).await;
+    let inbox = inbox_row(&e, acct).await;
+    let kept = store.create_folder(acct, inbox, "Kept", "IPF.Note").await.unwrap().id;
+    let raw = mail("Carol <carol@example.test>", "alice@example.test", "in the folder", "x");
+    let inside = store.append_message(acct, kept, &raw, Flags::default(), &[], Some(delivery(2023, 1, 2))).await.unwrap().id;
+    let tag = (PropTag::new(0x3019, pt::BINARY), PropValue::Binary(keep.to_bytes_le().to_vec()));
+    let period = (PropTag::new(0x301A, pt::LONG), PropValue::I32(0));
+    let flags = (PropTag::new(0x301D, pt::LONG), PropValue::I32(1));
+
+    let mut ol = Ol::start(&e, ALICE).await;
+    let mut req = open_folder(0, 1, ol.inbox());
+    req.extend(open_message_mode(0, 2, ol.inbox(), mid_for_item_row(ids[0]), 1));
+    req.extend(set_props(2, &[tag.clone(), period.clone()]));
+    req.extend(save_changes(2, 2));
+    req.extend(open_folder(0, 3, StoreId::from_wire(crate::ids::fid_for_folder_row(kept).to_wire())));
+    req.extend(set_props(3, &[flags, tag, period]));
+    ol.exec(req).await;
+
+    for _ in 0..2 {
+        ex_directory::mrm::run_mailbox(store, acct, Utc::now()).await.unwrap();
+    }
+    let left = |f: i64| async move { store.items(acct, f).await.unwrap().iter().map(|i| i.id).collect::<Vec<_>>() };
+    assert_eq!(left(inbox).await, [ids[0]], "only the message marked Never Delete stays in the Inbox");
+    assert_eq!(left(kept).await, [inside]);
+    for item in [ids[0], inside] {
+        assert_eq!(store.item_retention(acct, item).await.unwrap().policy_tag, Some(keep));
+    }
 }

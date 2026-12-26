@@ -14,6 +14,8 @@
 //! `PidTagJunkAddRecipientsToSafeSendersList`, `PidTagJunkPhishingEnableLinks`) are plain message properties and stay as written.
 //!
 //! Deviations, on purpose:
+//! - `Set-MailboxJunkEmailConfiguration` writes the rule at once (`JunkEmailRule.Save`): [`watch`] follows the config of every mailbox
+//!   (the CLI is another process) and calls [`sync_account`]; [`ensure`] on the first read of the table remains.
 //! - `JunkEmailOptionsAssistant` creates the rule when the mailbox gets its Inbox and Junk Email folder; here it is created
 //!   the first time a client opens the Inbox's associated contents (Outlook does at start-up), which is all a client can tell.
 //! - The trusted contacts cache (`resTrustedContactsEmails`, refreshed by the assistant every 7 days) is filled from the
@@ -27,6 +29,7 @@ use ex_rules::restrict::Restriction;
 use ex_rules::rule::{self, ActionData, RuleAction, op};
 use ex_smtp::antispam::junk::{JunkConfig, KEY as CONFIG_KEY};
 use ex_store::{Flags, FolderRole, Item, MessageUpdate, NamedPropKey, NewMessage, PropBlob};
+use std::sync::Arc;
 use uuid::Uuid;
 
 pub const CLASS: &str = "IPM.ExtendedRule.Message";
@@ -207,6 +210,48 @@ impl Lists {
             contacts,
             trusted_lists_only,
         })
+    }
+}
+
+impl Lists {
+    /// The flag is false when the trusted contacts were wanted and their path is missing
+    /// (`isContactsTrusted` is turned off, then). Also the lists of a complete template, when the caller needs no verdict.
+    pub fn recover(cond: &Restriction) -> Self {
+        let root = Some(cond);
+        let first = nth(root, 0);
+        let and0 = nth(first, 1);
+        let not0 = inner(nth(and0, 1));
+        let not1 = inner(nth(root, 1));
+        let list = |r: Option<&Restriction>| strings_of(r).unwrap_or_default();
+        Self {
+            blocked_emails: list(nth(first, 0)),
+            blocked_domains: list(nth(nth(and0, 0), 1)),
+            trusted_sender_emails: list(nth(not1, 0)),
+            trusted_sender_domains: list(nth(not0, 0)),
+            trusted_recipient_emails: list(inner(nth(not1, 1))),
+            trusted_recipient_domains: list(inner(nth(not0, 1))),
+            contacts: list(nth(not1, 2)),
+            trusted_lists_only: false,
+        }
+    }
+
+    /// Whether the trusted contacts list has its place in the condition (`FixJunkRestriction` turns the trust off when not).
+    fn has_contacts_path(cond: &Restriction) -> bool {
+        strings_of(nth(inner(nth(Some(cond), 1)), 2)).is_some()
+    }
+
+    /// An address of the
+    /// mailbox itself in an address list, and an accepted domain (as `domain` or `@domain`) in a domain list, are left out,
+    /// both ways, case-insensitively.
+    pub fn exclude(&mut self, own: &[String], accepted: &[String]) {
+        let is_own = |s: &String| own.iter().any(|o| o.eq_ignore_ascii_case(s));
+        let is_accepted = |s: &String| accepted.iter().any(|d| d.eq_ignore_ascii_case(s) || format!("@{d}").eq_ignore_ascii_case(s));
+        for l in [&mut self.blocked_emails, &mut self.trusted_sender_emails, &mut self.trusted_recipient_emails, &mut self.contacts] {
+            l.retain(|s| !is_own(s));
+        }
+        for l in [&mut self.blocked_domains, &mut self.trusted_sender_domains, &mut self.trusted_recipient_domains] {
+            l.retain(|s| !is_accepted(s));
+        }
     }
 }
 
@@ -447,6 +492,13 @@ async fn contacts_of(env: &Env) -> Vec<String> {
     out
 }
 
+/// The addresses of the mailbox and the accepted domains (`GetUserProxyAddressCollection`, `GetAcceptedDomainsCollection`).
+async fn own_and_accepted(env: &Env) -> (Vec<String>, Vec<String>) {
+    let mut own = vec![env.identity.address.clone()];
+    own.extend(env.store().addresses(env.account()).await.unwrap_or_default());
+    (own, env.state.accepted_domains().names())
+}
+
 /// The properties of the message for `config`. `previous` is the message being replaced (its junk threshold is kept unless the
 /// mode changed).
 async fn blobs(env: &Env, config: &JunkConfig, previous_threshold: Option<i32>) -> Option<Vec<PropBlob>> {
@@ -455,7 +507,9 @@ async fn blobs(env: &Env, config: &JunkConfig, previous_threshold: Option<i32>) 
     let junk_eid = env.folder_entry_id(junk_row);
     let stamp_id = store.named_property_ids(env.account(), &[NamedPropKey::Name { guid: PS_PUBLIC_STRINGS, name: STAMP_NAME.to_owned() }], true).await.ok()?.first().copied().flatten()?;
     let contacts = if config.contacts_trusted { contacts_of(env).await } else { Vec::new() };
-    let lists = Lists::from_config(config, contacts);
+    let mut lists = Lists::from_config(config, contacts);
+    let (own, accepted) = own_and_accepted(env).await;
+    lists.exclude(&own, &accepted);
     let now = chrono::Utc::now();
     let state = (if config.enabled { ENABLED } else { 0 }) | EXIT_AFTER_EXECUTION | SKIP_IF_SCL_IS_SAFE;
     let mut out = vec![
@@ -517,6 +571,14 @@ pub async fn ensure(env: &Env) {
         tracing::warn!("junk e-mail rule not generated: the Junk Email folder is missing");
         return;
     };
+    // The message already holds this config (a client saved it a moment ago): nothing to write.
+    if let Some((_, o)) = &found {
+        let new = pv::from_blobs(&props);
+        if [id::STATE, id::EXT_CONDITION, id::JUNK_INCLUDE_CONTACTS, id::JUNK_THRESHOLD].iter().all(|t| new.get(t) == o.get(t)) {
+            set_marker(env, &config).await;
+            return;
+        }
+    }
     let result = match found {
         Some((it, _)) => {
             // Keep what Outlook keeps on the message itself (the three client-side junk options, anything it added).
@@ -532,6 +594,53 @@ pub async fn ensure(env: &Env) {
     // A config that was never saved is the default one: the marker records what the message holds, not that a config exists.
     let _ = stored;
     set_marker(env, &config).await;
+}
+
+/// The environment a background write to the mailbox works in (what a logon of the owner would build).
+async fn owner_env(state: &ex_http::AppState, account: i64) -> Option<Env> {
+    let acct = state.store.account(account).await.ok()?;
+    let identity = Arc::new(crate::ids::MailboxIdentity::new(account, &acct.primary_address, &acct.display_name, &state.config.hostname));
+    let named = crate::named::NamedMap::default();
+    named.load(&state.store, account).await;
+    let folders = crate::env::Folders::load(&state.store, account).await.ok()?;
+    let access = crate::rights::Access::owner(account, acct.display_name.clone(), identity.address_book_entry_id());
+    Some(Env { state: state.clone(), identity, named: Arc::new(named), folders: Arc::new(folders), cpid: 1252, access: Arc::new(access), public: false })
+}
+
+/// Writes the rule message of `account` from its config now.
+pub async fn sync_account(state: &ex_http::AppState, account: i64) {
+    if let Some(env) = owner_env(state, account).await {
+        ensure(&env).await;
+    }
+}
+
+/// How often the config is looked at for a change made by another writer (the admin CLI is another process; OWA, EWS and
+/// the shell write the config in this one). Same cadence as the accepted domains.
+const WATCH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Follows the junk config of every mailbox: when it changed since the last look, the rule message is written
+/// ([`sync_account`]). The first pass looks at every mailbox, so a change made while the
+/// server was down is not lost. Runs until the process ends.
+pub async fn watch(state: ex_http::AppState) {
+    let mut seen: std::collections::HashMap<i64, i64> = std::collections::HashMap::new();
+    let mut tick = tokio::time::interval(WATCH_INTERVAL);
+    loop {
+        tick.tick().await;
+        let rows = match state.store.config_modseqs(CONFIG_KEY).await {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::warn!(error = %e, "junk e-mail configuration watch failed");
+                continue;
+            }
+        };
+        for (account, modseq) in rows {
+            // The first pass also looks at every mailbox: a change made while the server was down or restarting (the admin CLI
+            // writes the database directly) is not lost; `ensure` writes nothing when the message already follows the config.
+            if seen.insert(account, modseq) != Some(modseq) {
+                sync_account(&state, account).await;
+            }
+        }
+    }
 }
 
 /// Whether a saved message is the junk rule: an associated message of the extended rule class in the Inbox.
@@ -563,12 +672,32 @@ pub async fn saved(env: &Env, item: &Item) {
         Some(PropValue::Binary(b)) => decode_condition(b).and_then(|r| Lists::from_condition(&r)),
         _ => Err("the rule message has no condition".into()),
     };
+    let (own, accepted) = own_and_accepted(env).await;
     match parsed {
-        Ok(lists) => config = lists.into_config(config),
+        Ok(mut lists) => {
+            lists.exclude(&own, &accepted);
+            config = lists.into_config(config);
+        }
         Err(e) => {
-            tracing::warn!(error = %e, "junk e-mail rule: the lists were left as they were");
-            if let Some(only) = by_threshold {
-                config.trusted_lists_only = only;
+            // Not the template's shape: each list from its own path (empty when it is missing),
+            // the mode from `PidTagJunkThreshold` alone, the contacts trust off when their path is gone.
+            tracing::warn!(error = %e, "junk e-mail rule: not the template's shape, the lists are read by path");
+            match overlay.get(&id::EXT_CONDITION).and_then(|v| if let PropValue::Binary(b) = v { decode_condition(b).ok() } else { None }) {
+                Some(cond) => {
+                    let mut lists = Lists::recover(&cond);
+                    lists.exclude(&own, &accepted);
+                    lists.trusted_lists_only = by_threshold.unwrap_or(false);
+                    if config.contacts_trusted && !Lists::has_contacts_path(&cond) {
+                        config.contacts_trusted = false;
+                    }
+                    config = lists.into_config(config);
+                }
+                // A condition that cannot be read at all: nothing of it can be taken, what the server holds stays.
+                None => {
+                    if let Some(only) = by_threshold {
+                        config.trusted_lists_only = only;
+                    }
+                }
             }
         }
     }

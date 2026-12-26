@@ -1157,11 +1157,15 @@ async fn fast_transfer_copy_messages_and_destination() {
     let mut p = FxParser::default();
     p.push(&bytes);
     let mut markers = Vec::new();
+    let mut ids = Vec::new();
     while let Some(t) = p.next().unwrap() {
-        if let Tok::Marker(m) = t {
-            markers.push(m);
+        match t {
+            Tok::Marker(m) => markers.push(m),
+            Tok::Prop { tag, .. } => ids.push(tag.id()),
         }
     }
+    assert_eq!(ids.first(), Some(&0x674A));
+    assert!(!ids.iter().any(|i| matches!(i, 0x0E04 | 0x0E1B | 0x0E08)), "excluded properties in the stream: {ids:x?}");
     assert_eq!(markers.first(), Some(&mk::START_MESSAGE));
     assert_eq!(markers.last(), Some(&mk::END_MESSAGE));
     assert!(markers.contains(&mk::NEW_ATTACH) && markers.contains(&mk::START_RECIP));

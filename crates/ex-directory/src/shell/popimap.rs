@@ -11,6 +11,8 @@
 //! `ExtendedProtectionPolicy`, `LiveIdBasicAuthReplacement`, `ShowHiddenFoldersEnabled`. The MIME format, calendar
 //! retrieval, exact RFC 822 size and read receipt settings are stored and shown; the services do not use them yet.
 
+use crate::casmailbox::{EwsAccessPolicy, Switches};
+
 use super::args::Bound;
 use super::common::{limit, result_size};
 use super::fmt::{Cell, Obj};
@@ -34,14 +36,12 @@ fn server(ctx: &Ctx<'_>) -> String {
 
 /// `-Server`: this server by short or full name.
 fn check_server(ctx: &Ctx<'_>, b: &Bound) -> Result<(), Error> {
-    if let Some(s) = b.str("Server") {
-        let host = ctx.env.hostname.as_str();
-        let short = host.split('.').next().unwrap_or(host);
-        if !s.eq_ignore_ascii_case(host) && !s.eq_ignore_ascii_case(short) {
-            return Err(Error::new(format!(
-                "Exchange server \"{s}\" wasn't found. Please make sure you typed the name correctly."
-            )));
-        }
+    if let Some(s) = b.str("Server")
+        && (!super::server::matches_server(ctx, s) || s.contains(['*', '?']))
+    {
+        return Err(Error::new(format!(
+            "Exchange server \"{s}\" wasn't found. Please make sure you typed the name correctly."
+        )));
     }
     Ok(())
 }
@@ -176,8 +176,8 @@ pub(crate) async fn get_settings(ctx: &mut Ctx<'_>, b: Bound, p: Protocol) -> Re
 
 pub(crate) async fn set_settings(ctx: &mut Ctx<'_>, b: Bound, p: Protocol) -> Result<Out, Error> {
     check_server(ctx, &b)?;
-    let cur = ServerSettings::load(ctx.store, p).await;
-    let mut s = cur.clone();
+    let mut s = ServerSettings::edit(ctx.store, p).await;
+    let cur = (*s).clone();
     if let Some(v) = b.str("Banner") {
         let n = v.chars().count();
         if n > 1024 {
@@ -248,8 +248,8 @@ pub(crate) async fn set_settings(ctx: &mut Ctx<'_>, b: Bound, p: Protocol) -> Re
             }
         };
     }
-    s.save(ctx.store, p).await?;
-    if s != cur {
+    ServerSettings::save(&s, ctx.store, p).await?;
+    if *s != cur {
         let (proto, host) = (p.name(), server(ctx));
         ctx.warn(format!("Changes to {proto} settings will only take effect after all Microsoft Exchange {proto} services are restarted on server {host}."));
     }
@@ -291,6 +291,8 @@ fn cas_object(
     id: i64,
     both: &Both,
     eas: &crate::activesync::UserSettings,
+    policy: &(Cell, bool),
+    sw: &Switches,
 ) -> Option<Obj> {
     let a = snap.account(id)?;
     let name = a.name().to_owned();
@@ -307,10 +309,13 @@ fn cas_object(
                 "ActiveSyncBlockedDeviceIDs",
                 Cell::multi(eas.blocked_device_ids.iter().cloned()),
             )
+            .with("ActiveSyncMailboxPolicy", policy.0.clone())
+            .with("ActiveSyncMailboxPolicyIsDefaulted", Cell::Bool(policy.1))
             .with("ActiveSyncDebugLogging", Cell::Bool(eas.debug_logging))
-            .with("ActiveSyncEnabled", Cell::Bool(true))
-            .with("OWAEnabled", Cell::Bool(true))
-            .with("ECPEnabled", Cell::Bool(true))
+            .with("ActiveSyncEnabled", Cell::Bool(sw.active_sync))
+            .with("OWAEnabled", Cell::Bool(sw.owa))
+            .with("OWAforDevicesEnabled", Cell::Bool(sw.owa_for_devices))
+            .with("ECPEnabled", Cell::Bool(sw.ecp))
             .with("PopEnabled", Cell::Bool(p.enabled))
             .with("PopMessageDeleteEnabled", Cell::Bool(false))
             .with(
@@ -348,7 +353,19 @@ fn cas_object(
                 "ImapForceICalForCalendarRetrievalOption",
                 Cell::Bool(i.force_ical_for_calendar_retrieval_option),
             )
-            .with("MAPIEnabled", Cell::Bool(true))
+            .with("MAPIEnabled", Cell::Bool(sw.mapi))
+            .with("EwsEnabled", nullable(sw.ews_enabled))
+            .with("EwsAllowOutlook", nullable(sw.ews_allow_outlook))
+            .with("EwsAllowMacOutlook", nullable(sw.ews_allow_mac_outlook))
+            .with("EwsAllowEntourage", nullable(sw.ews_allow_entourage))
+            .with(
+                "EwsApplicationAccessPolicy",
+                sw.ews_access_policy
+                    .map_or(Cell::Empty, |p| Cell::text(p.name())),
+            )
+            // The one list, under the name of the policy.
+            .with("EwsAllowList", list_of(sw, EwsAccessPolicy::EnforceAllowList))
+            .with("EwsBlockList", list_of(sw, EwsAccessPolicy::EnforceBlockList))
             .with("Identity", Cell::text(ctx.env.identity(&name)))
             .with("IsValid", Cell::Bool(true))
             .with("ExchangeVersion", Cell::text("0.20 (15.0.0.0)"))
@@ -357,10 +374,76 @@ fn cas_object(
     )
 }
 
+fn nullable(v: Option<bool>) -> Cell {
+    v.map_or(Cell::Empty, Cell::Bool)
+}
+
+fn list_of(sw: &Switches, policy: EwsAccessPolicy) -> Cell {
+    if sw.ews_access_policy == Some(policy) {
+        Cell::multi(sw.ews_exceptions.iter().cloned())
+    } else {
+        Cell::Empty
+    }
+}
+
+fn set_ews_lists(sw: &mut Switches, b: &Bound) -> Result<(), Error> {
+    let (allow, block) = (b.has("EwsAllowList"), b.has("EwsBlockList"));
+    if allow && block {
+        return Err(Error::new(
+            "The EwsAllowList and EwsBlockList parameters can't both be specified.",
+        ));
+    }
+    let modified = b.has("EwsApplicationAccessPolicy");
+    if modified {
+        let policy = b.str("EwsApplicationAccessPolicy").and_then(|v| {
+            [EwsAccessPolicy::EnforceAllowList, EwsAccessPolicy::EnforceBlockList]
+                .into_iter()
+                .find(|p| p.name().eq_ignore_ascii_case(v))
+        });
+        if policy == Some(EwsAccessPolicy::EnforceAllowList) && block {
+            return Err(Error::new(
+                "EwsBlockList can't be specified  with EwsApplicationAccessPolicy if the latter is set to EnforceAllowList.",
+            ));
+        }
+        if policy == Some(EwsAccessPolicy::EnforceBlockList) && allow {
+            return Err(Error::new(
+                "The EwsAllowList parameter can't be specified together with the EwsApplicationAccessPolicy parameter if the value of EwsApplicationAccessPolicy is set to EnforceBlockList.",
+            ));
+        }
+        sw.ews_access_policy = policy;
+        if !allow && !block {
+            sw.ews_exceptions.clear();
+        }
+    }
+    for (name, policy) in [
+        ("EwsAllowList", EwsAccessPolicy::EnforceAllowList),
+        ("EwsBlockList", EwsAccessPolicy::EnforceBlockList),
+    ] {
+        if !b.has(name) {
+            continue;
+        }
+        match b.multi(name) {
+            Some(m) => {
+                sw.ews_exceptions =
+                    super::common::apply_multi(std::mem::take(&mut sw.ews_exceptions), m);
+            }
+            None => sw.ews_exceptions.clear(),
+        }
+        if !modified {
+            sw.ews_access_policy = Some(policy);
+        }
+    }
+    Ok(())
+}
+
 pub(crate) async fn get_cas_mailbox(ctx: &mut Ctx<'_>, b: Bound) -> Result<Out, Error> {
     let snap = ctx.snapshot().await?;
     let ids: Vec<i64> = if let Some(ident) = b.str("Identity") {
-        vec![mailbox_of(ctx, &snap, ident)?]
+        let id = mailbox_of(ctx, &snap, ident)?;
+        let mut ts = vec![Target::Account(id)];
+        super::mailbox::filter_found(&snap, &b, Scope::Mailbox, &mut ts)?;
+        super::mailbox::identity_hit(ctx, &b, &ts)?;
+        vec![id]
     } else {
         super::mailbox::select(ctx, &snap, &b, Scope::Mailbox, "Filter")?
             .into_iter()
@@ -378,7 +461,9 @@ pub(crate) async fn get_cas_mailbox(ctx: &mut Ctx<'_>, b: Bound) -> Result<Out, 
     for id in ids {
         let both = UserSettings::load_both(ctx.store, id).await?;
         let eas = crate::activesync::load_user(ctx.store, id).await?;
-        objs.extend(cas_object(ctx, &snap, id, &both, &eas));
+        let policy = super::mobilepolicy::cas_view(ctx, id).await?;
+        let sw = crate::casmailbox::load(ctx.store, id).await?;
+        objs.extend(cas_object(ctx, &snap, id, &both, &eas, &policy, &sw));
     }
     Ok(Out::table(objs, CAS_VIEW))
 }
@@ -386,7 +471,8 @@ pub(crate) async fn get_cas_mailbox(ctx: &mut Ctx<'_>, b: Bound) -> Result<Out, 
 pub(crate) async fn set_cas_mailbox(ctx: &mut Ctx<'_>, b: Bound) -> Result<Out, Error> {
     let snap = ctx.snapshot().await?;
     let id = mailbox_of(ctx, &snap, b.str("Identity").unwrap_or_default())?;
-    let mut both = UserSettings::load_both(ctx.store, id).await?;
+    let assignment = super::mobilepolicy::resolve_assignment(ctx, &b).await?;
+    let mut both = UserSettings::edit_both(ctx.store, id).await?;
     for (p, pre) in [(Protocol::Pop, "Pop"), (Protocol::Imap, "Imap")] {
         let u = both.get_mut(p);
         if let Some(v) = b.bool(&format!("{pre}Enabled")) {
@@ -416,12 +502,48 @@ pub(crate) async fn set_cas_mailbox(ctx: &mut Ctx<'_>, b: Bound) -> Result<Out, 
             u.force_ical_for_calendar_retrieval_option = v;
         }
     }
+    let mut sw = crate::casmailbox::edit(ctx.store, id).await?;
+    let before = (*sw).clone();
+    let switches: &mut Switches = &mut sw;
+    for (name, v) in [
+        ("ActiveSyncEnabled", &mut switches.active_sync),
+        ("OWAEnabled", &mut switches.owa),
+        ("OWAforDevicesEnabled", &mut switches.owa_for_devices),
+        ("ECPEnabled", &mut switches.ecp),
+        ("MAPIEnabled", &mut switches.mapi),
+    ] {
+        if let Some(x) = b.bool(name) {
+            *v = x;
+        }
+    }
+    for (name, v) in [
+        ("EwsEnabled", &mut switches.ews_enabled),
+        ("EwsAllowOutlook", &mut switches.ews_allow_outlook),
+        ("EwsAllowMacOutlook", &mut switches.ews_allow_mac_outlook),
+        ("EwsAllowEntourage", &mut switches.ews_allow_entourage),
+    ] {
+        if b.has(name) {
+            *v = b.bool(name);
+        }
+    }
+    set_ews_lists(&mut sw, &b)?;
+    // A list given as a whole (or cleared by a new policy) replaces the stored one.
+    let cleared = b.has("EwsApplicationAccessPolicy") && !b.has("EwsAllowList") && !b.has("EwsBlockList");
+    if cleared || super::common::is_replaced(&b, "EwsAllowList") || super::common::is_replaced(&b, "EwsBlockList") {
+        sw.replaced("/ews_exceptions");
+    }
     UserSettings::save_both(ctx.store, id, &both).await?;
+    if *sw != before || cleared || b.has("EwsAllowList") || b.has("EwsBlockList") {
+        crate::casmailbox::save(ctx.store, id, &sw).await?;
+    }
+    if let Some(a) = assignment {
+        crate::mobilepolicy::assign(ctx.store, id, a.as_ref()).await?;
+    }
     if b.has("ActiveSyncAllowedDeviceIDs")
         || b.has("ActiveSyncBlockedDeviceIDs")
         || b.has("ActiveSyncDebugLogging")
     {
-        let mut eas = crate::activesync::load_user(ctx.store, id).await?;
+        let mut eas = crate::activesync::edit_user(ctx.store, id).await?;
         if let Some(m) = b.multi("ActiveSyncAllowedDeviceIDs") {
             eas.allowed_device_ids =
                 super::common::apply_multi(std::mem::take(&mut eas.allowed_device_ids), m);
@@ -433,6 +555,7 @@ pub(crate) async fn set_cas_mailbox(ctx: &mut Ctx<'_>, b: Bound) -> Result<Out, 
         if let Some(v) = b.bool("ActiveSyncDebugLogging") {
             eas.debug_logging = v;
         }
+        super::common::mark_replaced(&b, &mut eas, &[("ActiveSyncAllowedDeviceIDs", "/allowed_device_ids".into()), ("ActiveSyncBlockedDeviceIDs", "/blocked_device_ids".into())]);
         crate::activesync::save_user(ctx.store, id, &eas).await?;
     }
     Ok(Out::none())

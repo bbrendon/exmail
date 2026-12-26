@@ -181,7 +181,7 @@ async fn get_sharing_permissions_inner(r: &Req, acct: &Account, req: &Value) -> 
 
 /// The internal domains of the organization (`CachedOrganizationConfiguration.Domains.IsInternal`).
 fn is_internal_domain(r: &Req, domain: &str) -> bool {
-    r.state.config.domains.iter().any(|d| d.eq_ignore_ascii_case(domain))
+    r.state.accepted_domains().is_internal(domain)
 }
 
 /// `SmtpAddress.IsValidSmtpAddress`.

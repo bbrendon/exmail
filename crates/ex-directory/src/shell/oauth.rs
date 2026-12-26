@@ -298,7 +298,7 @@ fn domain_names(items: Vec<String>) -> Vec<String> {
 
 pub(crate) async fn new_auth_server(ctx: &mut Ctx<'_>, b: Bound) -> Result<Out, Error> {
     let name = b.str("Name").unwrap_or_default().to_owned();
-    let mut all = ctx.store.auth_servers().await?;
+    let mut all = ctx.store.edit_auth_servers().await?;
     if all.iter().any(|s| same(&s.name, &name)) {
         return Err(exists(ctx, &name, SERVERS));
     }
@@ -344,7 +344,7 @@ pub(crate) async fn new_auth_server(ctx: &mut Ctx<'_>, b: Bound) -> Result<Out, 
         validate_realm_and_uniqueness(&all, None, &s)?;
     }
     all.push(s.clone());
-    ctx.store.set_auth_servers(&all).await?;
+    ctx.store.save_auth_servers(&all).await?;
     Ok(Out::table(vec![server_obj(&s)], VIEW_SERVER))
 }
 
@@ -369,7 +369,7 @@ pub(crate) async fn get_auth_server(ctx: &mut Ctx<'_>, b: Bound) -> Result<Out, 
 
 pub(crate) async fn set_auth_server(ctx: &mut Ctx<'_>, b: Bound) -> Result<Out, Error> {
     let ident = b.str("Identity").unwrap_or_default().to_owned();
-    let mut all = ctx.store.auth_servers().await?;
+    let mut all = ctx.store.edit_auth_servers().await?;
     let Some(idx) = all.iter().position(|s| same(&s.name, &ident)) else {
         return Err(not_found(ctx, &ident));
     };
@@ -418,18 +418,19 @@ pub(crate) async fn set_auth_server(ctx: &mut Ctx<'_>, b: Bound) -> Result<Out, 
         validate_default_endpoint(ctx, &all, Some(idx), &s)?;
     }
     all[idx] = s;
-    ctx.store.set_auth_servers(&all).await?;
+    super::common::mark_replaced(&b, &mut all, &[("DomainName", format!("/{idx}/domain_names"))]);
+    ctx.store.save_auth_servers(&all).await?;
     Ok(Out::none())
 }
 
 pub(crate) async fn remove_auth_server(ctx: &mut Ctx<'_>, b: Bound) -> Result<Out, Error> {
     let ident = b.str("Identity").unwrap_or_default().to_owned();
-    let mut all = ctx.store.auth_servers().await?;
+    let mut all = ctx.store.edit_auth_servers().await?;
     let Some(pos) = all.iter().position(|s| same(&s.name, &ident)) else {
         return Err(not_found(ctx, &ident));
     };
     all.remove(pos);
-    ctx.store.set_auth_servers(&all).await?;
+    ctx.store.save_auth_servers(&all).await?;
     Ok(Out::none())
 }
 
@@ -491,7 +492,7 @@ fn switch_value(b: &Bound, name: &str) -> bool {
 
 pub(crate) async fn new_auth_policy(ctx: &mut Ctx<'_>, b: Bound) -> Result<Out, Error> {
     let name = b.str("Name").unwrap_or_default().to_owned();
-    let mut all = ctx.store.auth_policies().await?;
+    let mut all = ctx.store.edit_auth_policies().await?;
     if all.iter().any(|p| same(&p.name, &name)) {
         return Err(exists(ctx, &name, POLICIES));
     }
@@ -518,7 +519,7 @@ pub(crate) async fn new_auth_policy(ctx: &mut Ctx<'_>, b: Bound) -> Result<Out, 
         ));
     }
     all.push(p.clone());
-    ctx.store.set_auth_policies(&all).await?;
+    ctx.store.save_auth_policies(&all).await?;
     Ok(Out::list(vec![policy_obj(&p)]))
 }
 
@@ -540,7 +541,7 @@ pub(crate) async fn get_auth_policy(ctx: &mut Ctx<'_>, b: Bound) -> Result<Out, 
 
 pub(crate) async fn set_auth_policy(ctx: &mut Ctx<'_>, b: Bound) -> Result<Out, Error> {
     let ident = b.str("Identity").unwrap_or_default().to_owned();
-    let mut all = ctx.store.auth_policies().await?;
+    let mut all = ctx.store.edit_auth_policies().await?;
     let Some(idx) = all.iter().position(|p| same(&p.name, &ident)) else {
         return Err(not_found(ctx, &ident));
     };
@@ -571,18 +572,18 @@ pub(crate) async fn set_auth_policy(ctx: &mut Ctx<'_>, b: Bound) -> Result<Out, 
         }
     }
     all[idx] = p;
-    ctx.store.set_auth_policies(&all).await?;
+    ctx.store.save_auth_policies(&all).await?;
     Ok(Out::none())
 }
 
 pub(crate) async fn remove_auth_policy(ctx: &mut Ctx<'_>, b: Bound) -> Result<Out, Error> {
     let ident = b.str("Identity").unwrap_or_default().to_owned();
-    let mut all = ctx.store.auth_policies().await?;
+    let mut all = ctx.store.edit_auth_policies().await?;
     let Some(pos) = all.iter().position(|p| same(&p.name, &ident)) else {
         return Err(not_found(ctx, &ident));
     };
     all.remove(pos);
-    ctx.store.set_auth_policies(&all).await?;
+    ctx.store.save_auth_policies(&all).await?;
     Ok(Out::none())
 }
 
@@ -732,16 +733,27 @@ fn org_obj(o: &ex_store::OAuthOrgRec, adfs: &ex_store::AdfsConfig, activity: (bo
         )
 }
 
+/// The MailTips properties of `Get-OrganizationConfig` (`OrganizationConfigSchema.MailTips*`).
+fn mailtips_cells(o: Obj, t: &ex_store::MailTipsOrg) -> Obj {
+    o.with("MailTipsAllTipsEnabled", Cell::Bool(t.all_tips_enabled))
+        .with("MailTipsExternalRecipientsTipsEnabled", Cell::Bool(t.external_recipients_tips_enabled))
+        .with("MailTipsGroupMetricsEnabled", Cell::Bool(t.group_metrics_enabled))
+        .with("MailTipsLargeAudienceThreshold", Cell::text(t.large_audience_threshold.to_string()))
+        .with("MailTipsMailboxSourcedTipsEnabled", Cell::Bool(t.mailbox_sourced_tips_enabled))
+}
+
 pub(crate) async fn get_organization_config(ctx: &mut Ctx<'_>, _b: Bound) -> Result<Out, Error> {
     let o = ctx.store.oauth_org().await?;
     let adfs = ctx.store.adfs_config().await?;
     let activity = ctx.store.activity_timeout().await?;
-    Ok(Out::list(vec![org_obj(&o, &adfs, activity)]))
+    let tips = ctx.store.mailtips_org().await?;
+    Ok(Out::list(vec![mailtips_cells(org_obj(&o, &adfs, activity), &tips)]))
 }
 
 pub(crate) async fn set_organization_config(ctx: &mut Ctx<'_>, b: Bound) -> Result<Out, Error> {
-    let mut o = ctx.store.oauth_org().await?;
+    let mut o = ctx.store.edit_oauth_org().await?;
     let mut adfs = ctx.store.adfs_config().await?;
+    let adfs_before = adfs.clone();
     let touched = ADFS_PARAMS.iter().any(|n| b.has(n));
 
     // The parameter setters (`ADOrganizationConfig`): a value the property's constraints refuse is a binding error.
@@ -781,6 +793,24 @@ pub(crate) async fn set_organization_config(ctx: &mut Ctx<'_>, b: Bound) -> Resu
         interval = Some(d.as_secs());
     }
     let enabled = b.bool("ActivityBasedAuthenticationTimeoutEnabled");
+    let mut tips = ctx.store.mailtips_org().await?;
+    let tips_before = tips;
+    if let Some(n) = b.int("MailTipsLargeAudienceThreshold") {
+        if !(0..=i64::from(ex_store::mailtips::MAX_LARGE_AUDIENCE_THRESHOLD)).contains(&n) {
+            return Err(bind_error("MailTipsLargeAudienceThreshold", &format!("The property, ({n}), is out of range. The valid range is from 0 to {}.", ex_store::mailtips::MAX_LARGE_AUDIENCE_THRESHOLD)));
+        }
+        tips.large_audience_threshold = n as u32;
+    }
+    for (name, field) in [
+        ("MailTipsAllTipsEnabled", &mut tips.all_tips_enabled),
+        ("MailTipsExternalRecipientsTipsEnabled", &mut tips.external_recipients_tips_enabled),
+        ("MailTipsGroupMetricsEnabled", &mut tips.group_metrics_enabled),
+        ("MailTipsMailboxSourcedTipsEnabled", &mut tips.mailbox_sourced_tips_enabled),
+    ] {
+        if let Some(v) = b.bool(name) {
+            *field = v;
+        }
+    }
 
     if let Some(v) = b.bool("OAuth2ClientProfileEnabled") {
         o.oauth2_client_profile_enabled = v;
@@ -805,9 +835,11 @@ pub(crate) async fn set_organization_config(ctx: &mut Ctx<'_>, b: Bound) -> Resu
             ));
         }
     }
-    ctx.store.set_oauth_org(&o).await?;
+    ctx.store.save_oauth_org(&o).await?;
+    ctx.store.change_mailtips_org(&tips_before, &tips).await?;
     if touched {
-        ctx.store.set_adfs_config(&adfs).await?;
+        let (audiences, thumbprints) = (super::common::is_replaced(&b, "AdfsAudienceUris"), super::common::is_replaced(&b, "AdfsSignCertificateThumbprints"));
+        ctx.store.change_adfs_config(&adfs_before, &adfs, audiences, thumbprints).await?;
     }
     if enabled.is_some() || interval.is_some() {
         ctx.store

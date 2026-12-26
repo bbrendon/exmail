@@ -33,7 +33,7 @@ fn identity(ctx: &Ctx<'_>) -> String {
 /// `ExchangeVirtualDirectory` identity: the name, or `SERVER\name`.
 fn matches(ctx: &Ctx<'_>, ident: &str) -> bool {
     let i = ident.trim();
-    i.eq_ignore_ascii_case(NAME) || i.eq_ignore_ascii_case(&identity(ctx))
+    i.eq_ignore_ascii_case(NAME) || i.eq_ignore_ascii_case(&identity(ctx)) || super::vdir::is_guid(ctx, "owa", i)
 }
 
 fn object(ctx: &Ctx<'_>, a: &OwaVdirAuth) -> Obj {
@@ -43,7 +43,7 @@ fn object(ctx: &Ctx<'_>, a: &OwaVdirAuth) -> Obj {
         .split('.')
         .map(|l| format!("DC={l}"))
         .collect();
-    Obj::new()
+    let o = Obj::new()
         .with("Name", Cell::text(NAME))
         .with("Server", Cell::text(server(ctx)))
         .with("OwaVersion", Cell::text("Exchange2013"))
@@ -56,7 +56,10 @@ fn object(ctx: &Ctx<'_>, a: &OwaVdirAuth) -> Obj {
         .with("IsValid", Cell::Bool(true))
         .with("ExchangeVersion", Cell::text("0.20 (15.0.0.0)"))
         .with("DistinguishedName", Cell::text(format!("CN={NAME},CN={},CN=Servers,CN=Exchange Administrative Group (FYDIBOHF23SPDLT),CN=Administrative Groups,CN=First Organization,CN=Microsoft Exchange,CN=Services,CN=Configuration,{}", server(ctx), dc.join(","))))
-        .with("ObjectState", Cell::text("Unchanged"))
+        .with("ObjectState", Cell::text("Unchanged"));
+    let methods = [(a.basic.unwrap_or(true), "Basic"), (a.forms.unwrap_or(true), "Fba"), (a.windows.unwrap_or(true), "Ntlm"), (a.adfs.unwrap_or(false), "Adfs"), (a.oauth.unwrap_or(false), "OAuth")];
+    let o = o.with("InternalAuthenticationMethods", Cell::multi(methods.iter().filter(|m| m.0).map(|m| m.1.to_owned()).collect::<Vec<_>>()));
+    super::vdir::common_properties(ctx, o, "owa")
 }
 
 fn not_found(ctx: &Ctx<'_>, ident: &str) -> Error {
@@ -67,14 +70,12 @@ fn not_found(ctx: &Ctx<'_>, ident: &str) -> Error {
 }
 
 pub(crate) async fn get_owa_virtual_directory(ctx: &mut Ctx<'_>, b: Bound) -> Result<Out, Error> {
-    if let Some(s) = b.str("Server") {
-        let host = ctx.env.hostname.as_str();
-        let short = host.split('.').next().unwrap_or(host);
-        if !s.eq_ignore_ascii_case(host) && !s.eq_ignore_ascii_case(short) {
-            return Err(Error::new(format!(
-                "Exchange server \"{s}\" was not found. Please make sure you typed the name correctly."
-            )));
-        }
+    if let Some(s) = b.str("Server")
+        && !super::server::matches_server(ctx, s)
+    {
+        return Err(Error::new(format!(
+            "Exchange server \"{s}\" was not found. Please make sure you typed the name correctly."
+        )));
     }
     if let Some(ident) = b.str("Identity")
         && !matches(ctx, ident)
@@ -82,7 +83,8 @@ pub(crate) async fn get_owa_virtual_directory(ctx: &mut Ctx<'_>, b: Bound) -> Re
         return Err(not_found(ctx, ident));
     }
     let a = ctx.store.owa_vdir_auth().await?;
-    Ok(Out::table(vec![object(ctx, &a)], VIEW))
+    let urls = ctx.store.vdir_urls().await?;
+    Ok(Out::table(vec![super::vdir::url_cells(ctx, object(ctx, &a), &urls, "owa")], VIEW))
 }
 
 pub(crate) async fn set_owa_virtual_directory(ctx: &mut Ctx<'_>, b: Bound) -> Result<Out, Error> {
@@ -90,6 +92,8 @@ pub(crate) async fn set_owa_virtual_directory(ctx: &mut Ctx<'_>, b: Bound) -> Re
     if !matches(ctx, ident) {
         return Err(not_found(ctx, ident));
     }
+    let changes = super::vdir::url_changes(&b)?;
+    super::vdir::warn_web_app_urls(ctx, "owa", "ecp", &changes, "You've changed the InternalURL or ExternalURL for the OWA virtual directory. Please make the same change for the ECP virtual directory in the same website.").await?;
     let cur = ctx.store.owa_vdir_auth().await?;
     let mut new = cur;
     for (param, slot) in [
@@ -118,7 +122,8 @@ pub(crate) async fn set_owa_virtual_directory(ctx: &mut Ctx<'_>, b: Bound) -> Re
             "You can't enable both OAuth and ADFS authentication together. Re-run command to ensure only one of them is being enabled.",
         ));
     }
-    ctx.store.set_owa_vdir_auth(&new).await?;
+    ctx.store.change_owa_vdir_auth(&cur, &new).await?;
+    super::vdir::store_urls(ctx, "owa", &changes).await?;
     let on = |v: Option<bool>, d: bool| v.unwrap_or(d);
     if !on(new.basic, true)
         && !on(new.windows, true)

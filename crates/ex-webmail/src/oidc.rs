@@ -98,7 +98,7 @@ fn cookie(parts: &Parts, name: &str) -> Option<String> {
 
 fn redirect_uri(state: &AppState, parts: &Parts) -> String {
     let host = parts.headers.get(header::HOST).and_then(|v| v.to_str().ok());
-    format!("{}{CALLBACK_PATH}", ex_http::oauth::trusted_base(&state.config, host))
+    format!("{}{CALLBACK_PATH}", ex_http::oauth::trusted_base(&state.config, &state.accepted_domains().names(), host))
 }
 
 /// A page to return to after sign-in: a path under `/mail/` (no `//`, no backslash, no control characters).
@@ -233,6 +233,14 @@ async fn callback(state: &AppState, parts: &Parts) -> Response {
         Mapped::StoreError => return failure(StatusCode::INTERNAL_SERVER_ERROR, MSG_FAILED),
         Mapped::NoMailbox => return failure(StatusCode::FORBIDDEN, MSG_NO_MAILBOX),
     };
+    match crate::access::allowed(state, account.id).await {
+        Ok(true) => {}
+        Ok(false) => return failure(StatusCode::FORBIDDEN, crate::access::MESSAGE),
+        Err(e) => {
+            tracing::error!(error = %e, "protocol switches");
+            return failure(StatusCode::INTERNAL_SERVER_ERROR, MSG_FAILED);
+        }
+    }
     let tag = session::password_tag(account.password_hash.as_deref());
     let Some((token, _csrf)) = session::sessions(&state.config.data_dir).create_oidc(account.id, tag).await else {
         tracing::error!("no random numbers for a web mail session");

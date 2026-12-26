@@ -28,6 +28,8 @@ const EC_SEND_AS_DENIED: u32 = 0x0000_04DC;
 /// `ecQuotaExceeded` (1241) and `ecShutoffQuotaExceeded` (1245): Exchange `ErrorCodeValue`, same numbers on the wire.
 const EC_QUOTA_EXCEEDED: u32 = 0x0000_04D9;
 const EC_SHUTOFF_QUOTA_EXCEEDED: u32 = 0x0000_04DD;
+/// `ecMaxSubmissionExceeded` (1242): a message over the public folder's `MaxItemSize`.
+const EC_MAX_SUBMISSION_EXCEEDED: u32 = 0x0000_04DA;
 
 
 const SAVE_FORCE: u8 = 0x08;
@@ -1271,7 +1273,17 @@ impl EmsmdbSession {
         let item = env.store().item(env.account(), item_id).await.map_err(|_| EC_NOT_FOUND)?;
         let raw = env.store().item_content(&item).await.map_err(|_| EC_ERROR)?;
         let account = env.account_record().await.ok_or(EC_ERROR)?;
-        let sent = ex_smtp::submit(&env.state, &account, &raw, &recipients).await.map_err(|e| {
+        // The voting reply of a moderator carries PidLidVerbResponse and PidTagReportTag to the arbitration
+        // mailbox in the TNEF of the submission (`SubmissionItemBase.CopyContentTo`); here they travel in process.
+        let vote = {
+            let ov = env.store().item_overlay(env.account(), item_id).await.map(|b| pv::from_blobs(&b)).unwrap_or_default();
+            let response = env.named.id_of(&crate::named_defs::LID_VERB_RESPONSE).and_then(|id| match ov.get(&id) {
+                Some(PropValue::Unicode(s)) if !s.is_empty() => Some(s.clone()),
+                _ => None,
+            });
+            response.map(|response| ex_smtp::Vote { response, report_tag: if let Some(PropValue::Binary(b)) = ov.get(&0x0031) { b.clone() } else { Vec::new() } })
+        };
+        let sent = ex_smtp::submit_vote(&env.state, &account, &raw, &recipients, vote).await.map_err(|e| {
             tracing::info!(error = ?e, "MAPI submit refused");
             match e {
                 ex_smtp::SubmitError::SendAsDenied => EC_SEND_AS_DENIED,
@@ -1548,6 +1560,33 @@ pub(crate) fn person_from(props: &PropMap, name_id: u16, addr_id: u16, type_id: 
     Some((name, addr, is_ex))
 }
 
+/// The sender or the sent-representing person of a message the client wrote. An SMTP sender comes without
+/// `PidTagSenderEmailAddress`: Outlook writes the name, the one-off entry id (`PidTagSentRepresentingEntryId`), the search key
+/// and `PidTagSentRepresentingSmtpAddress` (a cross-store copy in a cached-mode profile sends exactly these), so the address is
+/// the SMTP address property, else the one-off entry id's address.
+// The store keeps the sender properties as the client wrote them (`MapiMessage.InternalSetOneProp`); the address is
+// what `OneOffEntryId` / the SMTP address properties carry, not the mailbox the message is saved in.
+// Dump of a cross-store copy (CreateMessage + SetProperties on the archive logon): 0x0042, 0x0041, 0x003B, 0x5D02 and no 0x0065.
+pub(crate) async fn resolve_sender(env: &Env, props: &PropMap, ids: (u16, u16, u16, u16, u16)) -> Option<Person> {
+    let (name_id, addr_id, type_id, smtp_id, entry_id) = ids;
+    let base = person_from(props, name_id, addr_id, type_id);
+    if let Some(p) = base.clone().filter(|p| !p.1.is_empty()) {
+        return Some(resolve_person(env, p).await);
+    }
+    let name = base.map(|p| p.0).unwrap_or_default();
+    if let Some(email) = text_of(props.get(&smtp_id)).filter(|s| !s.is_empty()) {
+        return Some(Person { name, email });
+    }
+    if let Some(PropValue::Binary(b)) = props.get(&entry_id)
+        && let Some((n, kind, addr)) = pv::parse_one_off(b)
+        && kind.eq_ignore_ascii_case("SMTP")
+        && !addr.is_empty()
+    {
+        return Some(Person { name: if name.is_empty() { n } else { name }, email: addr });
+    }
+    (!name.is_empty()).then_some(Person { name, email: String::new() })
+}
+
 pub(crate) async fn resolve_person(env: &Env, p: (String, String, bool)) -> Person {
     let (name, addr, is_ex) = p;
     if is_ex && let Some((n, e)) = resolve_dn(env, &addr).await {
@@ -1729,13 +1768,12 @@ async fn save_inner(env: &Env, m: &mut MsgObj) -> Result<i64, u32> {
             _ => {}
         }
         // Addressing.
-        let represented = person_from(&pending, 0x0042, 0x0065, 0x0064);
-        let sender = person_from(&pending, 0x0C1A, 0x0C1F, 0x0C1E);
+        let represented = resolve_sender(env, &pending, (0x0042, 0x0065, 0x0064, 0x5D02, 0x0041)).await;
+        let sender = resolve_sender(env, &pending, (0x0C1A, 0x0C1F, 0x0C1E, 0x5D01, 0x0C19)).await;
         if let Some(p) = represented.clone() {
-            doc.from = Some(resolve_person(env, p).await);
+            doc.from = Some(p);
         }
         if let Some(p) = sender {
-            let p = resolve_person(env, p).await;
             if doc.from.is_none() {
                 doc.from = Some(p.clone());
             } else if doc.from.as_ref().is_some_and(|f| !f.email.eq_ignore_ascii_case(&p.email)) {
@@ -1980,9 +2018,13 @@ async fn save_inner(env: &Env, m: &mut MsgObj) -> Result<i64, u32> {
             store.create_message(account, m.folder, new).await
         }
     }
-    .map_err(|e| {
-        tracing::warn!(error = %e, "saving message failed");
-        EC_ERROR
+    .map_err(|e| match e {
+        ex_store::Error::QuotaExceeded(ex_store::QuotaKind::PublicFolder) => EC_QUOTA_EXCEEDED,
+        ex_store::Error::QuotaExceeded(ex_store::QuotaKind::PublicFolderItemSize) => EC_MAX_SUBMISSION_EXCEEDED,
+        e => {
+            tracing::warn!(error = %e, "saving message failed");
+            EC_ERROR
+        }
     })?;
 
     let id = item.id;

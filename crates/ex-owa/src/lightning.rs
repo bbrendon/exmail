@@ -129,6 +129,7 @@ pub async fn unseen(state: &AppState, acct: &Account) -> Value {
     let stored = state.store.get_config(acct.id, KEY).await.ok().flatten();
     let created = stored.is_none();
     let mut st = object_of(stored);
+    let read = st.clone();
     let removed: Vec<i64> = st.get("Removed").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_i64).collect()).unwrap_or_default();
     let begins = st.get("BeginRollingDate").cloned().unwrap_or_else(|| json!({}));
     let now = Utc::now();
@@ -173,7 +174,7 @@ pub async fn unseen(state: &AppState, acct: &Account) -> Value {
         }
     }
     if changed {
-        let _ = state.store.set_config(acct.id, KEY, Some(&Value::Object(st))).await;
+        let _ = state.store.save_config_object(acct.id, KEY, read, st, ex_store::Shape::Record(&[]), &[]).await;
     }
     if shown.is_empty() {
         return json!({"Identities": null, "UnseenItems": null});
@@ -201,6 +202,7 @@ pub async fn update_lightning(r: &Req, acct: &Account, req: &Value) -> Answer {
     }
     let Ok(Some(stored)) = r.state.store.get_config(acct.id, KEY).await else { return Answer::Json(json!(true)) };
     let mut st = object_of(Some(stored));
+    let read = st.clone();
     let mut removed: Vec<i64> = st.get("Removed").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_i64).collect()).unwrap_or_default();
     let mut last_shown = object_of(st.remove("LastShownDate"));
     let mut begins = object_of(st.remove("BeginRollingDate"));
@@ -234,7 +236,8 @@ pub async fn update_lightning(r: &Req, acct: &Account, req: &Value) -> Answer {
     st.insert("LastShownDate".into(), Value::Object(last_shown));
     st.insert("BeginRollingDate".into(), Value::Object(begins));
     st.insert("Removed".into(), json!(removed));
-    if r.state.store.set_config(acct.id, KEY, Some(&Value::Object(st))).await.is_err() {
+    let shape = ex_store::Shape::Record(&[("LastShownDate", ex_store::Shape::Record(&[])), ("BeginRollingDate", ex_store::Shape::Record(&[]))]);
+    if r.state.store.save_config_object(acct.id, KEY, read, st, shape, &[]).await.is_err() {
         return Answer::Fault("StorageTransientException", "An internal server error occurred. The operation failed.");
     }
     Answer::Json(json!(true))

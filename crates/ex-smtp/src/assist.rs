@@ -90,7 +90,7 @@ impl Host for SmtpHost {
         Some(ex_assist::DistributionList { key: format!("group:{id}"), members, unified_group: false })
     }
     fn default_domain(&self) -> Option<String> {
-        self.state.config.domains.first().cloned()
+        self.state.default_domain()
     }
     fn send<'a>(&'a self, acting: i64, raw: Vec<u8>, recipients: Vec<String>) -> BoxFut<'a, Result<(), String>> {
         Box::pin(async move {

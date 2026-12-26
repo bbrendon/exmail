@@ -249,7 +249,7 @@ fn policy_protocol(p: Protocol) -> Option<&'static str> {
         Protocol::MapiEmsmdb | Protocol::MapiNspi => "Mapi",
         Protocol::Oab => "OfflineAddressBook",
         Protocol::RpcHttp => "Rpc",
-        Protocol::Owa => return None,
+        Protocol::Owa | Protocol::Ecp => return None,
     })
 }
 
@@ -427,7 +427,7 @@ pub fn allowed_scopes(p: Protocol) -> &'static [&'static str] {
             "EAS.AccessAsUser.All",
             "EWS.AccessAsUser.All",
         ],
-        Protocol::Ews | Protocol::Autodiscover | Protocol::RpcHttp | Protocol::Owa => &["*"],
+        Protocol::Ews | Protocol::Autodiscover | Protocol::RpcHttp | Protocol::Owa | Protocol::Ecp => &["*"],
     }
 }
 

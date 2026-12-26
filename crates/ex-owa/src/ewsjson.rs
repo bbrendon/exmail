@@ -252,11 +252,35 @@ fn load(s: &mut Schema, xsd: &str, prefix: char) {
     }
 }
 
+/// The EWS types plus the response objects only OWA's JSON service has (they are data contracts of Exchange's
+/// `Microsoft.Exchange.Services.Core.Types`, not in the public XSD): `ApproveRequestItem` and `RejectRequestItem` (both
+/// `ResponseObjectType` with nothing added) and `VotingResponseItem` (`Response`), accepted by `CreateItem`.
+fn types_xsd() -> String {
+    const CHOICE: &str = "<xs:element name=\"PostItem\" type=\"t:PostItemType\"/>";
+    let extra = format!(
+        "{CHOICE}<xs:element name=\"ApproveRequestItem\" type=\"t:ApproveRequestItemType\"/><xs:element name=\"RejectRequestItem\" type=\"t:RejectRequestItemType\"/><xs:element name=\"VotingResponseItem\" type=\"t:VotingResponseItemType\"/>"
+    );
+    let types = "<xs:complexType name=\"ApproveRequestItemType\"><xs:complexContent><xs:extension base=\"t:WellKnownResponseObjectType\"/></xs:complexContent></xs:complexType>\
+        <xs:complexType name=\"RejectRequestItemType\"><xs:complexContent><xs:extension base=\"t:WellKnownResponseObjectType\"/></xs:complexContent></xs:complexType>\
+        <xs:complexType name=\"VotingResponseItemType\"><xs:complexContent><xs:extension base=\"t:WellKnownResponseObjectType\"><xs:sequence><xs:element name=\"Response\" type=\"xs:string\" minOccurs=\"0\"/></xs:sequence></xs:extension></xs:complexContent></xs:complexType>";
+    // The choice of `NonEmptyArrayOfAllItemsType` (what `CreateItem.Items` is).
+    let mut x = String::from(TYPES_XSD);
+    if let Some(at) = x.find("name=\"NonEmptyArrayOfAllItemsType\"")
+        && let Some(rel) = x[at..].find(CHOICE)
+    {
+        x.replace_range(at + rel..at + rel + CHOICE.len(), &extra);
+    }
+    if let Some(end) = x.rfind("</xs:schema>") {
+        x.insert_str(end, types);
+    }
+    x
+}
+
 pub fn schema() -> &'static Schema {
     static S: OnceLock<Schema> = OnceLock::new();
     S.get_or_init(|| {
         let mut s = Schema::default();
-        load(&mut s, TYPES_XSD, 't');
+        load(&mut s, &types_xsd(), 't');
         load(&mut s, MESSAGES_XSD, 'm');
         s
     })
@@ -403,7 +427,10 @@ pub fn xml_to_json(d: &Dom, ty: &str, typed: bool) -> Value {
             .iter()
             .map(|c| {
                 let cty = elems.iter().find(|e| e.name == c.name).map_or("xs:string", |e| e.ty.as_str());
-                xml_to_json(c, cty, matches!(ty, "ArrayOfResponseMessagesType" | "NonEmptyArrayOfResponseObjectsType" | "ArrayOfRealItemsType") || s.has_derived(cty))
+                // The arrays of items are declared as `ItemType`, so every item names its type, also one that
+                // nothing extends (`MeetingRequestMessageType`: without it OWA offers no Accept and Decline).
+                let item = elems.len() > 1 && s.derives_from(cty, "ItemType");
+                xml_to_json(c, cty, matches!(ty, "ArrayOfResponseMessagesType" | "NonEmptyArrayOfResponseObjectsType" | "ArrayOfRealItemsType") || item || s.has_derived(cty))
             })
             .collect();
         return if ty == "ArrayOfResponseMessagesType" {
@@ -525,7 +552,12 @@ fn emit(out: &mut String, prefix: char, name: &str, v: &Value, ty: &str) {
                     }
                     other => match other.get("__type").and_then(Value::as_str).and_then(|t| t.split(':').next()).and_then(path_elem) {
                         Some(p) if ed.name == "Path" => emit(out, p.prefix, &p.name, other, &p.ty),
-                        _ => emit(out, ed.prefix, &ed.name, other, &ed.ty),
+                        _ => {
+                            emit(out, ed.prefix, &ed.name, other, &ed.ty);
+                            if matches!(ty.as_str(), "SetItemFieldType" | "AppendToItemFieldType") {
+                                add_json_only_members(out, ed, other);
+                            }
+                        }
                     },
                 }
             }
@@ -543,6 +575,28 @@ fn emit(out: &mut String, prefix: char, name: &str, v: &Value, ty: &str) {
                 out.push_str(&format!("</{prefix}:{name}>"));
             }
         }
+    }
+}
+
+/// The object of a `SetItemField` / `AppendToItemField` may hold a member the EWS schema lacks: OWA's JSON contract has more
+/// (`DocLinks`, `MentionsEx`: `[XmlIgnore]` or newer `[DataMember]`s of `ItemType`). Exchange counts it as the one property of
+/// the change (an empty array included, null not), so it must reach the property check: it is written as an empty element
+/// before the object's end tag. Only names that are a property path count; the serializer ignores unknown members.
+fn add_json_only_members(out: &mut String, elem: &ElemDef, obj: &Value) {
+    let s = schema();
+    let Value::Object(o) = obj else { return };
+    let ty = actual_type(s, &elem.ty, o);
+    let elems = s.elems(&ty);
+    let attrs = s.attrs(&ty);
+    let extra: String = o
+        .iter()
+        .filter(|(k, v)| !v.is_null() && !elems.iter().any(|e| e.name == **k) && !attrs.iter().any(|(n, _)| n == *k))
+        .filter(|(k, _)| field_uri_table().values().any(|u| u.split_once(':').is_some_and(|(_, n)| n == k.as_str())))
+        .map(|(k, _)| format!("<t:{k}></t:{k}>"))
+        .collect();
+    let end = format!("</{}:{}>", elem.prefix, elem.name);
+    if !extra.is_empty() && out.ends_with(&end) {
+        out.insert_str(out.len() - end.len(), &extra);
     }
 }
 
@@ -612,6 +666,66 @@ fn flatten_target_folder_ids(v: &mut Value) {
     }
 }
 
+/// `Recurrence` is `{"RecurrencePattern": {...}, "RecurrenceRange": {...}}` in the JSON contract; in the XML form each is an
+/// element named after its type (`<t:DailyRecurrence>`, `<t:EndDateRecurrence>`).
+fn flatten_recurrence(v: &mut Value) {
+    match v {
+        Value::Object(o) => {
+            for member in ["RecurrencePattern", "RecurrenceRange"] {
+                let name = o.get(member).and_then(|m| m.get("__type")).and_then(Value::as_str).and_then(|t| t.split(':').next()).map(str::to_owned);
+                if let Some(name) = name
+                    && let Some(m) = o.remove(member)
+                {
+                    o.insert(name, m);
+                }
+            }
+            o.values_mut().for_each(flatten_recurrence);
+        }
+        Value::Array(a) => a.iter_mut().for_each(flatten_recurrence),
+        _ => {}
+    }
+}
+
+/// Two members of a calendar item have another name in the JSON contract: the show-as state `FreeBusyType` is the XML
+/// element `LegacyFreeBusyStatus`, and a `Location` object is the `EnhancedLocation` (the XML `Location` is a string).
+fn rename_calendar_members(v: &mut Value) {
+    match v {
+        Value::Object(o) => {
+            if o.get("__type").and_then(Value::as_str).is_some_and(|t| t.starts_with("CalendarItem:"))
+                && let Some(x) = o.remove("FreeBusyType")
+            {
+                o.insert("LegacyFreeBusyStatus".into(), x);
+            }
+            if o.get("__type").and_then(Value::as_str).is_some_and(|t| t.starts_with("CalendarItem:"))
+                && o.get("Location").is_some_and(Value::is_object)
+                && let Some(x) = o.remove("Location")
+            {
+                o.insert("EnhancedLocation".into(), x);
+            }
+            o.values_mut().for_each(rename_calendar_members);
+        }
+        Value::Array(a) => a.iter_mut().for_each(rename_calendar_members),
+        _ => {}
+    }
+}
+
+/// The client writes `ConversationAction.RetentionPolicyType` as the number of the enum (`RetentionType`: Delete, Archive),
+/// which the data contract takes and the EWS schema does not.
+fn name_retention_types(body: &mut Value) {
+    let Some(actions) = body.get_mut("ConversationActions").and_then(Value::as_array_mut) else { return };
+    for a in actions {
+        if let Some(t) = a.get_mut("RetentionPolicyType")
+            && let Some(name) = match t.as_u64() {
+                Some(0) => Some("Delete"),
+                Some(1) => Some("Archive"),
+                _ => None,
+            }
+        {
+            *t = Value::String(name.to_owned());
+        }
+    }
+}
+
 /// OWA's JSON requests carry a few members whose EWS XML form is another element: `Paging` (a `BasePagingType`) is
 /// `IndexedPageItemView` / `IndexedPageFolderView` / `FractionalPageItemView` / `FractionalPageFolderView` /
 /// `CalendarView` (`Services.Core.Types.FindItemRequest`, `FindFolderRequest`, `IndexedPageView`, `FractionalPageView`,
@@ -620,6 +734,11 @@ fn flatten_target_folder_ids(v: &mut Value) {
 pub fn owa_members_to_ews(action: &str, body: &mut Value) {
     map_field_uris(body);
     flatten_target_folder_ids(body);
+    flatten_recurrence(body);
+    rename_calendar_members(body);
+    if action == "ApplyConversationAction" {
+        name_retention_types(body);
+    }
     let Some(o) = body.as_object_mut() else { return };
     if let Some(Value::Object(p)) = o.remove("Paging") {
         let kind = p.get("__type").and_then(Value::as_str).and_then(|t| t.split(':').next()).unwrap_or("");

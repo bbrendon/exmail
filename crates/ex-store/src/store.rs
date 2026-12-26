@@ -5,9 +5,12 @@ use crate::{
 };
 use chrono::{DateTime, Utc};
 use sqlx::{
-    Sqlite, SqlitePool, Transaction,
+    SqlitePool,
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous},
 };
+use crate::writer::{Holder, WriteTx};
+use std::future::Future;
+use std::panic::Location;
 use std::path::Path;
 
 /// Item rows loaded by the listing calls since the process started (read by the benches; a diagnostic, not state).
@@ -47,20 +50,49 @@ pub struct ChangeEvent {
     pub modseq: i64,
 }
 
+/// The id of the next account: above every id there is and every id that was ever removed. State outside this
+/// database (ActiveSync devices, web sessions, logon cookies) names a mailbox by its id, so an id is never reused.
+// A new mailbox gets a new ExchangeGuid; nothing of a removed one can be taken for it.
+pub(crate) const NEXT_ACCOUNT_ID: &str = "(SELECT max(coalesce(max(id), 0), \
+     coalesce((SELECT CAST(value AS INTEGER) FROM dir_meta WHERE key = 'account.last_id'), 0)) + 1 FROM account_all)";
+
+/// Records that `id` was used, before its account row is deleted.
+pub(crate) async fn retire_account_id(tx: &mut sqlx::SqliteConnection, id: i64) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO dir_meta (key, value) VALUES ('account.last_id', ?) ON CONFLICT (key) DO UPDATE \
+         SET value = excluded.value WHERE CAST(excluded.value AS INTEGER) > CAST(value AS INTEGER)",
+    )
+    .bind(id.to_string())
+    .execute(tx)
+    .await?;
+    Ok(())
+}
+
 #[derive(Debug, Clone)]
 pub struct Store {
     pool: SqlitePool,
+    /// The one connection every write of this process goes through, so writers wait in line (the pool hands a
+    /// connection to the one that asked first) instead of polling SQLite's lock, where one can lose for longer than
+    /// the busy timeout while the others take turns: "database is locked".
+    write_pool: SqlitePool,
+    holder: Holder,
+    dir: std::path::PathBuf,
     blobs: BlobStore,
     events: tokio::sync::broadcast::Sender<ChangeEvent>,
     dir_events: tokio::sync::broadcast::Sender<crate::DirectoryEvent>,
     /// The full-text index extraction, set once by [`Store::enable_text_index`] (see `textindex.rs`).
     pub(crate) text_index: crate::textindex::ProviderCell,
+    /// The accepted domains as the mail flow reads them (see `accepted_domains.rs`).
+    pub(crate) accepted_cache: crate::accepted_domains::Cache,
+    /// The open mailbox sessions of EWS, EAS and OWA (see `activity.rs`).
+    pub(crate) sessions: crate::activity::Sessions,
 }
 
 impl Store {
     /// Flushes the write-ahead log into the database file and closes the connection pool (clean shutdown).
     /// Other clones of this handle must not be used afterwards.
     pub async fn close(&self) {
+        self.write_pool.close().await;
         let _ = sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
             .execute(&self.pool)
             .await;
@@ -85,21 +117,33 @@ impl Store {
                 Durability::Normal => SqliteSynchronous::Normal,
             })
             .foreign_keys(true)
-            .busy_timeout(std::time::Duration::from_secs(10));
+            // For the writers of other processes (the command line beside the server); those of this one queue for
+            // `write_pool`. A commit alone has been measured at 6 s on a loaded disk (it fsyncs with the lock held).
+            .busy_timeout(WRITE_QUEUE_TIMEOUT);
         let pool = SqlitePoolOptions::new()
             .max_connections(8)
-            .connect_with(opts)
+            .connect_with(opts.clone())
             .await?;
         sqlx::migrate!("./migrations").run(&pool).await?;
+        let write_pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(WRITE_QUEUE_TIMEOUT)
+            .connect_with(opts)
+            .await?;
         let (events, _) = tokio::sync::broadcast::channel(1024);
         let (dir_events, _) = tokio::sync::broadcast::channel(256);
         let store = Self {
             pool,
+            write_pool,
+            holder: Default::default(),
+            dir: dir.to_path_buf(),
             blobs: BlobStore::with_compression(dir.join("blobs"), options.compression)
                 .durable(options.durability == Durability::Full),
             events,
             dir_events,
             text_index: Default::default(),
+            accepted_cache: Default::default(),
+            sessions: Default::default(),
         };
         // Accounts created before the special folders existed get them now (idempotent).
         for account in store.accounts().await? {
@@ -119,14 +163,32 @@ impl Store {
     /// Starts a transaction as a writer (`BEGIN IMMEDIATE`). In WAL mode a deferred transaction that reads and then
     /// writes fails with SQLITE_BUSY_SNAPSHOT (517, "database is locked") when another writer committed in between;
     /// no busy timeout helps. Taking the write lock up front makes the busy timeout apply instead.
-    pub(crate) async fn begin_write(
-        &self,
-    ) -> std::result::Result<sqlx::Transaction<'static, sqlx::Sqlite>, sqlx::Error> {
-        self.pool.begin_with("BEGIN IMMEDIATE").await
+    #[track_caller]
+    pub(crate) fn begin_write(&self) -> impl Future<Output = std::result::Result<WriteTx, sqlx::Error>> + Send + '_ {
+        let caller = Location::caller();
+        self.holder.check(caller);
+        async move {
+            let tx = self.write_pool.begin_with("BEGIN IMMEDIATE").await?;
+            Ok(WriteTx::new(tx, &self.holder, caller))
+        }
     }
 
+    /// The directory holding `store.db` and `blobs/`.
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Connections for reading.
     pub(crate) fn pool(&self) -> &SqlitePool {
         &self.pool
+    }
+
+    /// The connection for writing: every statement that changes `store.db` runs on it, or in [`Store::begin_write`].
+    /// Never ask for it while holding it (see `writer.rs`).
+    #[track_caller]
+    pub(crate) fn writer(&self) -> &SqlitePool {
+        self.holder.check(Location::caller());
+        &self.write_pool
     }
 
     pub(crate) fn dir_events(&self) -> &tokio::sync::broadcast::Sender<crate::DirectoryEvent> {
@@ -172,6 +234,17 @@ impl Store {
         display_name: &str,
         password_hash: Option<&str>,
     ) -> Result<Account> {
+        self.create_account_of_kind(address, display_name, password_hash, "user").await
+    }
+
+    /// [`Store::create_account`] with the raw `account.kind` of the new row (`archive` for an archive mailbox).
+    pub(crate) async fn create_account_of_kind(
+        &self,
+        address: &str,
+        display_name: &str,
+        password_hash: Option<&str>,
+        kind: &str,
+    ) -> Result<Account> {
         let address = address.trim();
         if !address.contains('@') {
             return Err(Error::Invalid(format!("not an address: {address}")));
@@ -180,14 +253,15 @@ impl Store {
             return Err(Error::Conflict(address.to_owned()));
         }
         let mut tx = self.begin_write().await?;
-        let id: i64 = sqlx::query_scalar(
-            "INSERT INTO account (primary_address, display_name, password_hash, created_at) \
-             VALUES (?, ?, ?, ?) RETURNING id",
-        )
+        let id: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "INSERT INTO account_all (id, primary_address, display_name, password_hash, created_at, kind) \
+             VALUES ({NEXT_ACCOUNT_ID}, ?, ?, ?, ?, ?) RETURNING id",
+        )))
         .bind(address)
         .bind(display_name)
         .bind(password_hash)
         .bind(Utc::now())
+        .bind(kind)
         .fetch_one(&mut *tx)
         .await?;
 
@@ -262,7 +336,7 @@ impl Store {
 
     /// All mailboxes (users, shared, room and equipment). The hidden public-folder account is not listed.
     pub async fn accounts(&self) -> Result<Vec<Account>> {
-        Ok(sqlx::query_as("SELECT id, primary_address, display_name, password_hash, modseq FROM account WHERE kind <> 'public' ORDER BY id")
+        Ok(sqlx::query_as("SELECT id, primary_address, display_name, password_hash, modseq FROM account WHERE kind NOT IN ('public', 'archive') ORDER BY id")
             .fetch_all(&self.pool)
             .await?)
     }
@@ -270,10 +344,10 @@ impl Store {
     /// Sets the password hash and forgets the NT hash: it belonged to the old password, so NTLM must not keep
     /// accepting it. Callers that know the password use [`Store::set_password_hashes`] instead.
     pub async fn set_password_hash(&self, account_id: i64, hash: &str) -> Result<()> {
-        let n = sqlx::query("UPDATE account SET password_hash = ?, nt_hash = NULL WHERE id = ?")
+        let n = sqlx::query("UPDATE account_all SET password_hash = ?, nt_hash = NULL WHERE id = ?")
             .bind(hash)
             .bind(account_id)
-            .execute(&self.pool)
+            .execute(self.writer())
             .await?
             .rows_affected();
         if n == 0 { Err(Error::NotFound) } else { Ok(()) }
@@ -286,11 +360,11 @@ impl Store {
         hash: &str,
         nt_hash: &[u8; 16],
     ) -> Result<()> {
-        let n = sqlx::query("UPDATE account SET password_hash = ?, nt_hash = ? WHERE id = ?")
+        let n = sqlx::query("UPDATE account_all SET password_hash = ?, nt_hash = ? WHERE id = ?")
             .bind(hash)
             .bind(&nt_hash[..])
             .bind(account_id)
-            .execute(&self.pool)
+            .execute(self.writer())
             .await?
             .rows_affected();
         if n == 0 { Err(Error::NotFound) } else { Ok(()) }
@@ -298,10 +372,10 @@ impl Store {
 
     /// Stores the NT hash of the password just given to a new mailbox (creation takes only the Argon2 hash).
     pub async fn set_nt_hash(&self, account_id: i64, nt_hash: &[u8; 16]) -> Result<()> {
-        sqlx::query("UPDATE account SET nt_hash = ? WHERE id = ?")
+        sqlx::query("UPDATE account_all SET nt_hash = ? WHERE id = ?")
             .bind(&nt_hash[..])
             .bind(account_id)
-            .execute(&self.pool)
+            .execute(self.writer())
             .await?;
         Ok(())
     }
@@ -326,12 +400,12 @@ impl Store {
         nt_hash: &[u8; 16],
     ) -> Result<bool> {
         let n = sqlx::query(
-            "UPDATE account SET nt_hash = ? WHERE id = ? AND password_hash = ? AND nt_hash IS NULL",
+            "UPDATE account_all SET nt_hash = ? WHERE id = ? AND password_hash = ? AND nt_hash IS NULL",
         )
         .bind(&nt_hash[..])
         .bind(account_id)
         .bind(password_hash)
-        .execute(&self.pool)
+        .execute(self.writer())
         .await?
         .rows_affected();
         Ok(n > 0)
@@ -344,7 +418,7 @@ impl Store {
         sqlx::query("INSERT INTO account_address (address, account_id) VALUES (?, ?)")
             .bind(address.trim())
             .bind(account_id)
-            .execute(&self.pool)
+            .execute(self.writer())
             .await?;
         Ok(())
     }
@@ -545,6 +619,12 @@ impl Store {
             i += 1;
         }
         let deletions = self.special_folder_opt(account_id, "rdeletions").await?;
+        // Without a folder to keep them in, the messages of a held mailbox stay where they are.
+        let held = self.hold(account_id).await?.any();
+        if deletions.is_none() && held {
+            return Err(Error::Held);
+        }
+        let purges = if held { self.special_folder_opt(account_id, "rpurges").await? } else { None };
         // The plans are made before the write transaction opens, as in `delete_item`.
         let mut plans: std::collections::HashMap<i64, crate::calendar_log::Plan> =
             std::collections::HashMap::new();
@@ -571,7 +651,8 @@ impl Store {
         let subtree_ids = subtree.clone();
         for fid in subtree {
             // The messages of a deleted folder go to Recoverable Items\Deletions like individually deleted ones
-            // folder-associated items are destroyed.
+            // folder-associated items are destroyed, except
+            // under a hold, where they go to Purges (lab: DeleteFolder HardDelete).
             let items: Vec<Item> = if plans.is_empty() && deletions.is_none() {
                 Vec::new()
             } else {
@@ -594,6 +675,19 @@ impl Store {
                     if let Some(plan) = plan {
                         Self::calendar_log_after_tx(&mut tx, it, plan, modseq).await?;
                     }
+                }
+            }
+            if let Some(p) = &purges {
+                let associated: Vec<Item> = sqlx::query_as(concat!(
+                    "SELECT ",
+                    item_columns!(),
+                    " FROM item WHERE folder_id = ? AND (flags & 64) != 0 ORDER BY uid"
+                ))
+                .bind(fid)
+                .fetch_all(&mut *tx)
+                .await?;
+                for it in &associated {
+                    soft_delete_tx(&mut tx, it, p.id, modseq).await?;
                 }
             }
             sqlx::query(
@@ -759,6 +853,7 @@ impl Store {
         initial_props: Option<serde_json::Value>,
     ) -> Result<Item> {
         self.folder(account_id, folder_id).await?;
+        self.check_public_save(folder_id, &crate::mime_class::import_class(raw), raw.len() as u64).await?;
         let summary = Summary::parse(raw);
         let hash = self.blobs.put(raw).await?;
         let index = self.index_text(&summary.subject, &summary.from, &summary.to, Some(raw));
@@ -827,6 +922,7 @@ impl Store {
         conv_index: Option<Vec<u8>>,
     ) -> Result<Item> {
         self.folder(account_id, folder_id).await?;
+        self.check_public_save(folder_id, &new.item_class, new.props.to_string().len() as u64).await?;
         let received = Utc::now();
         // A non-MIME item has no `Thread-Index`: Exchange's store gives it a new index when it has none
         // (`MapiMessage`/`MessageItem.CoreObjectUpdateConversationIndex`).
@@ -974,6 +1070,12 @@ impl Store {
         flags: Flags,
         keywords: Option<&[String]>,
     ) -> Result<Item> {
+        if self.hold(account_id).await?.any() {
+            let item = self.item(account_id, item_id).await?;
+            let untracked = (flags.0 ^ item.flags.0) & !Flags::SEEN.0 != 0 || keywords.is_some_and(|k| k != item.keywords);
+            // Refuses the change inside Recoverable Items; flags and categories make no version.
+            self.hold_change(&item, &crate::versions::Proposed { untracked, ..Default::default() }).await?;
+        }
         let mut tx = self.begin_write().await?;
         let modseq = next_modseq(&mut tx, account_id).await?;
         let kw = keywords.map(serde_json::to_string).transpose()?;
@@ -1004,6 +1106,14 @@ impl Store {
     pub async fn set_flags_many(&self, account_id: i64, updates: &[(i64, Flags)]) -> Result<usize> {
         if updates.is_empty() {
             return Ok(0);
+        }
+        // Nothing but the read state of an item in Recoverable Items of a held mailbox can change.
+        if self.hold(account_id).await?.any() {
+            for (item_id, flags) in updates {
+                let Ok(item) = self.item(account_id, *item_id).await else { continue };
+                let untracked = (flags.normalized().0 ^ item.flags.0) & !Flags::SEEN.0 != 0;
+                self.hold_change(&item, &crate::versions::Proposed { untracked, ..Default::default() }).await?;
+            }
         }
         let mut tx = self.begin_write().await?;
         let mut folders: std::collections::BTreeSet<i64> = std::collections::BTreeSet::new();
@@ -1069,7 +1179,13 @@ impl Store {
         props: &serde_json::Value,
         conv_index: Option<&[u8]>,
     ) -> Result<Item> {
-        let logged = match self.item(account_id, item_id).await {
+        let current = self.item(account_id, item_id).await?;
+        let size = if current.blob.is_none() { props.to_string().len() as u64 } else { current.size.max(0) as u64 };
+        self.check_public_item_size(current.folder_id, &current.item_class, size).await?;
+        let change = crate::versions::Proposed { subject: Some(subject), props: Some(props), ..Default::default() };
+        let version = self.hold_change(&current, &change).await?;
+        let before = current.clone();
+        let logged = match Ok::<_, Error>(current) {
             Ok(item) if item.props != *props || item.subject != subject => self
                 .calendar_log_plan(&item, Trigger::Update, Some(props))
                 .await?
@@ -1080,6 +1196,9 @@ impl Store {
         let modseq = next_modseq(&mut tx, account_id).await?;
         if let Some((item, plan)) = &logged {
             Self::calendar_log_before_tx(&mut tx, item, plan, modseq).await?;
+        }
+        if let Some(v) = version {
+            Self::save_version_tx(&mut tx, &before, v, modseq).await?;
         }
         let n = sqlx::query(
             "UPDATE item SET subject = ?, props = ?, modseq = ?, conv_index = COALESCE(?, conv_index), \
@@ -1159,24 +1278,7 @@ impl Store {
         self.check_storage_shutoff(account_id).await?;
         let mut tx = self.begin_write().await?;
         let modseq = next_modseq(&mut tx, account_id).await?;
-        let uid = take_uid(&mut tx, dest_folder).await?;
-        let id: i64 = sqlx::query_scalar(
-            "INSERT INTO item (account_id, folder_id, uid, item_class, subject, from_addr, to_addrs, message_id, \
-             sent_at, received_at, size, flags, keywords, blob, props, modseq, created_modseq, conv_id, conv_index, msg_size) \
-             SELECT account_id, ?1, ?2, item_class, subject, from_addr, to_addrs, message_id, sent_at, received_at, \
-             size, flags, keywords, blob, props, ?3, ?3, conv_id, conv_index, msg_size FROM item WHERE id = ?4 RETURNING id",
-        )
-        .bind(dest_folder)
-        .bind(uid)
-        .bind(modseq)
-        .bind(item_id)
-        .fetch_one(&mut *tx)
-        .await?;
-        sqlx::query("INSERT INTO item_prop (item_id, tag, value) SELECT ?, tag, value FROM item_prop WHERE item_id = ?")
-            .bind(id)
-            .bind(item_id)
-            .execute(&mut *tx)
-            .await?;
+        let id = duplicate_tx(&mut tx, item_id, dest_folder, modseq).await?;
         tx.commit().await?;
         self.notify(account_id, Some(dest_folder), modseq);
         self.item(account_id, id).await
@@ -1193,6 +1295,13 @@ impl Store {
         {
             return self.purge_item(account_id, item_id).await;
         }
+        self.soft_delete_item(account_id, item_id).await
+    }
+
+    /// Moves an item to Recoverable Items\Deletions, folder-associated or not. [`Store::delete_item`] destroys an
+    /// associated item instead; a user configuration delete keeps it here.
+    pub async fn soft_delete_item(&self, account_id: i64, item_id: i64) -> Result<()> {
+        let item = self.item(account_id, item_id).await?;
         let Some(deletions) = self.special_folder_opt(account_id, "rdeletions").await? else {
             return self.purge_item(account_id, item_id).await;
         };
@@ -1219,9 +1328,22 @@ impl Store {
         Ok(())
     }
 
-    /// Destroys an item (leaving a tombstone), bypassing Recoverable Items. Used by the retention purge, for
-    /// items that are already in Recoverable Items and by "empty Recoverable Items" (EWS `PurgeFolder`).
+    /// Hard-deletes an item: it leaves its folder (with a tombstone) and is destroyed, bypassing Recoverable Items\Deletions.
+    /// Under a hold (litigation hold or Single Item Recovery) a message is kept in Recoverable Items\Purges instead, and
+    /// one that is there already can't be deleted ([`Error::Held`]). Every protocol's permanent delete, the retention
+    /// assistant and the removal of a sent message without a copy come here, folder-associated items too.
     pub async fn purge_item(&self, account_id: i64, item_id: i64) -> Result<()> {
+        let item = self.item(account_id, item_id).await?;
+        if self.hold(account_id).await?.any() {
+            return self.keep_in_purges(&item).await;
+        }
+        self.destroy_item(account_id, item_id).await
+    }
+
+    /// Removes an item for good, hold or no hold: only for the source of a move whose copy lives on in the same user's
+    /// mailboxes (the move to the archive). A delete a user or an assistant asks for is [`Store::purge_item`].
+    // A move within one owner's mailboxes is not captured.
+    pub async fn destroy_item(&self, account_id: i64, item_id: i64) -> Result<()> {
         let item = self.item(account_id, item_id).await?;
         let plan = self
             .calendar_log_plan(&item, Trigger::HardDelete, None)
@@ -1343,16 +1465,21 @@ impl Store {
         if item.blob.is_none() {
             return Err(Error::Invalid("item has no MIME content".into()));
         }
+        self.check_public_item_size(item.folder_id, &item.item_class, raw.len() as u64).await?;
         let summary = Summary::parse(raw);
         let hash = self.blobs.put(raw).await?;
         let index = self.index_text(&summary.subject, &summary.from, &summary.to, Some(raw));
         let conv_index = crate::conversation::index(summary.thread_index.as_deref(), Utc::now());
         let msg_size = crate::msgsize::mime_base(raw, &item.item_class);
+        let version = self.hold_change(&item, &crate::versions::Proposed { raw: Some(raw), ..Default::default() }).await?;
         let plan = self.calendar_log_plan(&item, Trigger::Update, None).await?;
         let mut tx = self.begin_write().await?;
         let modseq = next_modseq(&mut tx, account_id).await?;
         if let Some(plan) = &plan {
             Self::calendar_log_before_tx(&mut tx, &item, plan, modseq).await?;
+        }
+        if let Some(v) = version {
+            Self::save_version_tx(&mut tx, &item, v, modseq).await?;
         }
         orphan_candidates(&mut tx, "id", item_id).await?;
         sqlx::query(
@@ -1419,6 +1546,15 @@ impl Store {
         Ok(v.map(|v| serde_json::from_str(&v)).transpose()?)
     }
 
+    /// The accounts that hold the setting `key`, each with the modseq of its last write (a watcher compares it with what it
+    /// saw last: the write may come from another process, such as the admin CLI).
+    pub async fn config_modseqs(&self, key: &str) -> Result<Vec<(i64, i64)>> {
+        Ok(sqlx::query_as("SELECT account_id, modseq FROM account_config WHERE key = ?")
+            .bind(key)
+            .fetch_all(&self.pool)
+            .await?)
+    }
+
     /// Sets (or with `None`, removes) a per-account setting.
     pub async fn set_config(
         &self,
@@ -1427,28 +1563,7 @@ impl Store {
         value: Option<&serde_json::Value>,
     ) -> Result<()> {
         let mut tx = self.begin_write().await?;
-        let modseq = next_modseq(&mut tx, account_id).await?;
-        match value {
-            Some(v) => {
-                sqlx::query(
-                    "INSERT INTO account_config (account_id, key, value, modseq) VALUES (?, ?, ?, ?) \
-                     ON CONFLICT (account_id, key) DO UPDATE SET value = excluded.value, modseq = excluded.modseq",
-                )
-                .bind(account_id)
-                .bind(key)
-                .bind(v.to_string())
-                .bind(modseq)
-                .execute(&mut *tx)
-                .await?;
-            }
-            None => {
-                sqlx::query("DELETE FROM account_config WHERE account_id = ? AND key = ?")
-                    .bind(account_id)
-                    .bind(key)
-                    .execute(&mut *tx)
-                    .await?;
-            }
-        }
+        write_config_tx(&mut tx, account_id, key, value).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -1494,7 +1609,7 @@ impl Store {
                 if done {
                     sqlx::query("DELETE FROM blob_orphan WHERE hash = ?")
                         .bind(hash)
-                        .execute(&self.pool)
+                        .execute(self.writer())
                         .await?;
                 } else {
                     // Stored again recently: look at it again in a later run.
@@ -1505,7 +1620,7 @@ impl Store {
                     sqlx::query("UPDATE blob_orphan SET at = ? WHERE hash = ?")
                         .bind(now_secs)
                         .bind(hash)
-                        .execute(&self.pool)
+                        .execute(self.writer())
                         .await?;
                 }
             }
@@ -1520,7 +1635,7 @@ impl Store {
 }
 
 pub(crate) async fn insert_folder(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut sqlx::SqliteConnection,
     account_id: i64,
     parent_id: Option<i64>,
     name: &str,
@@ -1542,14 +1657,14 @@ pub(crate) async fn insert_folder(
     .bind(role.map(FolderRole::as_str))
     .bind(uid_validity)
     .bind(modseq)
-    .fetch_one(&mut **tx)
+    .fetch_one(&mut *tx)
     .await?)
 }
 
 /// Inserts a folder row with an explicit `special` key and modseq (no change number is taken).
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn insert_folder_raw(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut sqlx::SqliteConnection,
     account_id: i64,
     parent_id: Option<i64>,
     name: &str,
@@ -1572,42 +1687,65 @@ pub(crate) async fn insert_folder_raw(
     .bind(modseq)
     .bind(special.is_some())
     .bind(special)
-    .fetch_one(&mut **tx)
+    .fetch_one(&mut *tx)
     .await?)
 }
 
-pub(crate) async fn next_modseq(tx: &mut Transaction<'_, Sqlite>, account_id: i64) -> Result<i64> {
-    sqlx::query_scalar("UPDATE account SET modseq = modseq + 1 WHERE id = ? RETURNING modseq")
+pub(crate) async fn next_modseq(tx: &mut sqlx::SqliteConnection, account_id: i64) -> Result<i64> {
+    sqlx::query_scalar("UPDATE account_all SET modseq = modseq + 1 WHERE id = ? RETURNING modseq")
         .bind(account_id)
-        .fetch_optional(&mut **tx)
+        .fetch_optional(&mut *tx)
         .await?
         .ok_or(Error::NotFound)
 }
 
 pub(crate) async fn current_modseq(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut sqlx::SqliteConnection,
     account_id: i64,
 ) -> Result<i64> {
     sqlx::query_scalar("SELECT modseq FROM account WHERE id = ?")
         .bind(account_id)
-        .fetch_optional(&mut **tx)
+        .fetch_optional(&mut *tx)
         .await?
         .ok_or(Error::NotFound)
 }
 
-pub(crate) async fn take_uid(tx: &mut Transaction<'_, Sqlite>, folder_id: i64) -> Result<i64> {
+pub(crate) async fn take_uid(tx: &mut sqlx::SqliteConnection, folder_id: i64) -> Result<i64> {
     let next: i64 = sqlx::query_scalar(
         "UPDATE folder SET uid_next = uid_next + 1 WHERE id = ? RETURNING uid_next",
     )
     .bind(folder_id)
-    .fetch_one(&mut **tx)
+    .fetch_one(&mut *tx)
     .await?;
     Ok(next - 1)
 }
 
 /// Moves `item` into the Deletions folder inside `tx`: tombstone in the old folder, new UID, a `item_dumpster` row.
+/// A new item in `folder` with everything of `item_id` (the MIME blob is shared).
+pub(crate) async fn duplicate_tx(tx: &mut sqlx::SqliteConnection, item_id: i64, folder: i64, modseq: i64) -> Result<i64> {
+        let uid = take_uid(tx, folder).await?;
+        let id: i64 = sqlx::query_scalar(
+            "INSERT INTO item (account_id, folder_id, uid, item_class, subject, from_addr, to_addrs, message_id, \
+             sent_at, received_at, size, flags, keywords, blob, props, modseq, created_modseq, conv_id, conv_index, msg_size) \
+             SELECT account_id, ?1, ?2, item_class, subject, from_addr, to_addrs, message_id, sent_at, received_at, \
+             size, flags, keywords, blob, props, ?3, ?3, conv_id, conv_index, msg_size FROM item WHERE id = ?4 RETURNING id",
+        )
+        .bind(folder)
+        .bind(uid)
+        .bind(modseq)
+        .bind(item_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        sqlx::query("INSERT INTO item_prop (item_id, tag, value) SELECT ?, tag, value FROM item_prop WHERE item_id = ?")
+            .bind(id)
+            .bind(item_id)
+            .execute(&mut *tx)
+            .await?;
+    Ok(id)
+}
+
 pub(crate) async fn soft_delete_tx(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut sqlx::SqliteConnection,
     item: &Item,
     deletions: i64,
     modseq: i64,
@@ -1621,14 +1759,14 @@ pub(crate) async fn soft_delete_tx(
         .bind(uid)
         .bind(modseq)
         .bind(item.id)
-        .execute(&mut **tx)
+        .execute(&mut *tx)
         .await?;
     sqlx::query("INSERT OR REPLACE INTO item_dumpster (item_id, account_id, orig_folder_id, deleted_at) VALUES (?, ?, ?, ?)")
         .bind(item.id)
         .bind(item.account_id)
         .bind(item.folder_id)
         .bind(Utc::now().timestamp())
-        .execute(&mut **tx)
+        .execute(&mut *tx)
         .await?;
     Ok(())
 }
@@ -1640,23 +1778,23 @@ pub(crate) async fn soft_delete_tx(
 /// 6-byte GLOBCNT, as `ex-rules` `MailboxIdentity::long_term_id`), kept in the item's MAPI property overlay.
 /// A copy does not go through `Move`: it keeps the source's property as it is.
 async fn track_last_active_parent_tx(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut sqlx::SqliteConnection,
     item: &Item,
     dest_folder: i64,
 ) -> Result<()> {
     const TAG: u32 = 0x348A_0102;
-    async fn dumpster(tx: &mut Transaction<'_, Sqlite>, id: i64) -> Result<bool> {
+    async fn dumpster(tx: &mut sqlx::SqliteConnection, id: i64) -> Result<bool> {
         Ok(
             sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM dumpster_folder WHERE id = ?)")
                 .bind(id)
-                .fetch_one(&mut **tx)
+                .fetch_one(&mut *tx)
                 .await?,
         )
     }
-    async fn role(tx: &mut Transaction<'_, Sqlite>, id: i64) -> Result<Option<String>> {
+    async fn role(tx: &mut sqlx::SqliteConnection, id: i64) -> Result<Option<String>> {
         Ok(sqlx::query_scalar("SELECT role FROM folder WHERE id = ?")
             .bind(id)
-            .fetch_optional(&mut **tx)
+            .fetch_optional(&mut *tx)
             .await?
             .flatten())
     }
@@ -1680,7 +1818,7 @@ async fn track_last_active_parent_tx(
         let (address, name): (String, String) =
             sqlx::query_as("SELECT primary_address, display_name FROM account WHERE id = ?")
                 .bind(item.account_id)
-                .fetch_one(&mut **tx)
+                .fetch_one(&mut *tx)
                 .await?;
         let me = MailboxIdentity::new(item.account_id, &address, &name, "");
         if let Some(lt) = me.long_term_id(fid_for_folder_row(item.folder_id)) {
@@ -1700,7 +1838,7 @@ async fn track_last_active_parent_tx(
 }
 
 pub(crate) async fn add_tombstone(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut sqlx::SqliteConnection,
     item: &Item,
     modseq: i64,
 ) -> Result<()> {
@@ -1712,7 +1850,7 @@ pub(crate) async fn add_tombstone(
         .bind(item.flags.contains(Flags::ASSOCIATED))
         .bind(item.received_at)
         .bind(item.created_modseq)
-        .execute(&mut **tx)
+        .execute(&mut *tx)
         .await?;
     Ok(())
 }
@@ -1778,7 +1916,7 @@ impl Summary {
 
 /// Records the message files of the matching items as garbage-collection candidates.
 pub(crate) async fn orphan_candidates(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut sqlx::SqliteConnection,
     column: &'static str,
     value: i64,
 ) -> Result<()> {
@@ -1794,7 +1932,7 @@ pub(crate) async fn orphan_candidates(
     sqlx::query(q)
         .bind(now)
         .bind(value)
-        .execute(&mut **tx)
+        .execute(&mut *tx)
         .await?;
     Ok(())
 }
@@ -1829,3 +1967,38 @@ pub struct GcStats {
     pub examined: u64,
     pub deleted: u64,
 }
+
+/// The write of [`Store::set_config`] inside the caller's write transaction.
+pub(crate) async fn write_config_tx(
+    tx: &mut sqlx::SqliteConnection,
+    account_id: i64,
+    key: &str,
+    value: Option<&serde_json::Value>,
+) -> Result<()> {
+    let modseq = next_modseq(tx, account_id).await?;
+    match value {
+        Some(v) => {
+            sqlx::query(
+                "INSERT INTO account_config (account_id, key, value, modseq) VALUES (?, ?, ?, ?) \
+                 ON CONFLICT (account_id, key) DO UPDATE SET value = excluded.value, modseq = excluded.modseq",
+            )
+            .bind(account_id)
+            .bind(key)
+            .bind(v.to_string())
+            .bind(modseq)
+            .execute(&mut *tx)
+            .await?;
+        }
+        None => {
+            sqlx::query("DELETE FROM account_config WHERE account_id = ? AND key = ?")
+                .bind(account_id)
+                .bind(key)
+                .execute(&mut *tx)
+                .await?;
+        }
+    }
+    Ok(())
+}
+
+/// How long a writer waits for its turn among the writers of this process.
+const WRITE_QUEUE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);

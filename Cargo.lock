@@ -864,6 +864,7 @@ dependencies = [
  "argon2",
  "aws-lc-rs",
  "base64 0.23.1",
+ "chrono",
  "ex-core",
  "ex-directory",
  "ex-store",
@@ -915,6 +916,7 @@ dependencies = [
  "toml",
  "tower",
  "tracing",
+ "uuid",
 ]
 
 [[package]]
@@ -943,17 +945,21 @@ dependencies = [
 name = "ex-directory"
 version = "0.1.0"
 dependencies = [
+ "ammonia",
  "base64 0.23.1",
  "bytes",
  "chrono",
  "ex-cal",
  "ex-core",
  "ex-pim",
+ "ex-rules",
  "ex-store",
  "http-body-util",
  "hyper",
  "hyper-util",
  "image",
+ "mail-builder",
+ "percent-encoding",
  "quick-xml",
  "regex",
  "rustls",
@@ -966,6 +972,8 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tracing",
+ "unicode-normalization",
+ "url",
  "uuid",
 ]
 
@@ -979,11 +987,15 @@ dependencies = [
  "chrono",
  "ex-assist",
  "ex-auth",
+ "ex-autodiscover",
  "ex-cal",
  "ex-core",
  "ex-directory",
+ "ex-ecp",
  "ex-ews",
  "ex-http",
+ "ex-mapi",
+ "ex-owa",
  "ex-pim",
  "ex-smtp",
  "ex-store",
@@ -1003,6 +1015,39 @@ dependencies = [
  "tracing",
  "unicode-normalization",
  "x509-parser",
+]
+
+[[package]]
+name = "ex-ecp"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "base64 0.23.1",
+ "chrono",
+ "ex-auth",
+ "ex-cal",
+ "ex-core",
+ "ex-directory",
+ "ex-eas",
+ "ex-http",
+ "ex-owa",
+ "ex-rules",
+ "ex-smtp",
+ "ex-store",
+ "ex-wbxml",
+ "flate2",
+ "form_urlencoded",
+ "getrandom 0.4.3",
+ "percent-encoding",
+ "quick-xml",
+ "serde_json",
+ "sqlx",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "unicode-normalization",
 ]
 
 [[package]]
@@ -1052,6 +1097,7 @@ dependencies = [
  "ex-store",
  "form_urlencoded",
  "getrandom 0.4.3",
+ "rcgen",
  "serde_json",
  "sha2",
  "tempfile",
@@ -1060,6 +1106,7 @@ dependencies = [
  "tokio-rustls",
  "tracing",
  "uuid",
+ "x509-parser",
 ]
 
 [[package]]
@@ -1294,11 +1341,13 @@ version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
  "chrono",
+ "ex-core",
  "ex-rules",
  "hex",
  "image",
  "mail-parser",
  "md-5",
+ "quick-xml",
  "serde",
  "serde_json",
  "sha2",
@@ -1307,6 +1356,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tracing",
+ "url",
  "uuid",
  "zstd",
 ]
@@ -1375,6 +1425,7 @@ dependencies = [
  "ex-core",
  "ex-directory",
  "ex-eas",
+ "ex-ecp",
  "ex-ews",
  "ex-http",
  "ex-imap",
@@ -1391,6 +1442,7 @@ dependencies = [
  "rustls-pemfile",
  "serde_json",
  "tempfile",
+ "time",
  "tokio",
  "tokio-rustls",
  "toml",

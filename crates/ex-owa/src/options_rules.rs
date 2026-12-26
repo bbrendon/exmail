@@ -142,7 +142,55 @@ fn parse_rule_time(s: &str) -> Option<chrono::DateTime<chrono::Utc>> {
 
 /// `InboxRule.GetDateString` with the default `DescriptionTimeFormat` `ddd, dd MMM yyyy HH':'mm' 'tt`.
 fn date_text(s: &str) -> String {
-    parse_rule_time(s).map_or_else(|| s.to_owned(), |d| d.format("%a, %d %b %Y %H:%M %p").to_string())
+    rule_date_text(s, "ddd, dd MMM yyyy HH':'mm' 'tt")
+}
+
+/// `InboxRule.GetDateString(date)` with a `DescriptionTimeFormat` (a .NET custom date and time format: `d dd ddd dddd M MM MMM MMMM yy yyyy h hh H HH m mm s ss tt`,
+/// `'quoted'` text and other characters as they are; the time zone is UTC, `DescriptionTimeZone` of the rule). A text that is no time stays as it is.
+pub fn rule_date_text(s: &str, format: &str) -> String {
+    use chrono::{Datelike, Timelike};
+    let Some(d) = parse_rule_time(s) else { return s.to_owned() };
+    let f: Vec<char> = format.chars().collect();
+    let (mut out, mut i) = (String::new(), 0);
+    while i < f.len() {
+        let c = f[i];
+        let run = f[i..].iter().take_while(|x| **x == c).count();
+        i += run;
+        match c {
+            '\'' => {
+                // quoted text up to the next quote
+                let end = f[i..].iter().position(|x| *x == '\'').map_or(f.len(), |p| i + p);
+                out.extend(&f[i..end]);
+                i = (end + 1).min(f.len());
+            }
+            'd' => match run {
+                1 => out.push_str(&d.day().to_string()),
+                2 => out.push_str(&format!("{:02}", d.day())),
+                3 => out.push_str(&d.format("%a").to_string()),
+                _ => out.push_str(&d.format("%A").to_string()),
+            },
+            'M' => match run {
+                1 => out.push_str(&d.month().to_string()),
+                2 => out.push_str(&format!("{:02}", d.month())),
+                3 => out.push_str(&d.format("%b").to_string()),
+                _ => out.push_str(&d.format("%B").to_string()),
+            },
+            'y' => match run {
+                1 | 2 => out.push_str(&format!("{:02}", d.year().rem_euclid(100))),
+                _ => out.push_str(&format!("{:0width$}", d.year(), width = run.min(5))),
+            },
+            'h' => {
+                let h = if d.hour() % 12 == 0 { 12 } else { d.hour() % 12 };
+                out.push_str(&if run == 1 { h.to_string() } else { format!("{h:02}") });
+            }
+            'H' => out.push_str(&if run == 1 { d.hour().to_string() } else { format!("{:02}", d.hour()) }),
+            'm' => out.push_str(&if run == 1 { d.minute().to_string() } else { format!("{:02}", d.minute()) }),
+            's' => out.push_str(&if run == 1 { d.second().to_string() } else { format!("{:02}", d.second()) }),
+            't' => out.push_str(if d.hour() < 12 { if run == 1 { "A" } else { "AM" } } else if run == 1 { "P" } else { "PM" }),
+            _ => out.extend(std::iter::repeat_n(c, run)),
+        }
+    }
+    out
 }
 
 const PEOPLE: [(&str, &str); 2] = [("From", "FromAddresses"), ("SentTo", "SentToAddresses")];
@@ -579,7 +627,7 @@ fn alias(acct: &Account) -> &str {
 
 /// `contoso.com/Users/alias`: the identity of the mailbox as the cmdlets show it (lab: `contoso.com/Users/reatest1`).
 fn canonical(r: &AppState, acct: &Account) -> String {
-    let domain = r.default_domain().map(str::to_owned).or_else(|| acct.primary_address.split_once('@').map(|(_, d)| d.to_owned())).unwrap_or_default();
+    let domain = r.config.domains.first().cloned().or_else(|| acct.primary_address.split_once('@').map(|(_, d)| d.to_owned())).unwrap_or_default();
     format!("{domain}/Users/{}", alias(acct))
 }
 

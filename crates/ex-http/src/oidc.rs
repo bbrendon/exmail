@@ -319,7 +319,15 @@ pub async fn account_for_claims(state: &crate::AppState, cfg: &Oidc, claims: &Va
     }
     for n in names {
         let Some(v) = claims.get(n).and_then(Value::as_str).filter(|v| !v.is_empty() && v.len() <= 320) else { continue };
-        match ex_auth::login_account(&state.store, v, state.default_domain()).await {
+        let mut found = ex_auth::find_login(&state.store, v, state.default_domain().as_deref()).await;
+        // A refused account is not passed over for the next claim's.
+        if let Ok(a) = found {
+            found = match ex_auth::refuse_blocked(&state.store, a).await {
+                Err(ex_auth::AuthError::BadCredentials) => return Mapped::NoMailbox,
+                other => other,
+            };
+        }
+        match found {
             Ok(a) => return Mapped::Account(a),
             Err(ex_auth::AuthError::Store(e)) => {
                 tracing::error!(error = %e, "store error during OIDC sign-in");

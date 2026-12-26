@@ -26,7 +26,7 @@ use ex_store::{AccountKind, Group, Trustee};
 /// The address a group is known by in the address book: its own, or a synthetic one in the first domain
 /// (groups without an address are not in the address list, but can still be named in folder permissions).
 pub fn group_address(g: &Group, state: &AppState) -> String {
-    g.address.clone().unwrap_or_else(|| format!("{}@{}", g.name, state.config.domains.first().map_or("localhost", String::as_str)))
+    g.address.clone().unwrap_or_else(|| format!("{}@{}", g.name, state.default_domain().as_deref().unwrap_or("localhost")))
 }
 
 /// PR_DISPLAY_TYPE.
@@ -77,6 +77,8 @@ pub fn member_id(t: Trustee) -> i64 {
         Trustee::Anonymous => -1,
         Trustee::Account(id) => id * 2,
         Trustee::Group(id) => id * 2 + 1,
+        // a contact owns groups only; no folder ACL holds one (`Store::checked_trustee`)
+        Trustee::Contact(_) => -2,
     }
 }
 
@@ -95,6 +97,7 @@ pub fn trustee_entry(snap: &Snapshot, state: &AppState, t: Trustee) -> Option<(S
     match t {
         Trustee::Default => Some((String::new(), Vec::new())),
         Trustee::Anonymous => Some(("Anonymous".into(), Vec::new())),
+        Trustee::Contact(_) => None,
         Trustee::Account(id) => {
             let a = snap.account(id)?;
             Some((a.display_name.clone(), crate::ids::address_book_entry_id_typed(&ex_core::ids::legacy_dn(&a.address), mailbox_display_types(a.kind).0)))

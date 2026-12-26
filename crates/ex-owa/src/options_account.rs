@@ -33,12 +33,15 @@ async fn stored(r: &Req, acct: &Account, key: &str) -> Map<String, Value> {
     }
 }
 
+/// The values `Set-CASMailbox` decides: never taken from what OWA's `SetCASMailbox` stored.
+const SWITCHES: [&str; 3] = ["ActiveSyncEnabled", "MAPIEnabled", "OWAEnabled"];
+
 /// The recorded values of a cmdlet object over which the user's changes lie (stored only: exmail has no behaviour for them).
 async fn overlay_get(r: &Req, acct: &Account, key: &str, mut defaults: Value, version: &str) -> Answer {
     let keep = stored(r, acct, key).await;
     if let Some(m) = defaults.as_object_mut() {
         for (k, v) in keep {
-            if m.contains_key(&k) {
+            if m.contains_key(&k) && !SWITCHES.contains(&k.as_str()) {
                 m.insert(k, v);
             }
         }
@@ -51,26 +54,30 @@ async fn overlay_set(r: &Req, acct: &Account, key: &str, defaults: &Value, req: 
         return Answer::Fault("OwaSerializationException", "Cannot deserialize object of type Request");
     };
     let mut keep = stored(r, acct, key).await;
+    let read = keep.clone();
+    let given: Vec<&str> = o.keys().map(String::as_str).collect();
     for (k, v) in o {
         if defaults.get(k).is_some_and(|d| std::mem::discriminant(d) == std::mem::discriminant(v)) {
             keep.insert(k.clone(), v.clone());
         }
     }
-    match r.state.store.set_config(acct.id, key, Some(&Value::Object(keep))).await {
+    match r.state.store.save_config_object(acct.id, key, read, keep, ex_store::Shape::Record(&[]), &given).await {
         Ok(()) => Answer::Json(success(VERSION, json!({}))),
         Err(_) => Answer::Json(failure(VERSION, 0, "Unexpected error.", false)),
     }
 }
 
-fn cas_defaults(r: &Req) -> Value {
+async fn cas_defaults(r: &Req, acct: &Account) -> Value {
+    // A read that fails has already failed the request (`disabled::refusal`).
+    let sw = ex_directory::casmailbox::load(&r.state.store, acct.id).await.unwrap_or_default();
     let host = &r.state.config.hostname;
     json!({
         "ActiveSyncDebugLogging": false, "ActiveSyncSuppressReadReceipt": false, "ImapForceICalForCalendarRetrievalOption": false,
         "ImapSuppressReadReceipt": false, "PopForceICalForCalendarRetrievalOption": false, "PopSuppressReadReceipt": false,
-        "ActiveSyncEnabled": true, "ExternalImapSettings": null, "ExternalPopSettings": null, "ExternalSmtpSettings": null, "ImapEnabled": true,
+        "ActiveSyncEnabled": sw.active_sync, "ExternalImapSettings": null, "ExternalPopSettings": null, "ExternalSmtpSettings": null, "ImapEnabled": true,
         "InternalImapSettings": format!("Server name: {host}\r\nPort: 993\r\nEncryption method: SSL"),
         "InternalPopSettings": format!("Server name: {host}\r\nPort: 995\r\nEncryption method: SSL"),
-        "InternalSmtpSettings": null, "MAPIEnabled": true, "OWAEnabled": true, "PopEnabled": true,
+        "InternalSmtpSettings": null, "MAPIEnabled": sw.mapi, "OWAEnabled": sw.owa, "PopEnabled": true,
     })
 }
 
@@ -96,26 +103,17 @@ fn quota(v: Option<u64>) -> Value {
 }
 
 /// `GetAccountInformationCommand`: `MailboxStatistics.StorageLimitStatus` (a nullable `StorageLimitStatus`, read from
-/// `PidTagStorageLimitInformation`, which the store leaves unset while the mailbox is below its limits) becomes
-/// `NullableStorageLimitStatus`: no value is `NullStorageLimitStatus` (-1), else the enum value (BelowLimit 1,
-/// IssueWarning 2, ProhibitSend 4, NoChecking 8, MailboxDisabled 16). The usage bar then works out its state from the
-/// quotas and the size (`MailboxPropertiesHelper.CalculateUsageState`), which is client side here.
-pub(crate) fn storage_limit_status_value(s: Option<ex_store::StorageLimitStatus>) -> i32 {
-    match s {
-        None | Some(ex_store::StorageLimitStatus::BelowLimit) => -1,
-        Some(s) => s.code(),
-    }
-}
+/// `PidTagStorageLimitInformation`) becomes `NullableStorageLimitStatus`; no value is `NullStorageLimitStatus` (-1). The store
+/// never sets that property (nothing in `Microsoft.Exchange.Server.Storage.*` writes it; the lab prints it empty above and
+/// below the limits), so the answer is always -1 and the usage bar works out its state from the quotas and the size
+/// (`MailboxPropertiesHelper.CalculateUsageState`), which is client side here.
+const NULL_STORAGE_LIMIT_STATUS: i32 = -1;
 
 /// `GetAccountInformation`: the name of the user, the mailbox quotas and the size used ("My account").
 async fn account_information(r: &Req, acct: &Account) -> Answer {
     let own = r.state.store.mailbox_quotas(acct.id).await.ok();
     let defaults = r.state.store.database_defaults().await.ok();
     let used = r.state.store.usage(acct.id).await.map(|u| u.size);
-    let status = match r.state.store.storage_limit_status(acct.id).await {
-        Ok(s) => storage_limit_status_value(Some(s)),
-        Err(_) => storage_limit_status_value(None),
-    };
     // The person attributes of the directory (`Get-User`), the ones `SetUser` writes.
     let env = crate::options_mailbox::env(r);
     let attrs = ex_directory::shell::user_attributes(&r.state.store, &env, acct.id).await.unwrap_or_default();
@@ -137,7 +135,7 @@ async fn account_information(r: &Req, acct: &Account) -> Answer {
         "PasswordLinkType": "Internal",
         "Statistics": {
             "DatabaseIssueWarningQuota": db(|d| d.issue_warning.0), "DatabaseProhibitSendQuota": db(|d| d.prohibit_send.0),
-            "DatabaseProhibitSendReceiveQuota": db(|d| d.prohibit_send_receive.0), "StorageLimitStatus": status,
+            "DatabaseProhibitSendReceiveQuota": db(|d| d.prohibit_send_receive.0), "StorageLimitStatus": NULL_STORAGE_LIMIT_STATUS,
             "TotalItemSize": {"IsUnlimited": false, "Value": used.unwrap_or(0)},
         },
     });
@@ -167,14 +165,14 @@ pub(crate) async fn run(r: &Req, acct: &Account, action: &str, req: &Value) -> O
         "GetAccountInformation" => account_information(r, acct).await,
         "GetThemes" => Answer::Json(serde_json::from_str(THEMES).unwrap_or_default()),
         "SetUserTheme" => set_user_theme(r, acct, req).await,
-        "GetCASMailbox" => overlay_get(r, acct, "owa.casmailbox", cas_defaults(r), VERSION).await,
-        "GetCASMailbox2" if req.get("Options").is_some_and(Value::is_object) => overlay_get(r, acct, "owa.casmailbox", cas_defaults(r), VERSION).await,
+        "GetCASMailbox" => overlay_get(r, acct, "owa.casmailbox", cas_defaults(r, acct).await, VERSION).await,
+        "GetCASMailbox2" if req.get("Options").is_some_and(Value::is_object) => overlay_get(r, acct, "owa.casmailbox", cas_defaults(r, acct).await, VERSION).await,
         "GetCASMailbox2" => Answer::Fault("OwaSerializationException", "Cannot deserialize object of type GetCASMailboxRequest"),
         "GetMailboxByIdentity" => crate::options_mailbox::get_mailbox_by_identity(r, acct, req).await,
         "SetMailbox" => crate::options_mailbox::set_mailbox(r, acct, req).await,
         "SetUser" => crate::options_mailbox::set_user(r, acct, req).await,
         "GetMailboxPermission" => crate::options_mailbox::get_mailbox_permission(r, acct, req).await,
-        "SetCASMailbox" => overlay_set(r, acct, "owa.casmailbox", &cas_defaults(r), req).await,
+        "SetCASMailbox" => overlay_set(r, acct, "owa.casmailbox", &cas_defaults(r, acct).await, req).await,
         "GetCalendarProcessing" => overlay_get(r, acct, "owa.calendar_processing", calendar_processing_defaults(), VERSION).await,
         "SetCalendarProcessing" => overlay_set(r, acct, "owa.calendar_processing", &calendar_processing_defaults(), req).await,
         "GetCalendarNotification" => overlay_get(r, acct, "owa.calendar_notification", calendar_notification_defaults(), VERSION).await,

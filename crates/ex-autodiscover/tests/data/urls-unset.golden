@@ -1,0 +1,504 @@
+=== owa=true pox outlook
+200
+<?xml version="1.0" encoding="utf-8"?>
+<Autodiscover xmlns="http://schemas.microsoft.com/exchange/autodiscover/responseschema/2006">
+  <Response xmlns="http://schemas.microsoft.com/exchange/autodiscover/outlook/responseschema/2006a">
+    <User>
+      <DisplayName>Bob Smith</DisplayName>
+      <LegacyDN>/o=First Organization/ou=Exchange Administrative Group (FYDIBOHF23SPDLT)/cn=Recipients/cn=f3e8ef2eeefa52cfbb4d09b6a8ba6699-bob</LegacyDN>
+      <AutoDiscoverSMTPAddress>bob@example.com</AutoDiscoverSMTPAddress>
+      <DeploymentId>GUID</DeploymentId>
+    </User>
+    <Account>
+      <AccountType>email</AccountType>
+      <Action>settings</Action>
+      <MicrosoftOnline>False</MicrosoftOnline>
+      <Protocol>
+        <Type>EXCH</Type>
+        <Server>GUID@example.com</Server>
+        <ServerDN>/o=First Organization/ou=Exchange Administrative Group (FYDIBOHF23SPDLT)/cn=Configuration/cn=Servers/cn=GUID@example.com</ServerDN>
+        <ServerVersion>73C28A02</ServerVersion>
+        <MdbDN>/o=First Organization/ou=Exchange Administrative Group (FYDIBOHF23SPDLT)/cn=Configuration/cn=Servers/cn=GUID@example.com/cn=Microsoft Private MDB</MdbDN>
+        <PublicFolderServer>mail.example.com</PublicFolderServer>
+        <ASUrl>https://mail.example.com/EWS/Exchange.asmx</ASUrl>
+        <EwsUrl>https://mail.example.com/EWS/Exchange.asmx</EwsUrl>
+        <EmwsUrl>https://mail.example.com/EWS/Exchange.asmx</EmwsUrl>
+        <EcpUrl>https://mail.example.com/owa/</EcpUrl>
+        <EcpUrl-um>?path=/options/callanswering</EcpUrl-um>
+        <EcpUrl-aggr>?path=/options/connectedaccounts</EcpUrl-aggr>
+        <EcpUrl-mt>options/ecp/PersonalSettings/DeliveryReport.aspx?rfr=olk&amp;exsvurl=1&amp;IsOWA=&lt;IsOWA&gt;&amp;MsgID=&lt;MsgID&gt;&amp;Mbx=&lt;Mbx&gt;&amp;realm=example.com</EcpUrl-mt>
+        <EcpUrl-ret>?path=/options/retentionpolicies</EcpUrl-ret>
+        <EcpUrl-sms>?path=/options/textmessaging</EcpUrl-sms>
+        <EcpUrl-photo>?path=/options/myaccount/action/photo</EcpUrl-photo>
+        <EcpUrl-tm>options/ecp/?rfr=olk&amp;ftr=TeamMailbox&amp;exsvurl=1&amp;realm=example.com</EcpUrl-tm>
+        <EcpUrl-tmCreating>options/ecp/?rfr=olk&amp;ftr=TeamMailboxCreating&amp;SPUrl=&lt;SPUrl&gt;&amp;Title=&lt;Title&gt;&amp;SPTMAppUrl=&lt;SPTMAppUrl&gt;&amp;exsvurl=1&amp;realm=example.com</EcpUrl-tmCreating>
+        <EcpUrl-tmEditing>options/ecp/?rfr=olk&amp;ftr=TeamMailboxEditing&amp;Id=&lt;Id&gt;&amp;exsvurl=1&amp;realm=example.com</EcpUrl-tmEditing>
+        <EcpUrl-extinstall>?path=/options/manageapps</EcpUrl-extinstall>
+        <OOFUrl>https://mail.example.com/EWS/Exchange.asmx</OOFUrl>
+        <OABUrl>https://mail.example.com/OAB/GUID/</OABUrl>
+        <ServerExclusiveConnect>off</ServerExclusiveConnect>
+      </Protocol>
+      <Protocol>
+        <Type>EXPR</Type>
+        <Server>mail.example.com</Server>
+        <SSL>On</SSL>
+        <AuthPackage>Ntlm</AuthPackage>
+        <ASUrl>https://mail.example.com/EWS/Exchange.asmx</ASUrl>
+        <EwsUrl>https://mail.example.com/EWS/Exchange.asmx</EwsUrl>
+        <EmwsUrl>https://mail.example.com/EWS/Exchange.asmx</EmwsUrl>
+        <EcpUrl>https://mail.example.com/owa/</EcpUrl>
+        <EcpUrl-um>?path=/options/callanswering</EcpUrl-um>
+        <EcpUrl-aggr>?path=/options/connectedaccounts</EcpUrl-aggr>
+        <EcpUrl-mt>options/ecp/PersonalSettings/DeliveryReport.aspx?rfr=olk&amp;exsvurl=1&amp;IsOWA=&lt;IsOWA&gt;&amp;MsgID=&lt;MsgID&gt;&amp;Mbx=&lt;Mbx&gt;&amp;realm=example.com</EcpUrl-mt>
+        <EcpUrl-ret>?path=/options/retentionpolicies</EcpUrl-ret>
+        <EcpUrl-sms>?path=/options/textmessaging</EcpUrl-sms>
+        <EcpUrl-photo>?path=/options/myaccount/action/photo</EcpUrl-photo>
+        <EcpUrl-tm>options/ecp/?rfr=olk&amp;ftr=TeamMailbox&amp;exsvurl=1&amp;realm=example.com</EcpUrl-tm>
+        <EcpUrl-tmCreating>options/ecp/?rfr=olk&amp;ftr=TeamMailboxCreating&amp;SPUrl=&lt;SPUrl&gt;&amp;Title=&lt;Title&gt;&amp;SPTMAppUrl=&lt;SPTMAppUrl&gt;&amp;exsvurl=1&amp;realm=example.com</EcpUrl-tmCreating>
+        <EcpUrl-tmEditing>options/ecp/?rfr=olk&amp;ftr=TeamMailboxEditing&amp;Id=&lt;Id&gt;&amp;exsvurl=1&amp;realm=example.com</EcpUrl-tmEditing>
+        <EcpUrl-extinstall>?path=/options/manageapps</EcpUrl-extinstall>
+        <OOFUrl>https://mail.example.com/EWS/Exchange.asmx</OOFUrl>
+        <OABUrl>https://mail.example.com/OAB/GUID/</OABUrl>
+        <ServerExclusiveConnect>on</ServerExclusiveConnect>
+        <EwsPartnerUrl>https://mail.example.com/EWS/Exchange.asmx</EwsPartnerUrl>
+      </Protocol>
+      <Protocol>
+        <Type>WEB</Type>
+        <Internal>
+          <OWAUrl AuthenticationMethod="Basic, Fba">https://mail.example.com/owa/</OWAUrl>
+          <Protocol>
+            <Type>EXCH</Type>
+            <ASUrl>https://mail.example.com/EWS/Exchange.asmx</ASUrl>
+          </Protocol>
+        </Internal>
+        <External>
+          <OWAUrl AuthenticationMethod="Basic, Fba">https://mail.example.com/owa/</OWAUrl>
+          <Protocol>
+            <Type>EXPR</Type>
+            <ASUrl>https://mail.example.com/EWS/Exchange.asmx</ASUrl>
+          </Protocol>
+        </External>
+      </Protocol>
+    </Account>
+  </Response>
+</Autodiscover>
+
+=== owa=true pox outlook mapi
+200
+<?xml version="1.0" encoding="utf-8"?>
+<Autodiscover xmlns="http://schemas.microsoft.com/exchange/autodiscover/responseschema/2006">
+  <Response xmlns="http://schemas.microsoft.com/exchange/autodiscover/outlook/responseschema/2006a">
+    <User>
+      <DisplayName>Bob Smith</DisplayName>
+      <LegacyDN>/o=First Organization/ou=Exchange Administrative Group (FYDIBOHF23SPDLT)/cn=Recipients/cn=f3e8ef2eeefa52cfbb4d09b6a8ba6699-bob</LegacyDN>
+      <AutoDiscoverSMTPAddress>bob@example.com</AutoDiscoverSMTPAddress>
+      <DeploymentId>GUID</DeploymentId>
+    </User>
+    <Account>
+      <AccountType>email</AccountType>
+      <Action>settings</Action>
+      <MicrosoftOnline>False</MicrosoftOnline>
+      <Protocol Type="mapiHttp" Version="1">
+        <MailStore>
+          <InternalUrl>https://mail.example.com/mapi/emsmdb/?MailboxId=GUID@example.com</InternalUrl>
+          <ExternalUrl>https://mail.example.com/mapi/emsmdb/?MailboxId=GUID@example.com</ExternalUrl>
+        </MailStore>
+        <AddressBook>
+          <InternalUrl>https://mail.example.com/mapi/nspi/?MailboxId=GUID@example.com</InternalUrl>
+          <ExternalUrl>https://mail.example.com/mapi/nspi/?MailboxId=GUID@example.com</ExternalUrl>
+        </AddressBook>
+      </Protocol>
+      <Protocol>
+        <Type>WEB</Type>
+        <Internal>
+          <OWAUrl AuthenticationMethod="Basic, Fba">https://mail.example.com/owa/</OWAUrl>
+          <Protocol>
+            <Type>EXCH</Type>
+            <ASUrl>https://mail.example.com/EWS/Exchange.asmx</ASUrl>
+          </Protocol>
+        </Internal>
+        <External>
+          <OWAUrl AuthenticationMethod="Basic, Fba">https://mail.example.com/owa/</OWAUrl>
+          <Protocol>
+            <Type>EXPR</Type>
+            <ASUrl>https://mail.example.com/EWS/Exchange.asmx</ASUrl>
+          </Protocol>
+        </External>
+      </Protocol>
+    </Account>
+  </Response>
+</Autodiscover>
+
+=== owa=true pox outlook ua
+200
+<?xml version="1.0" encoding="utf-8"?>
+<Autodiscover xmlns="http://schemas.microsoft.com/exchange/autodiscover/responseschema/2006">
+  <Response xmlns="http://schemas.microsoft.com/exchange/autodiscover/outlook/responseschema/2006a">
+    <User>
+      <DisplayName>Bob Smith</DisplayName>
+      <LegacyDN>/o=First Organization/ou=Exchange Administrative Group (FYDIBOHF23SPDLT)/cn=Recipients/cn=f3e8ef2eeefa52cfbb4d09b6a8ba6699-bob</LegacyDN>
+      <AutoDiscoverSMTPAddress>bob@example.com</AutoDiscoverSMTPAddress>
+      <DeploymentId>GUID</DeploymentId>
+    </User>
+    <Account>
+      <AccountType>email</AccountType>
+      <Action>settings</Action>
+      <MicrosoftOnline>False</MicrosoftOnline>
+      <ConsumerMailbox>False</ConsumerMailbox>
+      <Protocol Type="mapiHttp" Version="1">
+        <MailStore>
+          <InternalUrl>https://mail.example.com/mapi/emsmdb/?MailboxId=GUID@example.com</InternalUrl>
+          <ExternalUrl>https://mail.example.com/mapi/emsmdb/?MailboxId=GUID@example.com</ExternalUrl>
+        </MailStore>
+        <AddressBook>
+          <InternalUrl>https://mail.example.com/mapi/nspi/?MailboxId=GUID@example.com</InternalUrl>
+          <ExternalUrl>https://mail.example.com/mapi/nspi/?MailboxId=GUID@example.com</ExternalUrl>
+        </AddressBook>
+      </Protocol>
+      <Protocol>
+        <Type>WEB</Type>
+        <Internal>
+          <OWAUrl AuthenticationMethod="Basic, Fba">https://mail.example.com/owa/</OWAUrl>
+          <Protocol>
+            <Type>EXCH</Type>
+            <ASUrl>https://mail.example.com/EWS/Exchange.asmx</ASUrl>
+          </Protocol>
+        </Internal>
+        <External>
+          <OWAUrl AuthenticationMethod="Basic, Fba">https://mail.example.com/owa/</OWAUrl>
+          <Protocol>
+            <Type>EXPR</Type>
+            <ASUrl>https://mail.example.com/EWS/Exchange.asmx</ASUrl>
+          </Protocol>
+        </External>
+      </Protocol>
+      <Protocol>
+        <Type>EXHTTP</Type>
+        <Server>mail.example.com</Server>
+        <SSL>On</SSL>
+        <AuthPackage>Ntlm</AuthPackage>
+        <ASUrl>https://mail.example.com/EWS/Exchange.asmx</ASUrl>
+        <EwsUrl>https://mail.example.com/EWS/Exchange.asmx</EwsUrl>
+        <EmwsUrl>https://mail.example.com/EWS/Exchange.asmx</EmwsUrl>
+        <EcpUrl>https://mail.example.com/owa/</EcpUrl>
+        <EcpUrl-um>?path=/options/callanswering</EcpUrl-um>
+        <EcpUrl-aggr>?path=/options/connectedaccounts</EcpUrl-aggr>
+        <EcpUrl-mt>options/ecp/PersonalSettings/DeliveryReport.aspx?rfr=olk&amp;exsvurl=1&amp;IsOWA=&lt;IsOWA&gt;&amp;MsgID=&lt;MsgID&gt;&amp;Mbx=&lt;Mbx&gt;&amp;realm=example.com</EcpUrl-mt>
+        <EcpUrl-ret>?path=/options/retentionpolicies</EcpUrl-ret>
+        <EcpUrl-sms>?path=/options/textmessaging</EcpUrl-sms>
+        <EcpUrl-photo>?path=/options/myaccount/action/photo</EcpUrl-photo>
+        <EcpUrl-tm>options/ecp/?rfr=olk&amp;ftr=TeamMailbox&amp;exsvurl=1&amp;realm=example.com</EcpUrl-tm>
+        <EcpUrl-tmCreating>options/ecp/?rfr=olk&amp;ftr=TeamMailboxCreating&amp;SPUrl=&lt;SPUrl&gt;&amp;Title=&lt;Title&gt;&amp;SPTMAppUrl=&lt;SPTMAppUrl&gt;&amp;exsvurl=1&amp;realm=example.com</EcpUrl-tmCreating>
+        <EcpUrl-tmEditing>options/ecp/?rfr=olk&amp;ftr=TeamMailboxEditing&amp;Id=&lt;Id&gt;&amp;exsvurl=1&amp;realm=example.com</EcpUrl-tmEditing>
+        <EcpUrl-extinstall>?path=/options/manageapps</EcpUrl-extinstall>
+        <OOFUrl>https://mail.example.com/EWS/Exchange.asmx</OOFUrl>
+        <OABUrl>https://mail.example.com/OAB/GUID/</OABUrl>
+        <ServerExclusiveConnect>On</ServerExclusiveConnect>
+      </Protocol>
+      <Protocol>
+        <Type>EXHTTP</Type>
+        <Server>mail.example.com</Server>
+        <SSL>On</SSL>
+        <AuthPackage>Negotiate</AuthPackage>
+        <ASUrl>https://mail.example.com/EWS/Exchange.asmx</ASUrl>
+        <EwsUrl>https://mail.example.com/EWS/Exchange.asmx</EwsUrl>
+        <EmwsUrl>https://mail.example.com/EWS/Exchange.asmx</EmwsUrl>
+        <EcpUrl>https://mail.example.com/owa/</EcpUrl>
+        <EcpUrl-um>?path=/options/callanswering</EcpUrl-um>
+        <EcpUrl-aggr>?path=/options/connectedaccounts</EcpUrl-aggr>
+        <EcpUrl-mt>options/ecp/PersonalSettings/DeliveryReport.aspx?rfr=olk&amp;exsvurl=1&amp;IsOWA=&lt;IsOWA&gt;&amp;MsgID=&lt;MsgID&gt;&amp;Mbx=&lt;Mbx&gt;&amp;realm=example.com</EcpUrl-mt>
+        <EcpUrl-ret>?path=/options/retentionpolicies</EcpUrl-ret>
+        <EcpUrl-sms>?path=/options/textmessaging</EcpUrl-sms>
+        <EcpUrl-photo>?path=/options/myaccount/action/photo</EcpUrl-photo>
+        <EcpUrl-tm>options/ecp/?rfr=olk&amp;ftr=TeamMailbox&amp;exsvurl=1&amp;realm=example.com</EcpUrl-tm>
+        <EcpUrl-tmCreating>options/ecp/?rfr=olk&amp;ftr=TeamMailboxCreating&amp;SPUrl=&lt;SPUrl&gt;&amp;Title=&lt;Title&gt;&amp;SPTMAppUrl=&lt;SPTMAppUrl&gt;&amp;exsvurl=1&amp;realm=example.com</EcpUrl-tmCreating>
+        <EcpUrl-tmEditing>options/ecp/?rfr=olk&amp;ftr=TeamMailboxEditing&amp;Id=&lt;Id&gt;&amp;exsvurl=1&amp;realm=example.com</EcpUrl-tmEditing>
+        <EcpUrl-extinstall>?path=/options/manageapps</EcpUrl-extinstall>
+        <OOFUrl>https://mail.example.com/EWS/Exchange.asmx</OOFUrl>
+        <OABUrl>https://mail.example.com/OAB/GUID/</OABUrl>
+        <ServerExclusiveConnect>On</ServerExclusiveConnect>
+      </Protocol>
+    </Account>
+  </Response>
+</Autodiscover>
+
+=== owa=true pox mobilesync
+200
+<?xml version="1.0" encoding="utf-8"?>
+<Autodiscover xmlns="http://schemas.microsoft.com/exchange/autodiscover/responseschema/2006">
+  <Response xmlns="http://schemas.microsoft.com/exchange/autodiscover/mobilesync/responseschema/2006">
+    <Culture>en:us</Culture>
+    <User>
+      <DisplayName>Bob Smith</DisplayName>
+      <EMailAddress>bob@example.com</EMailAddress>
+    </User>
+    <Action>
+      <Settings>
+        <Server>
+          <Type>MobileSync</Type>
+          <Url>https://mail.example.com/Microsoft-Server-ActiveSync</Url>
+          <Name>https://mail.example.com/Microsoft-Server-ActiveSync</Name>
+        </Server>
+      </Settings>
+    </Action>
+  </Response>
+</Autodiscover>
+
+=== owa=true pox probe
+200
+<?xml version="1.0" encoding="utf-8"?>
+<Autodiscover xmlns="http://schemas.microsoft.com/exchange/autodiscover/responseschema/2006">
+  <Response>
+    <Error Time="T" Id="2053059689">
+      <ErrorCode>600</ErrorCode>
+      <Message>Invalid Request</Message>
+      <DebugData />
+    </Error>
+  </Response>
+</Autodiscover>
+
+=== owa=true soap user
+200
+<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" xmlns:a="http://www.w3.org/2005/08/addressing"><s:Header><a:Action s:mustUnderstand="1">http://schemas.microsoft.com/exchange/2010/Autodiscover/Autodiscover/GetUserSettingsResponse</a:Action><h:ServerVersionInfo xmlns:h="http://schemas.microsoft.com/exchange/2010/Autodiscover" xmlns:i="http://www.w3.org/2001/XMLSchema-instance"><h:MajorVersion>15</h:MajorVersion><h:MinorVersion>2</h:MinorVersion><h:MajorBuildNumber>2562</h:MajorBuildNumber><h:MinorBuildNumber>57</h:MinorBuildNumber><h:Version>Exchange2015</h:Version></h:ServerVersionInfo></s:Header><s:Body><GetUserSettingsResponseMessage xmlns="http://schemas.microsoft.com/exchange/2010/Autodiscover"><Response xmlns:i="http://www.w3.org/2001/XMLSchema-instance"><ErrorCode>NoError</ErrorCode><ErrorMessage/><UserResponses><UserResponse><ErrorCode>NoError</ErrorCode><ErrorMessage>No error.</ErrorMessage><RedirectTarget i:nil="true"/><UserSettingErrors/><UserSettings><UserSetting i:type="StringSetting"><Name>UserDisplayName</Name><Value>Bob Smith</Value></UserSetting><UserSetting i:type="StringSetting"><Name>UserDN</Name><Value>/o=First Organization/ou=Exchange Administrative Group (FYDIBOHF23SPDLT)/cn=Recipients/cn=f3e8ef2eeefa52cfbb4d09b6a8ba6699-bob</Value></UserSetting><UserSetting i:type="StringSetting"><Name>UserDeploymentId</Name><Value>GUID</Value></UserSetting><UserSetting i:type="StringSetting"><Name>InternalMailboxServer</Name><Value>mail.example.com</Value></UserSetting><UserSetting i:type="StringSetting"><Name>InternalMailboxServerDN</Name><Value>/o=First Organization/ou=Exchange Administrative Group (FYDIBOHF23SPDLT)/cn=Configuration/cn=Servers/cn=GUID@example.com</Value></UserSetting><UserSetting i:type="StringSetting"><Name>InternalRpcClientServer</Name><Value>GUID@example.com</Value></UserSetting><UserSetting i:type="StringSetting"><Name>EcpDeliveryReportUrlFragment</Name><Value>options/ecp/PersonalSettings/DeliveryReport.aspx?rfr=olk&amp;exsvurl=1&amp;IsOWA=&lt;IsOWA&gt;&amp;MsgID=&lt;MsgID&gt;&amp;Mbx=&lt;Mbx&gt;&amp;realm=example.com</Value></UserSetting><UserSetting i:type="StringSetting"><Name>EcpPhotoUrlFragment</Name><Value>?path=/options/myaccount/action/photo</Value></UserSetting><UserSetting i:type="StringSetting"><Name>InternalEcpUrl</Name><Value>https://mail.example.com/owa/</Value></UserSetting><UserSetting i:type="StringSetting"><Name>InternalEcpDeliveryReportUrl</Name><Value>https://mail.example.com/owa/options/ecp/PersonalSettings/DeliveryReport.aspx?rfr=olk&amp;exsvurl=1&amp;IsOWA=&lt;IsOWA&gt;&amp;MsgID=&lt;MsgID&gt;&amp;Mbx=&lt;Mbx&gt;&amp;realm=example.com</Value></UserSetting><UserSetting i:type="StringSetting"><Name>InternalEcpTeamMailboxUrl</Name><Value>https://mail.example.com/owa/options/ecp/?rfr=olk&amp;ftr=TeamMailbox&amp;exsvurl=1&amp;realm=example.com</Value></UserSetting><UserSetting i:type="StringSetting"><Name>InternalEcpTeamMailboxCreatingUrl</Name><Value>https://mail.example.com/owa/options/ecp/?rfr=olk&amp;ftr=TeamMailboxCreating&amp;SPUrl=&lt;SPUrl&gt;&amp;Title=&lt;Title&gt;&amp;SPTMAppUrl=&lt;SPTMAppUrl&gt;&amp;exsvurl=1&amp;realm=example.com</Value></UserSetting><UserSetting i:type="StringSetting"><Name>InternalEcpTeamMailboxEditingUrl</Name><Value>https://mail.example.com/owa/options/ecp/?rfr=olk&amp;ftr=TeamMailboxEditing&amp;Id=&lt;Id&gt;&amp;exsvurl=1&amp;realm=example.com</Value></UserSetting><UserSetting i:type="StringSetting"><Name>InternalEcpEmailSubscriptionsUrl</Name><Value>https://mail.example.com/owa/?path=/options/connectedaccounts</Value></UserSetting><UserSetting i:type="StringSetting"><Name>InternalEcpRetentionPolicyTagsUrl</Name><Value>https://mail.example.com/owa/?path=/options/retentionpolicies</Value></UserSetting><UserSetting i:type="StringSetting"><Name>InternalEcpTextMessagingUrl</Name><Value>https://mail.example.com/owa/?path=/options/textmessaging</Value></UserSetting><UserSetting i:type="StringSetting"><Name>InternalEcpVoicemailUrl</Name><Value>https://mail.example.com/owa/?path=/options/callanswering</Value></UserSetting><UserSetting i:type="StringSetting"><Name>InternalEcpPhotoUrl</Name><Value>https://mail.example.com/owa/?path=/options/myaccount/action/photo</Value></UserSetting><UserSetting i:type="StringSetting"><Name>InternalEcpExtensionInstallationUrl</Name><Value>https://mail.example.com/owa/?path=/options/manageapps</Value></UserSetting><UserSetting i:type="StringSetting"><Name>ExternalEcpUrl</Name><Value>https://mail.example.com/owa/</Value></UserSetting><UserSetting i:type="StringSetting"><Name>ExternalEcpDeliveryReportUrl</Name><Value>https://mail.example.com/owa/options/ecp/PersonalSettings/DeliveryReport.aspx?rfr=olk&amp;exsvurl=1&amp;IsOWA=&lt;IsOWA&gt;&amp;MsgID=&lt;MsgID&gt;&amp;Mbx=&lt;Mbx&gt;&amp;realm=example.com</Value></UserSetting><UserSetting i:type="StringSetting"><Name>ExternalEcpEmailSubscriptionsUrl</Name><Value>https://mail.example.com/owa/?path=/options/connectedaccounts</Value></UserSetting><UserSetting i:type="WebClientUrlCollectionSetting"><Name>InternalWebClientUrls</Name><WebClientUrls><WebClientUrl><AuthenticationMethods>Basic, Fba</AuthenticationMethods><Url>https://mail.example.com/owa/</Url></WebClientUrl></WebClientUrls></UserSetting><UserSetting i:type="WebClientUrlCollectionSetting"><Name>ExternalWebClientUrls</Name><WebClientUrls><WebClientUrl><AuthenticationMethods>Basic, Fba</AuthenticationMethods><Url>https://mail.example.com/owa/</Url></WebClientUrl></WebClientUrls></UserSetting><UserSetting i:type="StringSetting"><Name>InternalEwsUrl</Name><Value>https://mail.example.com/EWS/Exchange.asmx</Value></UserSetting><UserSetting i:type="StringSetting"><Name>InternalEmwsUrl</Name><Value>https://mail.example.com/EWS/Exchange.asmx</Value></UserSetting><UserSetting i:type="StringSetting"><Name>InternalOABUrl</Name><Value>https://mail.example.com/OAB/GUID/</Value></UserSetting><UserSetting i:type="StringSetting"><Name>InternalRpcHttpServer</Name><Value>mail.example.com</Value></UserSetting><UserSetting i:type="StringSetting"><Name>ExternalEwsUrl</Name><Value>https://mail.example.com/EWS/Exchange.asmx</Value></UserSetting><UserSetting i:type="StringSetting"><Name>EwsPartnerUrl</Name><Value>https://mail.example.com/EWS/Exchange.asmx</Value></UserSetting><UserSetting i:type="StringSetting"><Name>ExternalEmwsUrl</Name><Value>https://mail.example.com/EWS/Exchange.asmx</Value></UserSetting><UserSetting i:type="StringSetting"><Name>ExternalEwsVersion</Name><Value>15.02.2562.000</Value></UserSetting><UserSetting i:type="StringSetting"><Name>ExternalOABUrl</Name><Value>https://mail.example.com/OAB/GUID/</Value></UserSetting><UserSetting i:type="StringSetting"><Name>ExternalMailboxServer</Name><Value>mail.example.com</Value></UserSetting><UserSetting i:type="StringSetting"><Name>ExternalMailboxServerRequiresSSL</Name><Value>On</Value></UserSetting><UserSetting i:type="StringSetting"><Name>PublicFolderServer</Name><Value>mail.example.com</Value></UserSetting><UserSetting i:type="StringSetting"><Name>MapiHttpEnabled</Name><Value>True</Value></UserSetting></UserSettings></UserResponse></UserResponses></Response></GetUserSettingsResponseMessage></s:Body></s:Envelope>
+
+=== owa=true soap domain
+200
+<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" xmlns:a="http://www.w3.org/2005/08/addressing"><s:Header><a:Action s:mustUnderstand="1">http://schemas.microsoft.com/exchange/2010/Autodiscover/Autodiscover/GetDomainSettingsResponse</a:Action><h:ServerVersionInfo xmlns:h="http://schemas.microsoft.com/exchange/2010/Autodiscover" xmlns:i="http://www.w3.org/2001/XMLSchema-instance"><h:MajorVersion>15</h:MajorVersion><h:MinorVersion>2</h:MinorVersion><h:MajorBuildNumber>2562</h:MajorBuildNumber><h:MinorBuildNumber>57</h:MinorBuildNumber><h:Version>Exchange2015</h:Version></h:ServerVersionInfo></s:Header><s:Body><GetDomainSettingsResponseMessage xmlns="http://schemas.microsoft.com/exchange/2010/Autodiscover"><Response xmlns:i="http://www.w3.org/2001/XMLSchema-instance"><ErrorCode>NoError</ErrorCode><ErrorMessage/><DomainResponses><DomainResponse><ErrorCode>NoError</ErrorCode><ErrorMessage>No error.</ErrorMessage><DomainSettingErrors/><DomainSettings><DomainSetting i:type="DomainStringSetting"><Name>ExternalEwsUrl</Name><Value>https://mail.example.com/EWS/Exchange.asmx</Value></DomainSetting><DomainSetting i:type="DomainStringSetting"><Name>ExternalEwsVersion</Name><Value>15.02.2562.000</Value></DomainSetting></DomainSettings><RedirectTarget i:nil="true"/></DomainResponse></DomainResponses></Response></GetDomainSettingsResponseMessage></s:Body></s:Envelope>
+
+=== owa=true v2 ActiveSync
+200
+{"Protocol":"ActiveSync","Url":"https://mail.example.com/Microsoft-Server-ActiveSync"}
+
+=== owa=true v2 Ews
+200
+{"Protocol":"Ews","Url":"https://mail.example.com/EWS/Exchange.asmx"}
+
+=== owa=true v2 Rest
+200
+{"Protocol":"Rest","Url":"https://mail.example.com/api"}
+
+=== owa=true v2 AutodiscoverV1
+200
+{"Protocol":"AutodiscoverV1","Url":"https://mail.example.com/autodiscover/autodiscover.xml"}
+
+=== owa=true v2 OutlookMeetingScheduler
+200
+{"Protocol":"OutlookMeetingScheduler","Url":"https://mail.example.com/api"}
+
+=== owa=true v2 Substrate
+200
+{"Protocol":"Substrate","Url":"https://mail.example.com"}
+
+=== owa=true v2 Other
+200
+{"Protocol":"Other","Url":"https://mail.example.com/api"}
+
+=== owa=false pox outlook
+200
+<?xml version="1.0" encoding="utf-8"?>
+<Autodiscover xmlns="http://schemas.microsoft.com/exchange/autodiscover/responseschema/2006">
+  <Response xmlns="http://schemas.microsoft.com/exchange/autodiscover/outlook/responseschema/2006a">
+    <User>
+      <DisplayName>Bob Smith</DisplayName>
+      <LegacyDN>/o=First Organization/ou=Exchange Administrative Group (FYDIBOHF23SPDLT)/cn=Recipients/cn=f3e8ef2eeefa52cfbb4d09b6a8ba6699-bob</LegacyDN>
+      <AutoDiscoverSMTPAddress>bob@example.com</AutoDiscoverSMTPAddress>
+      <DeploymentId>GUID</DeploymentId>
+    </User>
+    <Account>
+      <AccountType>email</AccountType>
+      <Action>settings</Action>
+      <MicrosoftOnline>False</MicrosoftOnline>
+      <Protocol>
+        <Type>EXCH</Type>
+        <Server>GUID@example.com</Server>
+        <ServerDN>/o=First Organization/ou=Exchange Administrative Group (FYDIBOHF23SPDLT)/cn=Configuration/cn=Servers/cn=GUID@example.com</ServerDN>
+        <ServerVersion>73C28A02</ServerVersion>
+        <MdbDN>/o=First Organization/ou=Exchange Administrative Group (FYDIBOHF23SPDLT)/cn=Configuration/cn=Servers/cn=GUID@example.com/cn=Microsoft Private MDB</MdbDN>
+        <PublicFolderServer>mail.example.com</PublicFolderServer>
+        <ASUrl>https://mail.example.com/EWS/Exchange.asmx</ASUrl>
+        <EwsUrl>https://mail.example.com/EWS/Exchange.asmx</EwsUrl>
+        <EmwsUrl>https://mail.example.com/EWS/Exchange.asmx</EmwsUrl>
+        <OOFUrl>https://mail.example.com/EWS/Exchange.asmx</OOFUrl>
+        <OABUrl>https://mail.example.com/OAB/GUID/</OABUrl>
+        <ServerExclusiveConnect>off</ServerExclusiveConnect>
+      </Protocol>
+      <Protocol>
+        <Type>EXPR</Type>
+        <Server>mail.example.com</Server>
+        <SSL>On</SSL>
+        <AuthPackage>Ntlm</AuthPackage>
+        <ASUrl>https://mail.example.com/EWS/Exchange.asmx</ASUrl>
+        <EwsUrl>https://mail.example.com/EWS/Exchange.asmx</EwsUrl>
+        <EmwsUrl>https://mail.example.com/EWS/Exchange.asmx</EmwsUrl>
+        <OOFUrl>https://mail.example.com/EWS/Exchange.asmx</OOFUrl>
+        <OABUrl>https://mail.example.com/OAB/GUID/</OABUrl>
+        <ServerExclusiveConnect>on</ServerExclusiveConnect>
+        <EwsPartnerUrl>https://mail.example.com/EWS/Exchange.asmx</EwsPartnerUrl>
+      </Protocol>
+      <Protocol>
+        <Type>WEB</Type>
+      </Protocol>
+    </Account>
+  </Response>
+</Autodiscover>
+
+=== owa=false pox outlook mapi
+200
+<?xml version="1.0" encoding="utf-8"?>
+<Autodiscover xmlns="http://schemas.microsoft.com/exchange/autodiscover/responseschema/2006">
+  <Response xmlns="http://schemas.microsoft.com/exchange/autodiscover/outlook/responseschema/2006a">
+    <User>
+      <DisplayName>Bob Smith</DisplayName>
+      <LegacyDN>/o=First Organization/ou=Exchange Administrative Group (FYDIBOHF23SPDLT)/cn=Recipients/cn=f3e8ef2eeefa52cfbb4d09b6a8ba6699-bob</LegacyDN>
+      <AutoDiscoverSMTPAddress>bob@example.com</AutoDiscoverSMTPAddress>
+      <DeploymentId>GUID</DeploymentId>
+    </User>
+    <Account>
+      <AccountType>email</AccountType>
+      <Action>settings</Action>
+      <MicrosoftOnline>False</MicrosoftOnline>
+      <Protocol Type="mapiHttp" Version="1">
+        <MailStore>
+          <InternalUrl>https://mail.example.com/mapi/emsmdb/?MailboxId=GUID@example.com</InternalUrl>
+          <ExternalUrl>https://mail.example.com/mapi/emsmdb/?MailboxId=GUID@example.com</ExternalUrl>
+        </MailStore>
+        <AddressBook>
+          <InternalUrl>https://mail.example.com/mapi/nspi/?MailboxId=GUID@example.com</InternalUrl>
+          <ExternalUrl>https://mail.example.com/mapi/nspi/?MailboxId=GUID@example.com</ExternalUrl>
+        </AddressBook>
+      </Protocol>
+      <Protocol>
+        <Type>WEB</Type>
+      </Protocol>
+    </Account>
+  </Response>
+</Autodiscover>
+
+=== owa=false pox outlook ua
+200
+<?xml version="1.0" encoding="utf-8"?>
+<Autodiscover xmlns="http://schemas.microsoft.com/exchange/autodiscover/responseschema/2006">
+  <Response xmlns="http://schemas.microsoft.com/exchange/autodiscover/outlook/responseschema/2006a">
+    <User>
+      <DisplayName>Bob Smith</DisplayName>
+      <LegacyDN>/o=First Organization/ou=Exchange Administrative Group (FYDIBOHF23SPDLT)/cn=Recipients/cn=f3e8ef2eeefa52cfbb4d09b6a8ba6699-bob</LegacyDN>
+      <AutoDiscoverSMTPAddress>bob@example.com</AutoDiscoverSMTPAddress>
+      <DeploymentId>GUID</DeploymentId>
+    </User>
+    <Account>
+      <AccountType>email</AccountType>
+      <Action>settings</Action>
+      <MicrosoftOnline>False</MicrosoftOnline>
+      <ConsumerMailbox>False</ConsumerMailbox>
+      <Protocol Type="mapiHttp" Version="1">
+        <MailStore>
+          <InternalUrl>https://mail.example.com/mapi/emsmdb/?MailboxId=GUID@example.com</InternalUrl>
+          <ExternalUrl>https://mail.example.com/mapi/emsmdb/?MailboxId=GUID@example.com</ExternalUrl>
+        </MailStore>
+        <AddressBook>
+          <InternalUrl>https://mail.example.com/mapi/nspi/?MailboxId=GUID@example.com</InternalUrl>
+          <ExternalUrl>https://mail.example.com/mapi/nspi/?MailboxId=GUID@example.com</ExternalUrl>
+        </AddressBook>
+      </Protocol>
+      <Protocol>
+        <Type>WEB</Type>
+      </Protocol>
+      <Protocol>
+        <Type>EXHTTP</Type>
+        <Server>mail.example.com</Server>
+        <SSL>On</SSL>
+        <AuthPackage>Ntlm</AuthPackage>
+        <ASUrl>https://mail.example.com/EWS/Exchange.asmx</ASUrl>
+        <EwsUrl>https://mail.example.com/EWS/Exchange.asmx</EwsUrl>
+        <EmwsUrl>https://mail.example.com/EWS/Exchange.asmx</EmwsUrl>
+        <OOFUrl>https://mail.example.com/EWS/Exchange.asmx</OOFUrl>
+        <OABUrl>https://mail.example.com/OAB/GUID/</OABUrl>
+        <ServerExclusiveConnect>On</ServerExclusiveConnect>
+      </Protocol>
+      <Protocol>
+        <Type>EXHTTP</Type>
+        <Server>mail.example.com</Server>
+        <SSL>On</SSL>
+        <AuthPackage>Negotiate</AuthPackage>
+        <ASUrl>https://mail.example.com/EWS/Exchange.asmx</ASUrl>
+        <EwsUrl>https://mail.example.com/EWS/Exchange.asmx</EwsUrl>
+        <EmwsUrl>https://mail.example.com/EWS/Exchange.asmx</EmwsUrl>
+        <OOFUrl>https://mail.example.com/EWS/Exchange.asmx</OOFUrl>
+        <OABUrl>https://mail.example.com/OAB/GUID/</OABUrl>
+        <ServerExclusiveConnect>On</ServerExclusiveConnect>
+      </Protocol>
+    </Account>
+  </Response>
+</Autodiscover>
+
+=== owa=false pox mobilesync
+200
+<?xml version="1.0" encoding="utf-8"?>
+<Autodiscover xmlns="http://schemas.microsoft.com/exchange/autodiscover/responseschema/2006">
+  <Response xmlns="http://schemas.microsoft.com/exchange/autodiscover/mobilesync/responseschema/2006">
+    <Culture>en:us</Culture>
+    <User>
+      <DisplayName>Bob Smith</DisplayName>
+      <EMailAddress>bob@example.com</EMailAddress>
+    </User>
+    <Action>
+      <Settings>
+        <Server>
+          <Type>MobileSync</Type>
+          <Url>https://mail.example.com/Microsoft-Server-ActiveSync</Url>
+          <Name>https://mail.example.com/Microsoft-Server-ActiveSync</Name>
+        </Server>
+      </Settings>
+    </Action>
+  </Response>
+</Autodiscover>
+
+=== owa=false pox probe
+200
+<?xml version="1.0" encoding="utf-8"?>
+<Autodiscover xmlns="http://schemas.microsoft.com/exchange/autodiscover/responseschema/2006">
+  <Response>
+    <Error Time="T" Id="2053059689">
+      <ErrorCode>600</ErrorCode>
+      <Message>Invalid Request</Message>
+      <DebugData />
+    </Error>
+  </Response>
+</Autodiscover>
+
+=== owa=false soap user
+200
+<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" xmlns:a="http://www.w3.org/2005/08/addressing"><s:Header><a:Action s:mustUnderstand="1">http://schemas.microsoft.com/exchange/2010/Autodiscover/Autodiscover/GetUserSettingsResponse</a:Action><h:ServerVersionInfo xmlns:h="http://schemas.microsoft.com/exchange/2010/Autodiscover" xmlns:i="http://www.w3.org/2001/XMLSchema-instance"><h:MajorVersion>15</h:MajorVersion><h:MinorVersion>2</h:MinorVersion><h:MajorBuildNumber>2562</h:MajorBuildNumber><h:MinorBuildNumber>57</h:MinorBuildNumber><h:Version>Exchange2015</h:Version></h:ServerVersionInfo></s:Header><s:Body><GetUserSettingsResponseMessage xmlns="http://schemas.microsoft.com/exchange/2010/Autodiscover"><Response xmlns:i="http://www.w3.org/2001/XMLSchema-instance"><ErrorCode>NoError</ErrorCode><ErrorMessage/><UserResponses><UserResponse><ErrorCode>NoError</ErrorCode><ErrorMessage>No error.</ErrorMessage><RedirectTarget i:nil="true"/><UserSettingErrors/><UserSettings><UserSetting i:type="StringSetting"><Name>UserDisplayName</Name><Value>Bob Smith</Value></UserSetting><UserSetting i:type="StringSetting"><Name>UserDN</Name><Value>/o=First Organization/ou=Exchange Administrative Group (FYDIBOHF23SPDLT)/cn=Recipients/cn=f3e8ef2eeefa52cfbb4d09b6a8ba6699-bob</Value></UserSetting><UserSetting i:type="StringSetting"><Name>UserDeploymentId</Name><Value>GUID</Value></UserSetting><UserSetting i:type="StringSetting"><Name>InternalMailboxServer</Name><Value>mail.example.com</Value></UserSetting><UserSetting i:type="StringSetting"><Name>InternalMailboxServerDN</Name><Value>/o=First Organization/ou=Exchange Administrative Group (FYDIBOHF23SPDLT)/cn=Configuration/cn=Servers/cn=GUID@example.com</Value></UserSetting><UserSetting i:type="StringSetting"><Name>InternalRpcClientServer</Name><Value>GUID@example.com</Value></UserSetting><UserSetting i:type="StringSetting"><Name>InternalEwsUrl</Name><Value>https://mail.example.com/EWS/Exchange.asmx</Value></UserSetting><UserSetting i:type="StringSetting"><Name>InternalEmwsUrl</Name><Value>https://mail.example.com/EWS/Exchange.asmx</Value></UserSetting><UserSetting i:type="StringSetting"><Name>InternalOABUrl</Name><Value>https://mail.example.com/OAB/GUID/</Value></UserSetting><UserSetting i:type="StringSetting"><Name>InternalRpcHttpServer</Name><Value>mail.example.com</Value></UserSetting><UserSetting i:type="StringSetting"><Name>ExternalEwsUrl</Name><Value>https://mail.example.com/EWS/Exchange.asmx</Value></UserSetting><UserSetting i:type="StringSetting"><Name>EwsPartnerUrl</Name><Value>https://mail.example.com/EWS/Exchange.asmx</Value></UserSetting><UserSetting i:type="StringSetting"><Name>ExternalEmwsUrl</Name><Value>https://mail.example.com/EWS/Exchange.asmx</Value></UserSetting><UserSetting i:type="StringSetting"><Name>ExternalEwsVersion</Name><Value>15.02.2562.000</Value></UserSetting><UserSetting i:type="StringSetting"><Name>ExternalOABUrl</Name><Value>https://mail.example.com/OAB/GUID/</Value></UserSetting><UserSetting i:type="StringSetting"><Name>ExternalMailboxServer</Name><Value>mail.example.com</Value></UserSetting><UserSetting i:type="StringSetting"><Name>ExternalMailboxServerRequiresSSL</Name><Value>On</Value></UserSetting><UserSetting i:type="StringSetting"><Name>PublicFolderServer</Name><Value>mail.example.com</Value></UserSetting><UserSetting i:type="StringSetting"><Name>MapiHttpEnabled</Name><Value>True</Value></UserSetting></UserSettings></UserResponse></UserResponses></Response></GetUserSettingsResponseMessage></s:Body></s:Envelope>
+
+=== owa=false soap domain
+200
+<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" xmlns:a="http://www.w3.org/2005/08/addressing"><s:Header><a:Action s:mustUnderstand="1">http://schemas.microsoft.com/exchange/2010/Autodiscover/Autodiscover/GetDomainSettingsResponse</a:Action><h:ServerVersionInfo xmlns:h="http://schemas.microsoft.com/exchange/2010/Autodiscover" xmlns:i="http://www.w3.org/2001/XMLSchema-instance"><h:MajorVersion>15</h:MajorVersion><h:MinorVersion>2</h:MinorVersion><h:MajorBuildNumber>2562</h:MajorBuildNumber><h:MinorBuildNumber>57</h:MinorBuildNumber><h:Version>Exchange2015</h:Version></h:ServerVersionInfo></s:Header><s:Body><GetDomainSettingsResponseMessage xmlns="http://schemas.microsoft.com/exchange/2010/Autodiscover"><Response xmlns:i="http://www.w3.org/2001/XMLSchema-instance"><ErrorCode>NoError</ErrorCode><ErrorMessage/><DomainResponses><DomainResponse><ErrorCode>NoError</ErrorCode><ErrorMessage>No error.</ErrorMessage><DomainSettingErrors/><DomainSettings><DomainSetting i:type="DomainStringSetting"><Name>ExternalEwsUrl</Name><Value>https://mail.example.com/EWS/Exchange.asmx</Value></DomainSetting><DomainSetting i:type="DomainStringSetting"><Name>ExternalEwsVersion</Name><Value>15.02.2562.000</Value></DomainSetting></DomainSettings><RedirectTarget i:nil="true"/></DomainResponse></DomainResponses></Response></GetDomainSettingsResponseMessage></s:Body></s:Envelope>
+
+=== owa=false v2 ActiveSync
+200
+{"Protocol":"ActiveSync","Url":"https://mail.example.com/Microsoft-Server-ActiveSync"}
+
+=== owa=false v2 Ews
+200
+{"Protocol":"Ews","Url":"https://mail.example.com/EWS/Exchange.asmx"}
+
+=== owa=false v2 Rest
+200
+{"Protocol":"Rest","Url":"https://mail.example.com/api"}
+
+=== owa=false v2 AutodiscoverV1
+200
+{"Protocol":"AutodiscoverV1","Url":"https://mail.example.com/autodiscover/autodiscover.xml"}
+
+=== owa=false v2 OutlookMeetingScheduler
+200
+{"Protocol":"OutlookMeetingScheduler","Url":"https://mail.example.com/api"}
+
+=== owa=false v2 Substrate
+200
+{"Protocol":"Substrate","Url":"https://mail.example.com"}
+
+=== owa=false v2 Other
+200
+{"Protocol":"Other","Url":"https://mail.example.com/api"}
+

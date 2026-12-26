@@ -92,6 +92,8 @@ impl Outbox {
             host.send(acting, raw.clone(), msg.to.clone()).await.map_err(Error::Send)?;
             if copy {
                 meeting::save_sent_copy(host.store(), mailbox.id, &raw, &msg).await?;
+            } else {
+                meeting::keep_unsaved(host.store(), acting, &raw, &msg).await;
             }
         }
         Ok(())
@@ -272,6 +274,8 @@ pub async fn cancel_item(host: &dyn Host, mailbox: &MailboxInfo, acting: i64, it
                 host.send(acting, raw.clone(), msg.to.clone()).await.map_err(Error::Send)?;
                 if disposition == Disposition::SendAndSaveCopy {
                     meeting::save_sent_copy(store, mailbox.id, &raw, &msg).await?;
+                } else {
+                    meeting::keep_unsaved(store, acting, &raw, &msg).await;
                 }
             }
         }

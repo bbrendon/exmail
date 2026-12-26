@@ -103,13 +103,21 @@ async fn mask_auto_complete_recipient(state: &AppState, acct: &Account, req: &Va
     let address = address.to_lowercase();
     // `PerformUnmaskingInFai`: the address joins the `ContactList` of the `Inference.MaskedPeopleModel` FAI unless it is already in
     // it (case-insensitive); the list is written back with distinct entries.
-    let mut masked: Vec<String> = match state.store.get_config(acct.id, MASKED_KEY).await {
+    let masked: Vec<String> = match state.store.get_config(acct.id, MASKED_KEY).await {
         Ok(Some(Value::Array(a))) => a.into_iter().filter_map(|v| v.as_str().map(str::to_owned)).collect(),
         _ => Vec::new(),
     };
     if !masked.iter().any(|m| m.eq_ignore_ascii_case(&address)) && masked.len() < MAX_MASKED {
-        masked.push(address.clone());
-        let _ = state.store.set_config(acct.id, MASKED_KEY, Some(&json!(masked))).await;
+        let _ = state
+            .store
+            .update_config(acct.id, MASKED_KEY, |current| {
+                let mut list = current.and_then(|v| v.as_array().cloned()).unwrap_or_default();
+                if !list.iter().any(|m| m.as_str().is_some_and(|m| m.eq_ignore_ascii_case(&address))) && list.len() < MAX_MASKED {
+                    list.push(json!(address));
+                }
+                Ok(Some(Some(Value::Array(list))))
+            })
+            .await;
     }
     if let Ok(folder) = state.store.special_folder(acct.id, RECIPIENT_CACHE).await {
         for it in state.store.items(acct.id, folder.id).await.unwrap_or_default() {

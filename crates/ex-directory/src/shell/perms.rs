@@ -8,6 +8,7 @@ use super::{Ctx, Error, Out};
 use crate::snapshot::{Snapshot, Target};
 use super::receiveconnector;
 use crate::transport::receive::{self, ConnectorAce, Principal, ReceiveConnector, right};
+use ex_store::Loaded;
 use ex_store::{Folder, FolderRole, Trustee, folder_rights, mailbox_rights};
 
 const MAILBOX_PERM_VIEW: &[&str] = &["Identity", "User", "AccessRights", "IsInherited", "Deny"];
@@ -56,6 +57,7 @@ fn account_label(ctx: &Ctx<'_>, snap: &Snapshot, t: Trustee) -> String {
             netbios(ctx),
             snap.group(id).map(|g| g.name.clone()).unwrap_or_default()
         ),
+        Trustee::Contact(id) => snap.contact(id).map(|c| c.display_name.clone()).unwrap_or_default(),
         Trustee::Default => "Default".into(),
         Trustee::Anonymous => "Anonymous".into(),
     }
@@ -239,14 +241,17 @@ pub(crate) async fn get_mailbox_permission(ctx: &mut Ctx<'_>, b: Bound) -> Resul
 fn send_as_only(b: &Bound) -> Result<(), Error> {
     let rights = b.list("ExtendedRights");
     for r in &rights {
-        if !r.eq_ignore_ascii_case("Send-As") {
+        if !r.eq_ignore_ascii_case("Send-As") && !r.eq_ignore_ascii_case("Send As") {
             return Err(Error::new(format!(
                 "Extended right \"{r}\" was not found. Please make sure you have typed it correctly."
             )));
         }
     }
+    // `-AccessRights ExtendedRight` is what ECP sends with the right (`ActiveDirectoryRights.ExtendedRight`): the entry is an
+    // extended right entry, which is all this directory models.
+    let access_rights_other = b.list("AccessRights").iter().any(|r| !r.eq_ignore_ascii_case("ExtendedRight"));
     if rights.is_empty()
-        || b.has("AccessRights")
+        || access_rights_other
         || b.has("Properties")
         || b.has("ChildObjectTypes")
         || b.has("InheritedObjectType")
@@ -365,9 +370,14 @@ pub(crate) async fn remove_ad_permission(ctx: &mut Ctx<'_>, b: Bound) -> Result<
 
 pub(crate) async fn get_ad_permission(ctx: &mut Ctx<'_>, b: Bound) -> Result<Out, Error> {
     let snap = ctx.snapshot().await?;
-    let target = match ad_target(ctx, &snap, b.str("Identity").unwrap_or_default()).await? {
-        AdTarget::Recipient(t) => t,
-        AdTarget::Connector(all, pos) => return connector_aces(ctx, &snap, &b, &all[pos]),
+    let ident = b.str("Identity").unwrap_or_default();
+    let target = match ad_target(ctx, &snap, ident).await {
+        Ok(AdTarget::Recipient(t)) => t,
+        Ok(AdTarget::Connector(all, pos)) => return connector_aces(ctx, &snap, &b, &all[pos]),
+        // A mail-enabled public folder is a recipient too (the control panel's Delegation tab asks for it); exmail keeps
+        // no Send As grant on one, so it lists none. Granting one is still refused.
+        Err(_) if super::public::is_mail_public_folder(ctx, ident).await? => return Ok(Out::table(Vec::new(), AD_PERM_VIEW)),
+        Err(e) => return Err(e),
     };
     let only = match b.str("User") {
         Some(u) => Some(trustee_target(ctx, &snap, u)?),
@@ -391,7 +401,7 @@ pub(crate) async fn get_ad_permission(ctx: &mut Ctx<'_>, b: Bound) -> Result<Out
 /// (`SERVER\name` or the name), whose security descriptor holds the SMTP extended rights.
 enum AdTarget {
     Recipient(Target),
-    Connector(Vec<ReceiveConnector>, usize),
+    Connector(Loaded<Vec<ReceiveConnector>>, usize),
 }
 
 async fn ad_target(ctx: &Ctx<'_>, snap: &Snapshot, ident: &str) -> Result<AdTarget, Error> {
@@ -399,7 +409,7 @@ async fn ad_target(ctx: &Ctx<'_>, snap: &Snapshot, ident: &str) -> Result<AdTarg
         Ok(t) => return Ok(AdTarget::Recipient(t)),
         Err(e) => e,
     };
-    let all = receive::load(ctx.store, &ctx.env.hostname).await?;
+    let all = receive::edit(ctx.store, &ctx.env.hostname).await?;
     match receiveconnector::find(ctx, &all, ident) {
         Ok(pos) => Ok(AdTarget::Connector(all, pos)),
         Err(_) => Err(miss),
@@ -467,7 +477,7 @@ async fn connector_ace(
     ctx: &mut Ctx<'_>,
     snap: &Snapshot,
     b: &Bound,
-    mut all: Vec<ReceiveConnector>,
+    mut all: Loaded<Vec<ReceiveConnector>>,
     pos: usize,
     add: bool,
 ) -> Result<Out, Error> {
@@ -493,7 +503,7 @@ async fn connector_ace(
             Some(a) => a.rights |= new,
             None => c.acl.push(ConnectorAce { principal, rights: new, deny }),
         }
-        receive::save(ctx.store, &all).await?;
+        receive::save_changes(ctx.store, &all).await?;
         return Ok(Out::table(connector_rows(&identity, &label, new, deny, "All"), AD_PERM_VIEW));
     }
     if rights & present == 0 {
@@ -504,7 +514,7 @@ async fn connector_ace(
         a.rights &= !rights;
     }
     c.acl.retain(|a| a.rights != 0);
-    receive::save(ctx.store, &all).await?;
+    receive::save_changes(ctx.store, &all).await?;
     Ok(Out::none())
 }
 
@@ -696,7 +706,11 @@ pub(crate) fn parse_rights(list: &[String]) -> Result<u32, Error> {
     let mut bits = 0;
     for n in list {
         let name = n.trim();
-        if let Some((_, v)) = INDIVIDUAL
+        if let Ok(number) = name.parse::<u32>()
+            && (number == 0 || INDIVIDUAL.iter().chain(&ROLE_NAMES).any(|(_, v)| *v == number))
+        {
+            bits |= number;
+        } else if let Some((_, v)) = INDIVIDUAL
             .iter()
             .find(|(r, _)| r.eq_ignore_ascii_case(name))
         {
@@ -764,6 +778,7 @@ pub(crate) fn display_of(snap: &Snapshot, t: Trustee) -> String {
             .group(id)
             .map(|g| g.display_name.clone())
             .unwrap_or_default(),
+        Trustee::Contact(id) => snap.contact(id).map(|c| c.display_name.clone()).unwrap_or_default(),
         Trustee::Default => "Default".into(),
         Trustee::Anonymous => "Anonymous".into(),
     }

@@ -1111,7 +1111,9 @@ async fn write_message_element(env: &Env, w: &mut FxWriter, item: Item, best_bod
     let overlay = env.store().item_overlay(env.account(), item.id).await.map(|b| pv::from_blobs(&b)).unwrap_or_default();
     let mut view = ItemView::new(item, overlay);
     w.marker(if fai { mk::START_FAI_MSG } else { mk::START_MESSAGE });
-    write_message_content(env, w, &mut view, None, best_body, 0, false).await;
+    header_prop(env, w, &mut view, 0x674A, pt::I8).await;
+    let exclude: PropFilter = (EMBEDDED_EXCLUDED.iter().copied().collect(), false);
+    write_message_content(env, w, &mut view, Some(&exclude), best_body, 0, false).await;
     w.marker(mk::END_MESSAGE);
 }
 

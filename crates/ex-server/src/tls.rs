@@ -126,6 +126,56 @@ pub async fn acceptor(config: &Config) -> anyhow::Result<(TlsAcceptor, Arc<CertS
     Ok((TlsAcceptor::from(Arc::new(cfg)), store))
 }
 
+/// ActiveSync client certificates (`[eas_client_cert]`): the HTTPS connections for the configured TLS names ask the
+/// client for a certificate; all others use the configuration without it.
+pub struct CertAuth {
+    names: Vec<String>,
+    /// The ordinary configuration, for every other name.
+    plain: Arc<ServerConfig>,
+    /// The one that requests a certificate (never requires one).
+    asking: Arc<ServerConfig>,
+    /// Decides whether a presented chain is trusted.
+    real: Arc<dyn tokio_rustls::rustls::server::danger::ClientCertVerifier>,
+}
+
+/// Builds [`CertAuth`] from the config; `None` when the section names no TLS name.
+pub fn cert_auth(config: &Config, store: &CertStore) -> anyhow::Result<Option<Arc<CertAuth>>> {
+    let c = &config.eas_client_cert;
+    if c.sni.is_empty() {
+        return Ok(None);
+    }
+    let ca = c.ca.as_ref().context("[eas_client_cert] sni needs ca")?;
+    let data = std::fs::read(ca).with_context(|| format!("reading {}", ca.display()))?;
+    let roots: Vec<Vec<u8>> = rustls_pemfile::certs(&mut data.as_slice()).map(|r| r.map(|c| c.to_vec())).collect::<Result<_, _>>()?;
+    let mut crls = Vec::new();
+    for f in &c.crl {
+        let d = std::fs::read(f).with_context(|| format!("reading {}", f.display()))?;
+        let pem: Vec<_> = rustls_pemfile::crls(&mut d.as_slice()).collect::<Result<_, _>>()?;
+        if pem.is_empty() {
+            crls.push(d);
+        } else {
+            crls.extend(pem.into_iter().map(|c| c.to_vec()));
+        }
+    }
+    let real = ex_http::clientcert::verifier(roots, crls).map_err(anyhow::Error::msg)?;
+    let mk = |verifier: Option<Arc<dyn tokio_rustls::rustls::server::danger::ClientCertVerifier>>| {
+        let b = ServerConfig::builder();
+        let mut cfg = match verifier {
+            Some(v) => b.with_client_cert_verifier(v),
+            None => b.with_no_client_auth(),
+        }
+        .with_cert_resolver(store.current.clone());
+        cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+        Arc::new(cfg)
+    };
+    Ok(Some(Arc::new(CertAuth {
+        names: c.sni.iter().map(|n| n.trim().trim_end_matches('.').to_ascii_lowercase()).collect(),
+        plain: mk(None),
+        asking: mk(Some(ex_http::clientcert::late_verifier(real.clone()))),
+        real,
+    })))
+}
+
 /// How often the certificate files are checked for a change.
 pub const POLL_INTERVAL: Duration = Duration::from_secs(60);
 
@@ -213,6 +263,19 @@ pub async fn serve_http(
     app: Router,
     stop: Option<tokio::sync::watch::Receiver<bool>>,
 ) -> anyhow::Result<()> {
+    serve_http_with(listener, acceptor, None, app, stop).await
+}
+
+/// [`serve_http`] with ActiveSync client certificates: with `cert_auth`, connections whose TLS server name is one of
+/// the configured names are asked for a certificate and carry the verdict as a [`ex_http::clientcert::ClientCert`]
+/// extension; without it the accept path is the plain one.
+pub async fn serve_http_with(
+    listener: TcpListener,
+    acceptor: Option<TlsAcceptor>,
+    cert_auth: Option<Arc<CertAuth>>,
+    app: Router,
+    stop: Option<tokio::sync::watch::Receiver<bool>>,
+) -> anyhow::Result<()> {
     loop {
         let (tcp, peer) = match listener.accept().await {
             Ok(c) => c,
@@ -224,8 +287,9 @@ pub async fn serve_http(
             }
         };
         let acceptor = acceptor.clone();
+        let cert_auth = cert_auth.clone();
         // One authentication state per TCP connection: NTLM/Negotiate is bound to the connection (ex_http::ntlm).
-        let app = app
+        let mut app = app
             .clone()
             .layer(axum::Extension(ConnInfo { peer, tls: acceptor.is_some() }))
             .layer(axum::Extension(ex_http::ntlm::ConnAuth::default()));
@@ -235,17 +299,39 @@ pub async fn serve_http(
             let mut builder = auto::Builder::new(TokioExecutor::new());
             builder.http1().timer(TokioTimer::new()).header_read_timeout(HEADER_READ_TIMEOUT);
             let builder = builder.http1_only();
-            let service = TowerToHyperService::new(app);
             let result = match acceptor {
                 Some(acceptor) => {
-                    let tls = match tokio::time::timeout(Duration::from_secs(30), acceptor.accept(tcp)).await {
+                    let handshake = async {
+                        match &cert_auth {
+                            None => acceptor.accept(tcp).await,
+                            Some(ca) => {
+                                let start = tokio_rustls::LazyConfigAcceptor::new(tokio_rustls::rustls::server::Acceptor::default(), tcp).await?;
+                                let sni = start.client_hello().server_name().map(|n| n.trim_end_matches('.').to_ascii_lowercase());
+                                let asks = sni.is_some_and(|n| ca.names.contains(&n));
+                                start.into_stream(if asks { ca.asking.clone() } else { ca.plain.clone() }).await
+                            }
+                        }
+                    };
+                    let tls = match tokio::time::timeout(Duration::from_secs(30), handshake).await {
                         Ok(Ok(s)) => s,
                         Ok(Err(e)) => return debug!(%peer, error = %e, "TLS handshake failed"),
                         Err(_) => return debug!(%peer, "TLS handshake timed out"),
                     };
+                    let (_, conn) = tls.get_ref();
+                    if let Some(ca) = &cert_auth
+                        && conn.server_name().is_some_and(|n| ca.names.contains(&n.trim_end_matches('.').to_ascii_lowercase()))
+                    {
+                        // Exchange (IIS): the chain is checked against the trusted CA before it is an identity.
+                        let verdict = ex_http::clientcert::classify(ca.real.as_ref(), conn.peer_certificates());
+                        app = app.layer(axum::Extension(verdict));
+                    }
+                    let service = TowerToHyperService::new(app);
                     drive!(builder.serve_connection_with_upgrades(TokioIo::new(crate::wirecase::CaseIo::new(tls)), service), stop)
                 }
-                None => drive!(builder.serve_connection_with_upgrades(TokioIo::new(crate::wirecase::CaseIo::new(tcp)), service), stop),
+                None => {
+                    let service = TowerToHyperService::new(app);
+                    drive!(builder.serve_connection_with_upgrades(TokioIo::new(crate::wirecase::CaseIo::new(tcp)), service), stop)
+                }
             };
             if let Err(e) = result {
                 debug!(%peer, error = %e, "connection ended with error");

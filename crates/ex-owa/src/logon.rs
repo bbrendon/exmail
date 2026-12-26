@@ -218,14 +218,14 @@ pub async fn post(r: &Req, body: &[u8], federated_only_oidc: bool) -> Response {
     // The form's flags are the client's; the AD FS marker is set only by the federated sign-in.
     let flags: u32 = flags.trim().parse().unwrap_or(0) & !(session::FLAG_ADFS | session::FLAG_OIDC);
     if federated_only_oidc
-        && let Ok(acct) = ex_auth::login_account(&r.state.store, user, r.state.default_domain()).await
+        && let Ok(acct) = ex_auth::login_account(&r.state.store, user, r.state.default_domain().as_deref()).await
         && ex_auth::app_password::federated(&r.state.store, acct.id).await.map_or(true, |f| f.is_some())
     {
         tracing::info!(user = %acct.primary_address, "OWA forms logon refused: federated mailbox, owa_only_oidc is on");
         return redirect_to_logon(r, &dest, Reason::InvalidCredentials);
     }
     let creds = Credentials { username: user.clone(), password: pass.clone() };
-    match ex_auth::authenticate_as(&r.state.store, &creds, r.state.default_domain(), ex_auth::Via::new(ex_auth::AppProtocol::Owa, ex_http::proxy::current_client())).await {
+    match ex_auth::authenticate_as(&r.state.store, &creds, r.state.default_domain().as_deref(), ex_auth::Via::new(ex_auth::AppProtocol::Owa, ex_http::proxy::current_client())).await {
         Ok(acct) => {
             let key = session::key(&r.state.config.data_dir);
             let life = session::lifetime_secs(flags, r.state.config.owa.private_timeout_minutes, r.state.config.owa.public_timeout_minutes, false);

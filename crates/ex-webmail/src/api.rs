@@ -49,14 +49,27 @@ pub async fn handle(state: &AppState, parts: Parts, body: Body, rest: &str) -> R
     let Some((token, s)) = found else {
         return unauthenticated();
     };
+    let refused = match state.store.account_sign_in_refused(s.account_id).await {
+        Ok(v) => v,
+        Err(e) => return store_error(e),
+    };
     let account = match state.store.account(s.account_id).await {
-        Ok(a) if session::password_tag(a.password_hash.as_deref()) == s.password_tag => a,
+        Ok(a) if !refused && session::password_tag(a.password_hash.as_deref()) == s.password_tag => a,
         Ok(_) | Err(ex_store::Error::NotFound) => {
             sessions.remove(&token).await;
             return unauthenticated();
         }
         Err(e) => return store_error(e),
     };
+    // Web access turned off: everything is refused but signing out, which needs no CSRF token then (a client that
+    // was refused from the start has none).
+    if let Err(refused) = crate::access::require(state, account.id).await {
+        if method == Method::DELETE && rest == "/v1/session" && same_origin(&parts.headers) {
+            sessions.remove(&token).await;
+            return signed_out(None);
+        }
+        return refused;
+    }
     if method != Method::GET && method != Method::HEAD {
         let sent = parts.headers.get("x-csrf-token").and_then(|v| v.to_str().ok()).unwrap_or("");
         if !session::same_secret(sent, &s.csrf) {
@@ -72,6 +85,8 @@ pub async fn handle(state: &AppState, parts: Parts, body: Body, rest: &str) -> R
             Ok(a) => a,
             Err(r) => return r,
         };
+        // After the right to open it: who has none learns nothing about its switches.
+        tri!(crate::access::require(state, mailbox.id).await);
         segs.splice(1..3, ["me"]);
         mailbox
     } else {
@@ -90,12 +105,7 @@ pub async fn handle(state: &AppState, parts: Parts, body: Body, rest: &str) -> R
             // A session started by the identity provider: the client also visits the provider's logout.
             let logout = if sessions.is_oidc(&token).await { crate::oidc::logout_url(state).await } else { None };
             sessions.remove(&token).await;
-            let mut r = match logout {
-                Some(url) => ok_json(json!({ "logoutUrl": url })),
-                None => StatusCode::NO_CONTENT.into_response(),
-            };
-            set_cookie(&mut r, &format!("{}=; Path=/mail/; Max-Age=0; HttpOnly; Secure; SameSite=Strict", session::COOKIE));
-            r
+            signed_out(logout)
         }
         (["v1", "session"], _) => method_not_allowed("GET, POST, DELETE"),
         (["v1", "me"], &Method::GET) => ok_json(user_json(&account)),
@@ -130,12 +140,12 @@ pub async fn handle(state: &AppState, parts: Parts, body: Body, rest: &str) -> R
         (["v1", "me", "messages"], &Method::GET) => search::search(state, &account, None, query, &parts.headers).await,
         (["v1", "me", "attachments"], &Method::GET) => search::search_files(state, &account, query, &parts.headers).await,
         (["v1", "me", "attachments"], _) => method_not_allowed("GET"),
-        (["v1", "me", "messages"], &Method::POST) => compose::create(state, &account, body).await,
+        (["v1", "me", "messages"], &Method::POST) => compose::create(state, &actor, &account, body).await,
         (["v1", "me", "messages"], _) => method_not_allowed("GET, POST"),
         (["v1", "me", "sendMail"], &Method::POST) => compose::send_mail(state, &actor, &account, body).await,
         (["v1", "me", "sendMail"], _) => method_not_allowed("POST"),
         (["v1", "me", "messages", id], &Method::GET) => messages::get(state, &account, id).await,
-        (["v1", "me", "messages", id], &Method::PATCH) => compose::patch(state, &account, id, body).await,
+        (["v1", "me", "messages", id], &Method::PATCH) => compose::patch(state, &actor, &account, id, body).await,
         (["v1", "me", "messages", id], &Method::DELETE) => messages::delete(state, &account, id).await,
         (["v1", "me", "messages", _], _) => method_not_allowed("GET, PATCH, DELETE"),
         (["v1", "me", "messages", id, "move"], &Method::POST) => messages::move_to(state, &account, id, body).await,
@@ -155,10 +165,10 @@ pub async fn handle(state: &AppState, parts: Parts, body: Body, rest: &str) -> R
         (["v1", "me", "messages", id, "send"], &Method::POST) => compose::send(state, &actor, &account, id, body).await,
         (["v1", "me", "messages", id, "sendReadReceipt"], &Method::POST) => crate::receipts::answer(state, &actor, &account, id, body).await,
         (["v1", "me", "messages", _, "sendReadReceipt"], _) => method_not_allowed("POST"),
-        (["v1", "me", "messages", id, which @ ("createReply" | "createReplyAll" | "createForward")], &Method::POST) => compose::create_answer(state, &account, id, which, &parts.headers, body).await,
+        (["v1", "me", "messages", id, which @ ("createReply" | "createReplyAll" | "createForward")], &Method::POST) => compose::create_answer(state, &actor, &account, id, which, &parts.headers, body).await,
         (["v1", "me", "messages", _, "send" | "createReply" | "createReplyAll" | "createForward"], _) => method_not_allowed("POST"),
         (["v1", "me", "messages", id, "attachments"], &Method::GET) => messages::attachments(state, &account, id).await,
-        (["v1", "me", "messages", id, "attachments"], &Method::POST) => compose::add_attachment(state, &account, id, body).await,
+        (["v1", "me", "messages", id, "attachments"], &Method::POST) => compose::add_attachment(state, &actor, &account, id, body).await,
         (["v1", "me", "messages", _, "attachments"], _) => method_not_allowed("GET, POST"),
         (["v1", "me", "messages", id, "attachments", aid], &Method::DELETE) => compose::delete_attachment(state, &account, id, aid).await,
         (["v1", "me", "messages", _, "attachments", _], _) => method_not_allowed("DELETE"),
@@ -231,6 +241,16 @@ fn set_cookie(r: &mut Response, value: &str) {
     if let Ok(v) = HeaderValue::from_str(value) {
         r.headers_mut().append(header::SET_COOKIE, v);
     }
+}
+
+/// The answer of a sign-out: the cookie is cleared.
+fn signed_out(logout: Option<String>) -> Response {
+    let mut r = match logout {
+        Some(url) => ok_json(json!({ "logoutUrl": url })),
+        None => StatusCode::NO_CONTENT.into_response(),
+    };
+    set_cookie(&mut r, &format!("{}=; Path=/mail/; Max-Age=0; HttpOnly; Secure; SameSite=Strict", session::COOKIE));
+    r
 }
 
 fn user_json(a: &Account) -> Value {
@@ -310,7 +330,7 @@ async fn login(state: &AppState, headers: &HeaderMap, body: Body) -> Response {
     let store = &state.store;
     // `[oidc] owa_only_oidc`: a federated mailbox signs in only through the identity provider, as on OWA's forms logon.
     if state.config.oidc.as_ref().is_some_and(|o| o.owa_only_oidc)
-        && let Ok(acct) = ex_auth::login_account(store, &username, state.default_domain()).await
+        && let Ok(acct) = ex_auth::login_account(store, &username, state.default_domain().as_deref()).await
         && ex_auth::app_password::federated(store, acct.id).await.map_or(true, |f| f.is_some())
     {
         tracing::info!(user = %acct.primary_address, "web mail sign-in refused: federated mailbox, owa_only_oidc is on");
@@ -318,8 +338,10 @@ async fn login(state: &AppState, headers: &HeaderMap, body: Body) -> Response {
     }
     let creds = ex_auth::Credentials { username, password };
     let via = ex_auth::Via::new(ex_auth::AppProtocol::Owa, ex_http::proxy::current_client());
-    match ex_auth::authenticate_as(store, &creds, state.default_domain(), via).await {
+    match ex_auth::authenticate_as(store, &creds, state.default_domain().as_deref(), via).await {
         Ok(acct) => {
+            // Only after the password was right.
+            tri!(crate::access::require(state, acct.id).await);
             let tag = session::password_tag(acct.password_hash.as_deref());
             let Some((token, csrf)) = session::sessions(&state.config.data_dir).create(acct.id, tag).await else {
                 tracing::error!("no random numbers for a web mail session");

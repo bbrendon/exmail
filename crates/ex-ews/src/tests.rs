@@ -11,7 +11,7 @@ use ex_http::AppState;
 use ex_store::{Flags, FolderRole, Store};
 use std::sync::Arc;
 
-const PW: &str = "secret";
+pub(crate) const PW: &str = "secret";
 const NS: &str = r#"xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" xmlns:m="http://schemas.microsoft.com/exchange/services/2006/messages" xmlns:t="http://schemas.microsoft.com/exchange/services/2006/types""#;
 
 pub(crate) struct Env {
@@ -813,7 +813,7 @@ async fn sync_folder_items_initial_and_incremental() {
     assert_eq!(codes(&d), vec!["ErrorInvalidSyncStateData"]);
 }
 
-fn message_xml(subject: &str, to: &str, extra: &str) -> String {
+pub(crate) fn message_xml(subject: &str, to: &str, extra: &str) -> String {
     format!(r#"<t:Message><t:Subject>{subject}</t:Subject><t:Body BodyType="Text">Hello there</t:Body><t:ToRecipients><t:Mailbox><t:EmailAddress>{to}</t:EmailAddress></t:Mailbox></t:ToRecipients>{extra}</t:Message>"#)
 }
 
@@ -840,6 +840,36 @@ async fn create_item_send_and_save_copy_to_local_user() {
     assert_eq!(e.state.store.items(b.id, inbox.id).await.unwrap().len(), 2);
     // Sending as somebody else is refused.
     let (d, _) = call(&e, &format!(r#"<m:CreateItem MessageDisposition="SendOnly"><m:Items>{}</m:Items></m:CreateItem>"#, message_xml("Spoof", "bob@example.test", "<t:From><t:Mailbox><t:EmailAddress>bob@example.test</t:EmailAddress></t:Mailbox></t:From>"))).await;
+    assert_eq!(codes(&d), vec!["ErrorSendAsDenied"]);
+}
+
+/// A Sender header in MimeContent neither speaks for the message nor gets past a delivery restriction, and is not
+/// delivered (lab 2026-12-24: CreateItem SendAndSaveCopy with From self and another Sender goes out without it).
+#[tokio::test]
+async fn a_sender_header_in_mime_content_never_decides() {
+    let e = env().await;
+    let hash = ex_auth::hash_password(PW);
+    let carol = e.state.store.create_account("carol@example.test", "Carol", Some(&hash)).await.unwrap();
+    let bob = e.state.store.account_by_address("bob@example.test").await.unwrap().unwrap();
+    let inbox = e.state.store.folder_by_role(bob.id, FolderRole::Inbox).await.unwrap();
+    let create = |head: &str| {
+        let mime = format!("{head}To: bob@example.test\r\nSubject: m\r\nMIME-Version: 1.0\r\nContent-Type: text/plain\r\n\r\nx\r\n");
+        format!(r#"<m:CreateItem MessageDisposition="SendOnly"><m:Items><t:Message><t:MimeContent CharacterSet="UTF-8">{}</t:MimeContent></t:Message></m:Items></m:CreateItem>"#, B64.encode(mime))
+    };
+    let forged = "From: alice@example.test\r\nSender: carol@example.test\r\n";
+    let (d, _) = call(&e, &create(forged)).await;
+    assert_eq!(codes(&d), vec!["NoError"], "{d:?}");
+    let got = e.state.store.items(bob.id, inbox.id).await.unwrap();
+    let raw = String::from_utf8(e.state.store.item_content(&got[0]).await.unwrap()).unwrap();
+    assert!(raw.contains("From: Alice <alice@example.test>") && !raw.contains("Sender:") && !raw.contains("carol"), "{raw}");
+    // Only carol may write to bob: naming her as the Sender does not make the message hers.
+    e.state.store.set_attr(bob.id, ex_store::attrs::ACCEPT_SENDERS, &format!("account:{}", carol.id), ex_store::Source::Local).await.unwrap();
+    let before = e.state.store.items(bob.id, inbox.id).await.unwrap().len();
+    let (d, _) = call(&e, &create(forged)).await;
+    assert_eq!(codes(&d), vec!["NoError"]);
+    assert_eq!(e.state.store.items(bob.id, inbox.id).await.unwrap().len(), before);
+    // A Sender alone is read as the From, which needs the right to send as it.
+    let (d, _) = call(&e, &create("Sender: carol@example.test\r\n")).await;
     assert_eq!(codes(&d), vec!["ErrorSendAsDenied"]);
 }
 
@@ -1135,6 +1165,14 @@ async fn oof_convert_id_and_misc() {
     assert_eq!(first(&d, "AlternateId").attr("Id"), Some(id.as_str()));
     let (d, _) = call(&e, &conv("EwsId", "EwsLegacyId", &id)).await;
     assert!(first(&d, "AlternateId").attr("Id").unwrap().starts_with("AAA"));
+    // `StoreId` (`StoreIdConverter`): base64 of the entry id's length, the entry id and the object type.
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let entry: Vec<u8> = (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()).collect();
+    let store_id = base64::Engine::encode(&b64, [&[46u8][..], &entry, &[1]].concat());
+    let (d, _) = call(&e, &conv("StoreId", "EwsId", &store_id)).await;
+    assert_eq!(first(&d, "AlternateId").attr("Id"), Some(id.as_str()));
+    let (d, _) = call(&e, &conv("StoreId", "EwsId", &base64::Engine::encode(&b64, [&[47u8][..], &entry, &[1]].concat()))).await;
+    assert_eq!(codes(&d), vec!["ErrorInvalidIdMalformed"]);
     // A GetPersona without any id answers in its own response element.
     let (d, _) = call(&e, "<m:GetPersona/>").await;
     assert_eq!(codes(&d), vec!["ErrorInvalidOperation"]);
@@ -1856,3 +1894,6 @@ async fn external_oof_options_clamp_the_audience_and_report_allow_external_oof()
     let (d, _) = call(&e, get).await;
     assert_eq!(first(&d, "ExternalAudience").trimmed(), "None");
 }
+
+#[path = "tests_disconnected.rs"]
+mod disconnected;

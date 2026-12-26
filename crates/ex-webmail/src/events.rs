@@ -8,7 +8,8 @@
 //!   among them, `"types":["calendar","contacts",..]` says which kinds (mail folders are not named), so a view reloads
 //!   only for its own kind;
 //! * `resync` `{}`: events were lost (a slow reader), the client reloads what it shows;
-//! * `signedOut` `{}`: the session ended (sign-out, expiry or a new password); the stream then ends.
+//! * `signedOut` `{}`: the session ended (sign-out, expiry or a new password) or web access was turned off
+//!   ([`crate::access`]); the stream then ends.
 //!
 //! A comment line goes out every [`KEEPALIVE`] so proxies keep the connection, and each one rechecks the session
 //! without counting as activity. At most [`MAX_PER_ACCOUNT`] streams per account are open at a time (429 above).
@@ -124,12 +125,28 @@ impl Stream {
         if s.account_id != self.actor_id || !crate::mailboxes::may_open(&self.state, self.actor_id, self.account_id).await {
             return false;
         }
+        // Disabled or gone in AD; a passing store error is not a sign-out.
+        if self.state.store.account_sign_in_refused(self.actor_id).await.unwrap_or(false) {
+            return false;
+        }
         match self.state.store.account(self.actor_id).await {
             Ok(a) => session::password_tag(a.password_hash.as_deref()) == self.password_tag,
             Err(ex_store::Error::NotFound) => false,
             // A passing store error is not a sign-out.
             Err(_) => true,
         }
+    }
+
+    /// Web access of the signed-in user and of the mailbox watched; a switch that cannot be read is a no.
+    async fn web_access(&self) -> bool {
+        matches!(crate::access::allowed(&self.state, self.actor_id).await, Ok(true))
+            && (self.account_id == self.actor_id || matches!(crate::access::allowed(&self.state, self.account_id).await, Ok(true)))
+    }
+
+    /// The end of a stream whose user may not read on: the client asks for its session and learns why.
+    fn sign_out(&mut self) -> Option<String> {
+        self.done = true;
+        Some(frame("signedOut", "{}"))
     }
 
     /// The next chunk of the stream, or `None` at its end.
@@ -166,11 +183,14 @@ impl Stream {
                                 Err(_) => break,
                             }
                         }
+                        if !lagged && folders.is_empty() && !hierarchy {
+                            continue;
+                        }
+                        if !self.web_access().await {
+                            return self.sign_out();
+                        }
                         if lagged {
                             return Some(frame("resync", "{}"));
-                        }
-                        if folders.is_empty() && !hierarchy {
-                            continue;
                         }
                         let ids: Vec<String> = folders.iter().map(i64::to_string).collect();
                         let mut data = if hierarchy {
@@ -184,16 +204,15 @@ impl Stream {
                         }
                         return Some(frame("change", &data.to_string()));
                     }
-                    Err(RecvError::Lagged(_)) => return Some(frame("resync", "{}")),
+                    Err(RecvError::Lagged(_)) => return if self.web_access().await { Some(frame("resync", "{}")) } else { self.sign_out() },
                     Err(RecvError::Closed) => {
                         self.done = true;
                         return None;
                     }
                 },
                 _ = self.keepalive.tick() => {
-                    if !self.still_signed_in().await {
-                        self.done = true;
-                        return Some(frame("signedOut", "{}"));
+                    if !self.still_signed_in().await || !self.web_access().await {
+                        return self.sign_out();
                     }
                     return Some(": keepalive\n\n".to_owned());
                 }

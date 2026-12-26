@@ -41,12 +41,17 @@ enum Origin {
     ActiveSyncCommand,
 }
 
-fn origin(proto: Protocol, method: &Method, path: &str, status: StatusCode) -> Origin {
+fn origin(proto: Protocol, method: &Method, path: &str, status: StatusCode, from_back_end: bool) -> Origin {
     let owa_auth = proto == Protocol::Owa && path.to_ascii_lowercase().starts_with("/owa/auth/");
     match status.as_u16() {
         401 => Origin::FrontEndChallenge,
         // FbaModule: the logon redirect and the expired-session answer.
         302 | 440 if proto == Protocol::Owa => Origin::FrontEndChallenge,
+        // `/ecp` sits behind the same FbaModule; the control panel's own redirects (`/ecp` to `/ecp/`, logoff) come from
+        // the back end, which marks its answers with `X-UA-Compatible` (ecp/Web.config customHeaders).
+        302 | 440 if proto == Protocol::Ecp && !from_back_end => Origin::FrontEndChallenge,
+        // ASP.NET's own 400 (query string too long) is written before the application's modules run (lab: `e-long`).
+        400 if proto == Protocol::Ecp && !from_back_end => Origin::FrontEndPage,
         _ if owa_auth => Origin::FrontEndPage,
         200 if proto == Protocol::ActiveSync && method == Method::POST => Origin::ActiveSyncCommand,
         _ => Origin::BackEnd,
@@ -72,6 +77,8 @@ const LEADING: [HeaderName; 8] = [
     header::EXPIRES,
     header::LOCATION,
 ];
+/// What IIS's static file handler writes after the common leading headers of a control panel answer (lab: `s-*.hdr`).
+const ECP_LEADING: [HeaderName; 5] = [header::CONTENT_RANGE, header::LAST_MODIFIED, header::ACCEPT_RANGES, header::ETAG, header::VARY];
 /// Handler headers IIS writes late, just before `X-Powered-By`.
 const TRAILING: [&str; 3] = ["www-authenticate", "set-cookie", "persistent-auth"];
 
@@ -98,9 +105,12 @@ pub struct Front<'a> {
 pub fn finish(front: &Front, proto: Protocol, mut resp: Response) -> Response {
     let (hostname, method, path) = (front.hostname, front.method, front.path);
     let status = resp.status();
-    let origin = origin(proto, method, path, status);
+    let origin = origin(proto, method, path, status, resp.headers().contains_key("x-ua-compatible"));
     let machine = hostname.split('.').next().unwrap_or(hostname).to_ascii_uppercase();
     let mut old = std::mem::take(resp.headers_mut());
+    // `HeaderMap::remove` reorders the rest. The control panel's handlers set their own headers in the lab's order, so
+    // that order is kept for them (the other protocols' captures were matched with the removal order).
+    let written: Vec<(HeaderName, HeaderValue)> = if proto == Protocol::Ecp { old.iter().map(|(n, v)| (n.clone(), v.clone())).collect() } else { Vec::new() };
     old.remove(header::DATE);
     let has_body = !(status.is_informational() || status == StatusCode::NO_CONTENT || status == StatusCode::NOT_MODIFIED);
     let declared = old.remove(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok().and_then(|s| s.parse::<u64>().ok()));
@@ -130,14 +140,14 @@ pub fn finish(front: &Front, proto: Protocol, mut resp: Response) -> Response {
     // handler marks itself: nothing to strip here.
     let backend = matches!(origin, Origin::BackEnd | Origin::ActiveSyncCommand);
     let iis = origin != Origin::ActiveSyncCommand;
-    let proxied = origin != Origin::FrontEndPage;
+    let proxied = origin != Origin::FrontEndPage || proto == Protocol::Ecp;
     let h = resp.headers_mut();
 
-    for name in &LEADING {
-        for v in old.get_all(name) {
+    for name in LEADING.iter().cloned().chain(if proto == Protocol::Ecp { ECP_LEADING.iter().cloned() } else { [].iter().cloned() }) {
+        for v in old.get_all(&name) {
             h.append(name.clone(), v.clone());
         }
-        old.remove(name);
+        old.remove(&name);
     }
     if iis {
         put(h, "Server", "Microsoft-IIS/10.0");
@@ -168,6 +178,14 @@ pub fn finish(front: &Front, proto: Protocol, mut resp: Response) -> Response {
         }
     }
     let owa_version = old.remove("x-owa-version");
+    if proto == Protocol::Ecp {
+        for (n, v) in written {
+            if old.contains_key(&n) && !n.as_str().eq_ignore_ascii_case("x-owa-version") {
+                h.append(n, v);
+            }
+        }
+        old.clear();
+    }
     // `HeaderMap::drain` yields a name only with its first value.
     let mut last: Option<HeaderName> = None;
     for (name, v) in old.drain() {
@@ -180,7 +198,8 @@ pub fn finish(front: &Front, proto: Protocol, mut resp: Response) -> Response {
     if backend && proto == Protocol::ActiveSync {
         put(h, "X-MS-BackOffDuration", EAS_NO_BACKOFF);
     }
-    if backend {
+    // The control panel's web.config has no `X-DiagInfo`/`X-BEServer` custom headers (lab: analysis/live/ecp/headers).
+    if backend && proto != Protocol::Ecp {
         put(h, "X-DiagInfo", &machine);
         put(h, "X-BEServer", &machine);
     }
@@ -189,6 +208,8 @@ pub fn finish(front: &Front, proto: Protocol, mut resp: Response) -> Response {
         Origin::FrontEndPage => true,
         // Autodiscover's own 401 (LegacyHttpHandler) is written by ASP.NET.
         // The OAuth module and the legacy-auth check also answer inside ASP.NET.
+        // The control panel's logon redirect and 440 carry `X-AspNet-Version` (lab), OWA's do not.
+        Origin::FrontEndChallenge if proto == Protocol::Ecp => true,
         Origin::FrontEndChallenge => status == StatusCode::UNAUTHORIZED && !token_leg && (proto == Protocol::Autodiscover || crate::ntlm::module_answer()),
         Origin::ActiveSyncCommand => false,
     };
@@ -405,6 +426,33 @@ mod tests {
         assert_eq!(names(&r), ["cache-control", "pragma", "content-type", "expires", "server", "request-id", "x-frame-options", "x-aspnet-version", "x-powered-by"]);
         let r = finish("texch.contoso.com", Protocol::Owa, &Method::POST, "/owa/service.svc", resp(440, &[("content-type", "text/html; charset=utf-8")]));
         assert_eq!(names(&r), ["content-type", "server", "request-id", "x-powered-by", "x-feserver"]);
+    }
+
+    // Lab: analysis/live/ecp/headers (a-ecp, a-svc, p-noslash, e-noroles, c-none).
+    #[test]
+    fn ecp_front_end_and_back_end_answers() {
+        let host = "texch.contoso.com";
+        let r = finish(host, Protocol::Ecp, &Method::GET, "/ecp/", resp(302, &[("content-type", "text/html; charset=utf-8"), ("cache-control", "private"), ("location", "https://x/owa/auth/logon.aspx")]));
+        assert_eq!(names(&r), ["cache-control", "content-type", "location", "server", "request-id", "x-aspnet-version", "x-owa-version", "x-powered-by", "x-feserver"]);
+        let r = finish(host, Protocol::Ecp, &Method::POST, "/ecp/a.svc/x", resp(440, &[("content-type", "text/html; charset=utf-8"), ("cache-control", "private")]));
+        assert_eq!(names(&r), ["cache-control", "content-type", "server", "request-id", "x-aspnet-version", "x-powered-by", "x-feserver"]);
+        // The back end's own redirect (it has X-UA-Compatible) and an error page: back-end headers, no X-DiagInfo/X-BEServer.
+        let r = finish(host, Protocol::Ecp, &Method::GET, "/ecp", resp(302, &[("cache-control", "private"), ("x-ua-compatible", "IE=10"), ("x-owa-version", "15.2.2562.57")]));
+        assert_eq!(names(&r), ["cache-control", "server", "request-id", "x-calculatedbetarget", "x-ua-compatible", "x-aspnet-version", "x-owa-version", "x-powered-by", "x-feserver"]);
+        let r = finish(host, Protocol::Ecp, &Method::GET, "/ecp/error.aspx", resp(403, &[("cache-control", "private"), ("content-type", "text/html; charset=utf-8"), ("x-content-type-options", "nosniff"), ("x-ua-compatible", "IE=10")]));
+        assert_eq!(
+            names(&r),
+            ["cache-control", "content-type", "server", "request-id", "x-calculatedbetarget", "x-content-type-options", "x-ua-compatible", "x-aspnet-version", "x-powered-by", "x-feserver"]
+        );
+        // Static files: IIS writes the validators before `Server` (lab s-js-gzip).
+        let r = finish(host, Protocol::Ecp, &Method::GET, "/ecp/Current/scripts/common.js", resp(200, &[("cache-control", "public, max-age=31536000"), ("content-type", "application/x-javascript"), ("content-encoding", "gzip"), ("last-modified", "x"), ("accept-ranges", "bytes"), ("etag", "\"1:0\""), ("vary", "Accept-Encoding"), ("x-ua-compatible", "IE=10"), ("x-content-type-options", "nosniff")]));
+        assert_eq!(
+            names(&r),
+            ["cache-control", "content-type", "content-encoding", "last-modified", "accept-ranges", "etag", "vary", "server", "request-id", "x-calculatedbetarget", "x-ua-compatible", "x-content-type-options", "x-aspnet-version", "x-powered-by", "x-feserver"]
+        );
+        // ASP.NET's 400 for a long query string is written by the front end's side (no X-CalculatedBETarget).
+        let r = finish(host, Protocol::Ecp, &Method::GET, "/ecp/error.aspx", resp(400, &[("cache-control", "private"), ("content-type", "text/html; charset=utf-8")]));
+        assert_eq!(names(&r), ["cache-control", "content-type", "server", "request-id", "x-aspnet-version", "x-powered-by", "x-feserver"]);
     }
 
     #[test]

@@ -9,7 +9,7 @@ use axum::{
     http::{HeaderValue, StatusCode, header},
     response::Response,
 };
-use ex_store::Account;
+use ex_store::{Account, VdirSide};
 use serde_json::{Value, json};
 
 /// The 1x1 transparent GIF of the lab for a persona without a photo.
@@ -150,15 +150,22 @@ fn server_version_info() -> Value {
 /// `Org Marketplace Apps` role and the Office store, neither exists here: `MarketplaceUrl` is the empty string
 /// (`text ?? string.Empty`). `Extensions` are the installed add-ins (`crate::extensibility`: the user's extension table and the
 /// default extensions of the client's `ext/def` folder).
-async fn extensibility_context(r: &Req, acct: &Account, req: &Value) -> Value {
+async fn extensibility_context(r: &Req, acct: &Account, req: &Value) -> Answer {
     let host = &r.state.config.hostname;
+    let urls = r.state.store.vdir_urls().await.unwrap_or_default();
+    let Some((ews, ews_host)) = [VdirSide::External, VdirSide::Internal]
+        .into_iter()
+        .find_map(|side| Some((urls.url("ews", side, host)?, urls.host("ews", side, host)?)))
+    else {
+        return Answer::Fault("ServerNotFoundException", "Unable to find proper HTTP service.");
+    };
     let mailbox = format!("{}%40{}", ex_core::ids::mailbox_guid(&acct.primary_address), acct.primary_address.rsplit_once('@').map_or("", |(_, d)| d));
-    json!({
+    Answer::Json(json!({
         "ConnectorsEnabled": false, "ConnectorsManagementUrl": null,
         "ConsentUrl": format!("https://{host}/owa/{mailbox}/prem/{}/ext/def/54a84acc-6fd9-4a5f-a5f7-883947d4120f/default.html", crate::boot::OWA_VERSION),
-        "CustomExtensionsEnabled": false, "EwsUrl": format!("https://{host}/EWS/Exchange.asmx"), "Extensions": crate::extensibility::extensions(r, acct, req).await,
-        "IsInOrgMarketplaceRole": false, "MarketplaceUrl": "", "RestUrl": format!("https://{host}/api")
-    })
+        "CustomExtensionsEnabled": false, "EwsUrl": ews, "Extensions": crate::extensibility::extensions(r, acct, req).await,
+        "IsInOrgMarketplaceRole": false, "MarketplaceUrl": "", "RestUrl": format!("https://{ews_host}/api")
+    }))
 }
 
 /// Dispatches the actions of this module. `None` when the action is not one of them.
@@ -270,7 +277,7 @@ pub async fn run(r: &Req, acct: &Account, action: &str, req: &Value) -> Option<A
         "GetMessageClassification" => ok(crate::options::success("V2017_08_18", json!({"MessageClassificationCollection": {"MessageClassifications": []}}))),
         // `ConnectedAccountsNotification(isOWALogon)`: no connected (POP/IMAP aggregated) accounts to tell about.
         "ConnectedAccountsNotification" => ok(json!({"ConnectedAccountsNotificationResult": true})),
-        "GetExtensibilityContext" => ok(extensibility_context(r, acct, req).await),
+        "GetExtensibilityContext" => Some(extensibility_context(r, acct, req).await),
         "SubscribeToNotification" => ok(crate::notifications::subscribe(r, acct, req).await),
         "UnsubscribeToNotification" => ok(crate::notifications::unsubscribe(r, acct, req)),
         _ => match crate::mailactions::run(r, acct, action, req).await {

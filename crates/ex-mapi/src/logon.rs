@@ -47,6 +47,9 @@ fn find_account(snap: &Snapshot, essdn: &str, like: &MailboxIdentity) -> Option<
 
 /// Opens a private logon. `own` is the authenticated user's mailbox.
 pub async fn private(state: &AppState, own: &MailboxIdentity, essdn: &str) -> Result<Opened, u32> {
+    if let Some((base, guid)) = core_ids::split_guid_dn(essdn) {
+        return archive(state, own, base, guid).await;
+    }
     let own_access = || Access::owner(own.account_id, own.display_name.clone(), own.address_book_entry_id());
     // Exchange needs a mailbox DN; the empty one is read as "my own mailbox" (clients that omit it).
     if essdn.is_empty() || dn_names(essdn, &own.legacy_dn, own) {
@@ -60,6 +63,27 @@ pub async fn private(state: &AppState, own: &MailboxIdentity, essdn: &str) -> Re
     let info = snap.account(target).ok_or(ec::UNKNOWN_USER)?;
     let identity = MailboxIdentity::new(info.id, &info.address, &info.display_name, &state.config.hostname);
     let access = Access::delegate(own.account_id, target, own.display_name.clone(), own.address_book_entry_id(), snap.clone());
+    Ok(Opened { identity, access })
+}
+
+/// The archive logon: the DN names a user, the GUID must be that user's archive (else `ObjectNotFound`, ecUnknownUser), and only
+/// the owner may open it (`Logon.CreateStoreSession`: `ecLoginPerm`).
+async fn archive(state: &AppState, own: &MailboxIdentity, base: &str, guid: uuid::Uuid) -> Result<Opened, u32> {
+    let Some(snap) = dir::snapshot(state).await else { return Err(ec::GENERAL_FAILURE) };
+    let owner = if base.is_empty() || dn_names(base, &own.legacy_dn, own) { own.account_id } else { find_account(&snap, base, own).ok_or(ec::UNKNOWN_USER)? };
+    let link = match state.store.archive_by_guid(guid).await {
+        Ok(Some(l)) if l.primary_id == owner => l,
+        Ok(_) => return Err(ec::UNKNOWN_USER),
+        Err(_) => return Err(ec::GENERAL_FAILURE),
+    };
+    if owner != own.account_id {
+        return Err(ec::LOGIN_PERM);
+    }
+    let acct = state.store.account(link.archive_id).await.map_err(|_| ec::UNKNOWN_USER)?;
+    let mut identity = MailboxIdentity::new(acct.id, &acct.primary_address, &acct.display_name, &state.config.hostname);
+    identity.legacy_dn = core_ids::archive_legacy_dn(&snap.account(owner).map(|a| a.address.clone()).unwrap_or_default(), guid);
+    let _ = state.store.archive_mark_active(owner).await;
+    let access = Access::archive_owner(own.account_id, acct.id, own.display_name.clone(), own.address_book_entry_id());
     Ok(Opened { identity, access })
 }
 

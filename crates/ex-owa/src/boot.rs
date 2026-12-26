@@ -34,7 +34,7 @@ const EXMAIL_DEFAULT_FOLDERS: &[&str] = &[
     "calendar", "contacts", "deleteditems", "drafts", "inbox", "junkemail", "journal", "notes", "outbox", "sentitems", "tasks", "msgfolderroot", "root",
     "recoverableitemsroot", "recoverableitemsversions", "recoverableitemsdeletions", "recoverableitemspurges", "todosearch",
     "recipientcache", "quickcontacts", "imcontactlist", "companycontacts", "peoplecentricconversationbuddies", "externalcontacts", "relevantcontacts",
-    "allcontacts", "mycontacts", "favorites", "fromfavoritesenders", "allpersonmetadata",
+    "allcontacts", "mycontacts", "favorites", "fromfavoritesenders", "allpersonmetadata", "archive",
 ];
 
 /// The request that fetches the ids of the default folders named in `SessionSettings.DefaultFolderNames`.
@@ -75,6 +75,11 @@ async fn default_folder_ids(state: &AppState, acct: &Account, names: &[Option<St
 
 /// `GetOwaUserConfiguration` for this mailbox (`OwaUserConfiguration`). `public` is `SessionSettings.IsPublicLogon`.
 pub async fn owa_user_configuration(state: &AppState, acct: &Account, public: bool) -> Value {
+    // Boxed: several actions read one member of it and the server's threads have small stacks.
+    Box::pin(build_user_configuration(state, acct, public)).await
+}
+
+async fn build_user_configuration(state: &AppState, acct: &Account, public: bool) -> Value {
     let mut cfg: Value = serde_json::from_str(CONFIG_TEMPLATE).expect("the configuration template is valid JSON");
     let addr = acct.primary_address.clone();
     let mut proxies: Vec<String> = state.store.addresses(acct.id).await.unwrap_or_default();
@@ -105,6 +110,11 @@ pub async fn owa_user_configuration(state: &AppState, acct: &Account, public: bo
     s["QuotaWarning"] = json!(warn);
     s["QuotaUsed"] = json!(used);
     s["IsPublicLogon"] = json!(public);
+    cfg["MailTipsLargeAudienceThreshold"] = json!(state.store.mailtips_org().await.unwrap_or_default().large_audience_threshold);
+    let s = &mut cfg["SessionSettings"];
+    let has_archive = state.store.archive_of(acct.id).await.ok().flatten().is_some();
+    s["HasArchive"] = json!(has_archive);
+    s["ArchiveDisplayName"] = json!(if has_archive { state.store.archive_account(acct.id).await.ok().flatten().map(|a| a.display_name).unwrap_or_default() } else { String::new() });
     s["IsPublicComputerSession"] = json!(public);
     // The mailbox's own language and time zone (`UserContext.UserCulture`, `UserOptions.TimeZone`).
     let reg = crate::regional::load(state, acct).await;
@@ -112,6 +122,12 @@ pub async fn owa_user_configuration(state: &AppState, acct: &Account, public: bo
     s["UserCulture"] = json!(culture);
     s["UserLanguage"] = json!(culture.split('-').next().unwrap_or("en"));
     s["IsUserCultureRightToLeft"] = json!(rtl);
+    apply_configuration(state, acct, "OWA.UserOptions", &mut cfg["UserOptions"]).await;
+    apply_configuration(state, acct, "Safety.UserOptions", &mut cfg["SafetyUserOptions"]).await;
+    if let Some(id) = names.iter().position(|n| n.as_deref() == Some("archive")).and_then(|i| cfg["SessionSettings"]["DefaultFolderIds"][i]["Id"].as_str().map(str::to_owned)) {
+        cfg["UserOptions"]["ArchiveFolderId"] = json!(id);
+    }
+    cfg["SessionSettings"]["MaxMessageSizeInKb"] = json!(max_message_size_kb(state, acct).await);
     let tz = reg.time_zone_or_default().to_owned();
     cfg["UserOptions"]["TimeZone"] = json!(tz);
     cfg["UserOptions"]["MailboxTimeZoneOffset"] = crate::regional::time_zone_offsets(&tz, chrono::Utc::now());
@@ -123,7 +139,97 @@ pub async fn owa_user_configuration(state: &AppState, acct: &Account, public: bo
     if let Some(list) = crate::categories::master_list(state, acct).await {
         cfg["MasterCategoryList"]["MasterList"] = Value::Array(list);
     }
+    apply_configuration(state, acct, "OWA.ViewStateConfiguration", &mut cfg["ViewStateConfiguration"]).await;
+    cfg["RetentionPolicyTags"] = Value::Array(retention_policy_tags(state, acct).await);
     cfg
+}
+
+/// `RetentionPolicyTags`, what the "Assign policy" menus and the retention hint of the reading pane list: the source of
+/// `GetUserRetentionPolicyTags`, its enums as numbers (the JSON contract).
+///
+/// Known difference from Exchange (analysis/125): the archive tags are left out, also for a mailbox with an archive,
+/// because exmail does not apply a personal archive tag yet and the menu must not offer what fails.
+async fn retention_policy_tags(state: &AppState, acct: &Account) -> Vec<Value> {
+    // A configuration that cannot be read costs the menu, not the sign-in (`TryInitConfiguration`).
+    let tags = ex_ews::retention_policy_tags(&state.store, acct.id).await.unwrap_or_default();
+    tags.iter()
+        .filter(|t| !t.archive)
+        .map(|t| {
+            json!({"DisplayName": t.name, "RetentionId": t.id.to_string(), "RetentionPeriod": t.days,
+                "Type": elc_folder_type(&t.kind), "RetentionAction": retention_action(&t.action),
+                "Description": if t.description.is_empty() { Value::Null } else { json!(t.description) },
+                "IsVisible": t.visible, "OptedInto": t.opted_into, "IsArchive": t.archive, "ParentLabelIdentity": null, "Priority": 0})
+        })
+        .collect()
+}
+
+/// `ElcFolderType`: the client compares it with the number of the folder whose menu it draws.
+fn elc_folder_type(name: &str) -> u8 {
+    const NAMES: [&str; 19] = [
+        "Calendar", "Contacts", "DeletedItems", "Drafts", "Inbox", "JunkEmail", "Journal", "Notes", "Outbox", "SentItems", "Tasks",
+        "All", "ManagedCustomFolder", "RssSubscriptions", "SyncIssues", "ConversationHistory", "Personal", "RecoverableItems",
+        "NonIpmRoot",
+    ];
+    // An unknown name is no folder's type and no personal tag either.
+    NAMES.iter().position(|n| n.eq_ignore_ascii_case(name)).map_or(0, |i| i as u8 + 1)
+}
+
+/// `RetentionActionType`.
+fn retention_action(name: &str) -> u8 {
+    const NAMES: [&str; 6] = ["MoveToDeletedItems", "MoveToFolder", "DeleteAndAllowRecovery", "PermanentlyDelete", "MarkAsPastRetentionLimit", "MoveToArchive"];
+    NAMES.iter().position(|n| n.eq_ignore_ascii_case(name)).map_or(0, |i| i as u8 + 1)
+}
+
+/// `SessionSettings.MaxMessageSizeInKb`: the mailbox's submission limit, against which the client checks attachments.
+async fn max_message_size_kb(state: &AppState, acct: &Account) -> u64 {
+    let own = ex_http::directory(state).snapshot().await.ok().and_then(|s| s.mailbox_limits(acct.id).max_send);
+    let limit = match own {
+        Some(n) => Some(n),
+        None => ex_directory::transport::config::load(&state.store).await.ok().and_then(|c| c.max_send_size),
+    };
+    limit.map_or(5120, |bytes| (bytes / 1024).min(i32::MAX as u64))
+}
+
+/// Puts the entries of a user configuration of the root folder over the members of the same name. The client saves its
+/// settings there with `UpdateUserConfiguration`; loading creates the absent object, empty, so that those updates find it.
+async fn apply_configuration(state: &AppState, acct: &Account, configuration: &str, members: &mut Value) {
+    let name = json!({"__type": "UserConfigurationNameType:#Exchange", "BaseFolderId": {"__type": "DistinguishedFolderId:#Exchange", "Id": "root"}, "Name": configuration});
+    let get = json!({"Body": {"UserConfigurationName": name, "UserConfigurationProperties": "Dictionary"}});
+    let Ok(found) = service::run_ews(state, acct, "GetUserConfiguration", &get).await else { return };
+    let Some(message) = found.pointer("/Body/ResponseMessages/Items/0") else { return };
+    if message["ResponseCode"] == "ErrorItemNotFound" {
+        let create = json!({"Body": {"UserConfiguration": {"__type": "ServiceUserConfiguration:#Exchange", "UserConfigurationName": name, "Dictionary": []}}});
+        if let Err((code, _)) = service::run_ews(state, acct, "CreateUserConfiguration", &create).await {
+            tracing::warn!(account = %acct.primary_address, %code, %configuration, "the user configuration could not be created");
+        }
+        return;
+    }
+    let Some(entries) = message.pointer("/UserConfiguration/Dictionary").and_then(Value::as_array) else { return };
+    let Some(members) = members.as_object_mut() else { return };
+    for e in entries {
+        let Some(member) = e.pointer("/DictionaryKey/Value/0").and_then(Value::as_str).and_then(|k| members.get_mut(k)) else { continue };
+        let Some(stored) = e.get("DictionaryValue") else { continue };
+        if let Some(v) = view_state_value(member, stored) {
+            *member = v;
+        }
+    }
+}
+
+/// A stored dictionary value in the type of the member it replaces (`default`, the fresh mailbox's value; `null` for the
+/// texts and lists); `None`, which keeps the default, when it is not of that type.
+fn view_state_value(default: &Value, stored: &Value) -> Option<Value> {
+    let ty = stored.get("Type")?.as_str()?;
+    let all: Vec<&str> = stored.get("Value")?.as_array()?.iter().filter_map(Value::as_str).collect();
+    let one = *all.first()?;
+    let number = |s: &str| s.parse::<i64>().ok().map(Value::from);
+    match default {
+        Value::Object(_) => None,
+        Value::Bool(_) => one.to_ascii_lowercase().parse::<bool>().ok().map(Value::from),
+        Value::Number(_) => number(one),
+        Value::Array(_) => all.into_iter().map(number).collect::<Option<Vec<_>>>().map(Value::Array),
+        _ if ty == "StringArray" => Some(json!(all)),
+        _ => Some(json!(one)),
+    }
 }
 
 /// `UserContextUtilities.IsPublicRequest` for forms authentication: public unless the `PrivateComputer` cookie is `true`.
@@ -193,6 +299,10 @@ pub async fn session_data(r: &Req, acct: &Account) -> Response {
         "ParentFolderIds": [{"__type": "DistinguishedFolderId:#Exchange", "Id": "msgfolderroot"}],
         "Paging": {"__type": "IndexedPageView:#Exchange", "BasePoint": "Beginning", "Offset": 0, "MaxEntriesReturned": 10000}}});
     if let Ok(mut v) = service::run_ews(&r.state, acct, "FindFolder", &find_folders).await {
+        // The client keeps the order of the answer: the default mail folders lead the tree.
+        if let Some(folders) = v.pointer_mut("/Body/ResponseMessages/Items/0/RootFolder/Folders").and_then(Value::as_array_mut) {
+            crate::shapes::shift_default_folders_to_top(folders, &["inbox", "clutter", "drafts", "sentitems", "deleteditems"]);
+        }
         v["Header"]["ServerVersionInfo"]["Version"] = json!(SESSION_DATA_VERSION);
         out.insert("findFolders".into(), v);
     }
@@ -211,9 +321,114 @@ pub async fn session_data(r: &Req, acct: &Account) -> Response {
     no_store(Response::new(Body::from(Value::Object(out).to_string())), "application/x-javascript")
 }
 
+/// The last part of `/owa/<name>` when it reads as a domain (`/owa/contoso.com`; `/owa/manifest.json` does too); `path`
+/// is in lower case.
+// RewriteRealmParameterInURL leaves an SMTP address (another mailbox) alone.
+pub(crate) fn realm_in_path(path: &str) -> Option<&str> {
+    // IIS refuses these before the application sees them (applicationHost.config `requestFiltering`).
+    const REFUSED: [&str; 43] = [".asax", ".ascx", ".master", ".skin", ".browser", ".sitemap", ".config", ".cs", ".csproj", ".vb", ".vbproj", ".webinfo", ".licx", ".resx", ".resources", ".mdb", ".vjsproj", ".java", ".jsl", ".ldb", ".dsdgm", ".ssdgm", ".lsad", ".ssmap", ".cd", ".dsprototype", ".lsaprototype", ".sdm", ".sdmdocument", ".mdf", ".ldf", ".ad", ".dd", ".ldd", ".sd", ".adprototype", ".lddprototype", ".exclude", ".refresh", ".compiled", ".msgx", ".vsdisco", ".rules"];
+    const NOT_A_DOMAIN: [&str; 25] = [
+        ".aspx", ".owa", ".gif", ".ashx", "ico", "css", "jpg", "xap", "js", "wav", "htm", "html", "png", "msi", "manifest", ".reco", ".crx", "wopi",
+        ".ttf", ".eot", ".woff", ".svg", ".svc", ".owa2", ".appxbundle",
+    ];
+    let name = path.strip_prefix("/owa/")?;
+    let name = name.strip_suffix('/').unwrap_or(name);
+    let label = |l: &str| !l.is_empty() && l.len() <= 63 && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    let version = name.split('.').count() == 4 && name.split('.').all(|p| (1..=4).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_digit()));
+    let domain = name.len() <= 255 && name.contains('.') && name.split('.').all(label);
+    (domain && !version && !NOT_A_DOMAIN.iter().chain(&REFUSED).any(|end| name.ends_with(end))).then_some(name)
+}
+
+/// The domain becomes the `realm` parameter of the start page; the browser is sent there by script, keeping the fragment.
+pub(crate) fn realm_redirect(r: &Req, realm: &str) -> Response {
+    let query = if r.query.is_empty() { String::new() } else { format!("{}&", r.query) };
+    let mut url = String::new();
+    for c in format!("/owa/?{query}realm={realm}").chars() {
+        match c {
+            'a'..='z' | 'A'..='Z' | '0'..='9' | ' ' | ',' | '.' | '-' | '_' => url.push(c),
+            c if u32::from(c) < 256 => url.push_str(&format!("\\x{:02x}", u32::from(c))),
+            c => c.encode_utf16(&mut [0; 2]).iter().for_each(|u| url.push_str(&format!("\\u{u:04x}"))),
+        }
+    }
+    let body = format!(
+        "<!DOCTYPE html><html><head><script type=\"text/javascript\">window.location.replace(\"{url}\" + window.location.hash);</script></head><body></body></html>"
+    );
+    let headers = [(header::CONTENT_TYPE, "text/html; charset=utf-8"), (header::CACHE_CONTROL, "no-cache"), (header::PRAGMA, "no-cache"), (header::EXPIRES, "-1")];
+    (headers, body).into_response()
+}
+
+/// The query parameters the pages keep; `UrlUtilities.ImportantQueryParamNames`.
+const KEPT_PARAMS: &[&str] = &[
+    "cvero", "layout", "url", "animation", "flights", "minus", "plus", "ac", "bo", "ver", "vc", "cdn", "cver", "forcebo", "bfs", "action", "source",
+    "onprem", "upgraderequestsmtp", "dl", "debugjs", "culture", "allow", "manifest", "ua", "owamanifest", "isuv", "realm", "tracelevel",
+    "tracecomponents", "nojit", "suiteservicereturnurl", "apiver", "offline", "itemid", "changekey", "leanpopoutaction", "referenceitemid",
+];
+
+/// `HttpUtility.UrlEncode`.
+fn url_encode(s: &str) -> String {
+    let mut o = String::new();
+    for b in s.bytes() {
+        match b {
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'!' | b'*' | b'(' | b')' => o.push(b as char),
+            b' ' => o.push('+'),
+            _ => o.push_str(&format!("%{b:02x}")),
+        }
+    }
+    o
+}
+
+/// The other query parameters are moved to the fragment, where the client's scripts read them: the address to redirect
+/// to, when there is one.
+fn params_as_hashes(r: &Req) -> Option<String> {
+    let ua = r.header("user-agent").unwrap_or("");
+    if !["Chrome", "Safari", "Trident/", "Firefox"].iter().any(|b| ua.contains(b)) {
+        return None;
+    }
+    let (mut kept, mut moved) = (Vec::new(), Vec::new());
+    for (k, v) in form_urlencoded::parse(r.query.as_bytes()) {
+        if k.trim().is_empty() {
+            continue;
+        }
+        match KEPT_PARAMS.contains(&k.to_ascii_lowercase().as_str()) {
+            true => kept.push(format!("{}={}", url_encode(&k), url_encode(&v))),
+            false => moved.push(format!("{}={}", url_encode(&k), url_encode(&v))),
+        }
+    }
+    if moved.is_empty() {
+        return None;
+    }
+    let path = match r.path.to_ascii_lowercase().ends_with("default.aspx") {
+        true => &r.path[..r.path.len() - "default.aspx".len()],
+        false => &r.path,
+    };
+    let query = if kept.is_empty() { String::new() } else { format!("?{}", kept.join("&")) };
+    Some(format!("{}://{}{path}{query}#{}", r.scheme, r.host, moved.join("&")))
+}
+
 /// `/owa/` after logon: default.aspx of the client directory, filled in by [`crate::defaultpage`] (Exchange's page,
 /// exmail's values). Without a client directory the logon flow can still be followed to a stub page.
 pub async fn default_page(r: &Req, acct: &Account) -> Response {
+    page(r, acct, "default.aspx").await
+}
+
+/// `/owa/projection.aspx`, the empty page of a pop-out window: the client of the opening window draws into it. The same
+/// page class as the start page fills it.
+pub async fn projection_page(r: &Req, acct: &Account) -> Response {
+    if r.state.config.owa.client_dir.is_none() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    page(r, acct, "projection.aspx").await
+}
+
+/// `/owa/deeplink.aspx`, the start page that opens straight into a compose form.
+pub async fn deeplink_page(r: &Req, acct: &Account) -> Response {
+    if r.state.config.owa.client_dir.is_none() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    page(r, acct, "deeplink.aspx").await
+}
+
+async fn page(r: &Req, acct: &Account, template: &'static str) -> Response {
     let Some(dir) = r.state.config.owa.client_dir.clone() else {
         let body = format!(
             "<!DOCTYPE html><html><head><title>Outlook</title></head><body><p>Signed in as {}. The OWA client files are not configured on this server ([owa] client_dir).</p></body></html>",
@@ -224,6 +439,15 @@ pub async fn default_page(r: &Req, acct: &Account) -> Response {
     let reg = crate::regional::load(&r.state, acct).await;
     if !reg.is_complete() {
         return crate::regional::to_language_page(None);
+    }
+    if let Some(to) = params_as_hashes(r) {
+        let mut resp = no_store(Response::new(Body::empty()), "text/html; charset=utf-8");
+        let Ok(v) = HeaderValue::from_str(&to) else { return StatusCode::BAD_REQUEST.into_response() };
+        *resp.status_mut() = StatusCode::FOUND;
+        resp.headers_mut().insert(header::LOCATION, v);
+        resp.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+        resp.headers_mut().insert(header::EXPIRES, HeaderValue::from_static("-1"));
+        return resp;
     }
     let (culture, rtl) = culture_of(&r.state, &reg);
     let addr = acct.primary_address.clone();
@@ -252,10 +476,14 @@ pub async fn default_page(r: &Req, acct: &Account) -> Response {
         culture,
         rtl,
     };
-    let page = tokio::task::spawn_blocking(move || crate::defaultpage::render(ctx)).await;
+    let page = tokio::task::spawn_blocking(move || crate::defaultpage::render(ctx, template)).await;
     match page {
         Ok(Ok(html)) => {
             let mut resp = no_store(Response::new(Body::from(html)), "text/html; charset=utf-8");
+            // Lab (`Response.Cache`: NoCache, expired): `no-cache` without `no-store`.
+            resp.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+            resp.headers_mut().insert(header::EXPIRES, HeaderValue::from_static("-1"));
+            resp.headers_mut().insert("X-Frame-Options", HeaderValue::from_static("SAMEORIGIN"));
             if new_client_id {
                 crate::logon::add_cookie(&mut resp, &format!("ClientId={client_id}; path=/; secure; expires=Fri, 01 Jan 2100 00:00:00 GMT"));
             }

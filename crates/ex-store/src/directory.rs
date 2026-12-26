@@ -119,6 +119,8 @@ pub struct Attr {
 pub fn attr_value_limit(name: &str) -> usize {
     if name == attrs::X500_ADDRESSES {
         attrs::MAX_X500_VALUE
+    } else if name == attrs::ACCEPT_SENDERS || name == attrs::REJECT_SENDERS {
+        attrs::MAX_SENDER_LIST
     } else {
         1024
     }
@@ -134,6 +136,13 @@ pub fn valid_attr_name(name: &str) -> bool {
 
 /// Attribute names with a meaning to the server.
 pub mod attrs {
+    /// `AcceptMessagesOnlyFrom` and `...DLMembers` of a mailbox: recipient references separated by spaces.
+    pub const ACCEPT_SENDERS: &str = "accept_senders";
+    /// `RejectMessagesFrom` and `...DLMembers` of a mailbox, likewise.
+    pub const REJECT_SENDERS: &str = "reject_senders";
+    pub const MAX_SENDER_LIST: usize = 64 * 1024;
+    /// `RequireSenderAuthenticationEnabled` of a mailbox (`true`, unset otherwise).
+    pub const REQUIRE_SENDER_AUTH: &str = "require_sender_auth";
     pub const DEPARTMENT: &str = "department";
     pub const OFFICE: &str = "office";
     pub const COMPANY: &str = "company";
@@ -173,6 +182,8 @@ pub mod attrs {
     pub const STREET: &str = "street";
     pub const FAX: &str = "fax";
     pub const HOME_PHONE: &str = "home_phone";
+    /// `WebPage` (`wWWHomePage`).
+    pub const WEB_PAGE: &str = "web_page";
     pub const NOTES: &str = "notes";
     /// `ResourceCustom` (the resource type labels of a room or equipment mailbox).
     pub const RESOURCE_CUSTOM: &str = "resource_custom";
@@ -274,6 +285,8 @@ pub mod folder_rights {
 pub enum Trustee {
     Account(i64),
     Group(i64),
+    /// A mail contact or mail user without a mailbox (group owner lists only).
+    Contact(i64),
     /// Everybody without a more specific entry (folders only).
     Default,
     /// Unauthenticated senders (folders only).
@@ -281,10 +294,11 @@ pub enum Trustee {
 }
 
 impl Trustee {
-    fn columns(self) -> (&'static str, i64) {
+    pub(crate) fn columns(self) -> (&'static str, i64) {
         match self {
             Self::Account(id) => ("account", id),
             Self::Group(id) => ("group", id),
+            Self::Contact(id) => ("contact", id),
             Self::Default => ("default", 0),
             Self::Anonymous => ("anonymous", 0),
         }
@@ -293,6 +307,7 @@ impl Trustee {
         match kind {
             "account" => Ok(Self::Account(id)),
             "group" => Ok(Self::Group(id)),
+            "contact" => Ok(Self::Contact(id)),
             "default" => Ok(Self::Default),
             "anonymous" => Ok(Self::Anonymous),
             other => Err(Error::Invalid(format!("unknown trustee kind {other}"))),
@@ -778,7 +793,15 @@ fn profile_from(r: ProfileRow) -> Result<AccountProfile> {
     })
 }
 
-fn check_address(address: &str) -> Result<String> {
+/// Does any recipient have the address `?1`: account, alias, group, group alias, contact or public folder.
+pub(crate) const ADDRESS_IN_USE: &str = "SELECT EXISTS(SELECT 1 FROM account WHERE primary_address = ?1) \
+     OR EXISTS(SELECT 1 FROM account_address WHERE address = ?1) \
+     OR EXISTS(SELECT 1 FROM dir_group WHERE address = ?1) \
+     OR EXISTS(SELECT 1 FROM dir_group_alias WHERE address = ?1) \
+     OR EXISTS(SELECT 1 FROM dir_contact WHERE address = ?1) \
+     OR EXISTS(SELECT 1 FROM public_folder_address WHERE address = ?1)";
+
+pub(crate) fn check_address(address: &str) -> Result<String> {
     let a = address.trim();
     let ok = a.len() <= 320
         && a.split_once('@')
@@ -857,9 +880,9 @@ impl Store {
             Some(v) => sqlx::query("INSERT INTO dir_meta (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value")
                 .bind(key)
                 .bind(v)
-                .execute(self.pool())
+                .execute(self.writer())
                 .await?,
-            None => sqlx::query("DELETE FROM dir_meta WHERE key = ?").bind(key).execute(self.pool()).await?,
+            None => sqlx::query("DELETE FROM dir_meta WHERE key = ?").bind(key).execute(self.writer()).await?,
         };
         Ok(())
     }
@@ -869,17 +892,7 @@ impl Store {
     /// Is the address used by any recipient: account, alias, group, group alias, contact or public folder.
     pub async fn address_in_use(&self, address: &str) -> Result<bool> {
         let a = address.trim();
-        Ok(sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM account WHERE primary_address = ?1) \
-                 OR EXISTS(SELECT 1 FROM account_address WHERE address = ?1) \
-                 OR EXISTS(SELECT 1 FROM dir_group WHERE address = ?1) \
-                 OR EXISTS(SELECT 1 FROM dir_group_alias WHERE address = ?1) \
-                 OR EXISTS(SELECT 1 FROM dir_contact WHERE address = ?1) \
-                 OR EXISTS(SELECT 1 FROM public_folder_address WHERE address = ?1)",
-        )
-        .bind(a)
-        .fetch_one(self.pool())
-        .await?)
+        Ok(sqlx::query_scalar(ADDRESS_IN_USE).bind(a).fetch_one(self.pool()).await?)
     }
 
     async fn claim_address(&self, address: &str) -> Result<String> {
@@ -895,7 +908,7 @@ impl Store {
         let n = sqlx::query("DELETE FROM account_address WHERE account_id = ? AND address = ?")
             .bind(account_id)
             .bind(address.trim())
-            .execute(self.pool())
+            .execute(self.writer())
             .await?
             .rows_affected();
         if n == 0 {
@@ -933,7 +946,7 @@ impl Store {
             .bind(account_id)
             .execute(&mut *tx)
             .await?;
-        sqlx::query("UPDATE account SET primary_address = ? WHERE id = ?")
+        sqlx::query("UPDATE account_all SET primary_address = ? WHERE id = ?")
             .bind(&a)
             .bind(account_id)
             .execute(&mut *tx)
@@ -969,10 +982,10 @@ impl Store {
             .create_account(address, display_name, password_hash)
             .await?;
         if kind != AccountKind::User {
-            sqlx::query("UPDATE account SET kind = ? WHERE id = ?")
+            sqlx::query("UPDATE account_all SET kind = ? WHERE id = ?")
                 .bind(kind.as_str())
                 .bind(account.id)
-                .execute(self.pool())
+                .execute(self.writer())
                 .await?;
         }
         if kind.is_resource() {
@@ -1005,7 +1018,7 @@ impl Store {
     /// Profiles of all accounts except the public-folder pseudo-account.
     pub async fn account_profiles(&self) -> Result<Vec<AccountProfile>> {
         let rows: Vec<ProfileRow> =
-            sqlx::query_as("SELECT id, kind, hidden, source, ad_guid, ad_dn, ad_disabled FROM account ORDER BY id").fetch_all(self.pool()).await?;
+            sqlx::query_as("SELECT id, kind, hidden, source, ad_guid, ad_dn, ad_disabled FROM account WHERE kind <> 'archive' ORDER BY id").fetch_all(self.pool()).await?;
         rows.into_iter().map(profile_from).collect()
     }
 
@@ -1018,10 +1031,10 @@ impl Store {
                 "the public folder account's kind is fixed".into(),
             ));
         }
-        sqlx::query("UPDATE account SET kind = ? WHERE id = ?")
+        sqlx::query("UPDATE account_all SET kind = ? WHERE id = ?")
             .bind(kind.as_str())
             .bind(id)
-            .execute(self.pool())
+            .execute(self.writer())
             .await?;
         if kind.is_resource() && self.booking_policy(id).await?.is_none() {
             self.set_booking_policy(id, &BookingPolicy::for_resource())
@@ -1032,10 +1045,10 @@ impl Store {
     }
 
     pub async fn set_account_hidden(&self, id: i64, hidden: bool) -> Result<()> {
-        let n = sqlx::query("UPDATE account SET hidden = ? WHERE id = ? AND kind <> 'public'")
+        let n = sqlx::query("UPDATE account_all SET hidden = ? WHERE id = ? AND kind <> 'public'")
             .bind(hidden)
             .bind(id)
-            .execute(self.pool())
+            .execute(self.writer())
             .await?
             .rows_affected();
         if n == 0 {
@@ -1053,16 +1066,20 @@ impl Store {
         ad_guid: Option<&str>,
         ad_dn: Option<&str>,
     ) -> Result<()> {
-        let n = sqlx::query("UPDATE account SET source = ?, ad_guid = ?, ad_dn = ? WHERE id = ? AND kind <> 'public'")
+        let n = sqlx::query("UPDATE account_all SET source = ?, ad_guid = ?, ad_dn = ? WHERE id = ? AND kind <> 'public'")
             .bind(source.as_str())
             .bind(ad_guid)
             .bind(ad_dn)
             .bind(id)
-            .execute(self.pool())
+            .execute(self.writer())
             .await?
             .rows_affected();
         if n == 0 {
             return Err(Error::NotFound);
+        }
+        // A mailbox connected to an AD user again ends that user's block (`ad_without_mailbox`).
+        if let Some(g) = ad_guid {
+            sqlx::query("DELETE FROM ad_no_mailbox WHERE ad_guid = ?").bind(g).execute(self.writer()).await?;
         }
         self.dir_touched().await;
         Ok(())
@@ -1070,10 +1087,10 @@ impl Store {
 
     /// Records whether the AD user of the account is disabled (AD sync).
     pub async fn set_account_ad_disabled(&self, id: i64, disabled: bool) -> Result<()> {
-        let n = sqlx::query("UPDATE account SET ad_disabled = ? WHERE id = ? AND kind <> 'public'")
+        let n = sqlx::query("UPDATE account_all SET ad_disabled = ? WHERE id = ? AND kind <> 'public'")
             .bind(disabled)
             .bind(id)
-            .execute(self.pool())
+            .execute(self.writer())
             .await?
             .rows_affected();
         if n == 0 {
@@ -1093,8 +1110,23 @@ impl Store {
         Ok(v.unwrap_or(false))
     }
 
+    /// Whether AD says this account may not sign in: its user is disabled, or is gone (the `ad_missing` mark the
+    /// sync sets). Accounts AD does not manage are never refused here.
+    // `ad_missing` is from older builds (the sync now disconnects the mailbox).
+    pub async fn account_sign_in_refused(&self, id: i64) -> Result<bool> {
+        let r: Option<(bool,)> = sqlx::query_as(
+            "SELECT source = 'ad' AND (ad_disabled <> 0 OR EXISTS (SELECT 1 FROM account_attr \
+             WHERE account_id = account.id AND name = 'ad_missing')) FROM account WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(self.pool())
+        .await?;
+        Ok(r.is_some_and(|r| r.0))
+    }
+
     /// Removes a mailbox with all its mail, folders, calendar and contact items, addresses, permissions and group
     /// memberships. The message files are left to the garbage collector. The public folder account cannot be removed.
+    // `Remove-Mailbox` still calls this; keeping the mailbox instead is [`Store::disconnect_mailbox`] (analysis/124).
     pub async fn delete_account(&self, id: i64) -> Result<()> {
         let profile = self.account_profile(id).await?;
         if profile.kind == AccountKind::Public {
@@ -1102,13 +1134,18 @@ impl Store {
                 "the public folder account cannot be removed".into(),
             ));
         }
+        // The archive mailbox goes with its owner.
+        if let Some(link) = self.archive_link(id).await? {
+            self.delete_archive_account(link.archive_id).await?;
+        }
         let mut tx = self.begin_write().await?;
         sqlx::query("INSERT OR REPLACE INTO blob_orphan (hash, at) SELECT DISTINCT blob, ? FROM item WHERE account_id = ? AND blob IS NOT NULL")
             .bind(Utc::now().timestamp())
             .bind(id)
             .execute(&mut *tx)
             .await?;
-        sqlx::query("DELETE FROM account WHERE id = ?")
+        crate::store::retire_account_id(&mut tx, id).await?;
+        sqlx::query("DELETE FROM account_all WHERE id = ?")
             .bind(id)
             .execute(&mut *tx)
             .await?;
@@ -1118,12 +1155,21 @@ impl Store {
         Ok(())
     }
 
+    /// When the account was made; `None` if there is no such account.
+    pub async fn account_created_at(&self, id: i64) -> Result<Option<chrono::DateTime<Utc>>> {
+        let r: Option<(chrono::DateTime<Utc>,)> = sqlx::query_as("SELECT created_at FROM account WHERE id = ?")
+            .bind(id)
+            .fetch_optional(self.pool())
+            .await?;
+        Ok(r.map(|r| r.0))
+    }
+
     /// Changes the display name (directory name, not a mail header).
     pub async fn set_display_name(&self, id: i64, name: &str) -> Result<()> {
-        let n = sqlx::query("UPDATE account SET display_name = ? WHERE id = ?")
+        let n = sqlx::query("UPDATE account_all SET display_name = ? WHERE id = ?")
             .bind(name)
             .bind(id)
-            .execute(self.pool())
+            .execute(self.writer())
             .await?
             .rows_affected();
         if n == 0 {
@@ -1157,7 +1203,7 @@ impl Store {
         .bind(name)
         .bind(value)
         .bind(source.as_str())
-        .execute(self.pool())
+        .execute(self.writer())
         .await?;
         self.dir_touched().await;
         Ok(())
@@ -1194,7 +1240,7 @@ impl Store {
         let n = sqlx::query("DELETE FROM account_attr WHERE account_id = ? AND name = ?")
             .bind(account_id)
             .bind(name)
-            .execute(self.pool())
+            .execute(self.writer())
             .await?
             .rows_affected();
         if n > 0 {
@@ -1270,7 +1316,7 @@ impl Store {
         .bind(new.internal_only)
         .bind(new.hidden)
         .bind(&new.precanned)
-        .fetch_one(self.pool())
+        .fetch_one(self.writer())
         .await?;
         self.dir_touched().await;
         self.group(id).await
@@ -1322,6 +1368,7 @@ impl Store {
 
     pub async fn update_group(&self, id: i64, up: GroupUpdate) -> Result<Group> {
         let mut g = self.group(id).await?;
+        let given = (up.name.is_some(), up.display_name.is_some(), up.address.is_some(), up.filter.is_some(), up.include_kinds.is_some(), up.room_list.is_some(), up.hidden.is_some(), up.internal_only.is_some(), up.member_join.is_some(), up.member_depart.is_some(), up.report_to_originator.is_some(), up.report_to_manager.is_some(), up.send_oof_to_originator.is_some(), up.precanned.is_some());
         if let Some(n) = up.display_name {
             g.display_name = n;
         }
@@ -1373,26 +1420,40 @@ impl Store {
         if let Some(p) = up.precanned {
             g.precanned = p;
         }
+        // Only the values given are written, so a change another writer makes to the others meanwhile stays.
         sqlx::query(
-            "UPDATE dir_group SET name = ?, display_name = ?, address = ?, filter = ?, include_kinds = ?, room_list = ?, hidden = ?, internal_only = ?, \
-             member_join = ?, member_depart = ?, report_to_originator = ?, report_to_manager = ?, send_oof_to_originator = ?, precanned = ? WHERE id = ?",
+            "UPDATE dir_group SET name = CASE WHEN ? THEN ? ELSE name END, display_name = CASE WHEN ? THEN ? ELSE display_name END, address = CASE WHEN ? THEN ? ELSE address END, filter = CASE WHEN ? THEN ? ELSE filter END, include_kinds = CASE WHEN ? THEN ? ELSE include_kinds END, room_list = CASE WHEN ? THEN ? ELSE room_list END, hidden = CASE WHEN ? THEN ? ELSE hidden END, internal_only = CASE WHEN ? THEN ? ELSE internal_only END, member_join = CASE WHEN ? THEN ? ELSE member_join END, member_depart = CASE WHEN ? THEN ? ELSE member_depart END, report_to_originator = CASE WHEN ? THEN ? ELSE report_to_originator END, report_to_manager = CASE WHEN ? THEN ? ELSE report_to_manager END, send_oof_to_originator = CASE WHEN ? THEN ? ELSE send_oof_to_originator END, precanned = CASE WHEN ? THEN ? ELSE precanned END WHERE id = ?",
         )
+        .bind(given.0)
         .bind(&g.name)
+        .bind(given.1)
         .bind(&g.display_name)
+        .bind(given.2)
         .bind(&g.address)
+        .bind(given.3)
         .bind(&g.filter)
+        .bind(given.4)
         .bind(join_kinds(&g.include_kinds))
+        .bind(given.5)
         .bind(g.room_list)
+        .bind(given.6)
         .bind(g.hidden)
+        .bind(given.7)
         .bind(g.internal_only)
+        .bind(given.8)
         .bind(&g.member_join)
+        .bind(given.9)
         .bind(&g.member_depart)
+        .bind(given.10)
         .bind(g.report_to_originator)
+        .bind(given.11)
         .bind(g.report_to_manager)
+        .bind(given.12)
         .bind(g.send_oof_to_originator)
+        .bind(given.13)
         .bind(&g.precanned)
         .bind(id)
-        .execute(self.pool())
+        .execute(self.writer())
         .await?;
         self.dir_touched().await;
         Ok(g)
@@ -1409,7 +1470,7 @@ impl Store {
             .bind(source.as_str())
             .bind(ad_dn)
             .bind(id)
-            .execute(self.pool())
+            .execute(self.writer())
             .await?;
         self.dir_touched().await;
         Ok(())
@@ -1438,7 +1499,7 @@ impl Store {
         sqlx::query("INSERT INTO dir_group_alias (address, group_id) VALUES (?, ?)")
             .bind(a)
             .bind(group_id)
-            .execute(self.pool())
+            .execute(self.writer())
             .await?;
         self.dir_touched().await;
         Ok(())
@@ -1448,7 +1509,7 @@ impl Store {
         let n = sqlx::query("DELETE FROM dir_group_alias WHERE group_id = ? AND address = ?")
             .bind(group_id)
             .bind(address.trim())
-            .execute(self.pool())
+            .execute(self.writer())
             .await?
             .rows_affected();
         if n == 0 {
@@ -1482,7 +1543,7 @@ impl Store {
             .bind(kind)
             .bind(id)
             .bind(source.as_str())
-            .execute(self.pool())
+            .execute(self.writer())
             .await?;
         self.dir_touched().await;
         Ok(())
@@ -1510,7 +1571,7 @@ impl Store {
         .bind(group_id)
         .bind(kind)
         .bind(id)
-        .execute(self.pool())
+        .execute(self.writer())
         .await?
         .rows_affected();
         if n == 0 {
@@ -1586,6 +1647,18 @@ impl Store {
             .collect()
     }
 
+    /// A trustee of a group list: the permission trustees, or a mail contact or mail user.
+    pub(crate) async fn checked_list_trustee(&self, t: Trustee) -> Result<(&'static str, i64)> {
+        if let Trustee::Contact(id) = t {
+            let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM dir_contact WHERE id = ?").bind(id).fetch_one(self.pool()).await?;
+            if n == 0 {
+                return Err(Error::NotFound);
+            }
+            return Ok(t.columns());
+        }
+        self.checked_trustee(t, false).await
+    }
+
     pub async fn add_group_list(
         &self,
         group_id: i64,
@@ -1593,13 +1666,13 @@ impl Store {
         trustee: Trustee,
     ) -> Result<()> {
         self.group(group_id).await?;
-        let (kind, id) = self.checked_trustee(trustee, false).await?;
+        let (kind, id) = self.checked_list_trustee(trustee).await?;
         sqlx::query("INSERT INTO dir_group_sender (group_id, list, trustee_kind, trustee_id) VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING")
             .bind(group_id)
             .bind(list.as_str())
             .bind(kind)
             .bind(id)
-            .execute(self.pool())
+            .execute(self.writer())
             .await?;
         self.dir_touched().await;
         Ok(())
@@ -1617,7 +1690,7 @@ impl Store {
             .bind(list.as_str())
             .bind(kind)
             .bind(id)
-            .execute(self.pool())
+            .execute(self.writer())
             .await?
             .rows_affected();
         if n == 0 {
@@ -1637,7 +1710,7 @@ impl Store {
         self.group(group_id).await?;
         let mut checked = Vec::new();
         for t in trustees {
-            checked.push(self.checked_trustee(*t, false).await?);
+            checked.push(self.checked_list_trustee(*t).await?);
         }
         let mut tx = self.begin_write().await?;
         sqlx::query("DELETE FROM dir_group_sender WHERE group_id = ? AND list = ?")
@@ -1682,7 +1755,7 @@ impl Store {
         .bind(kind)
         .bind(id)
         .bind(i64::from(rights))
-        .execute(self.pool())
+        .execute(self.writer())
         .await?;
         self.dir_touched().await;
         Ok(())
@@ -1713,10 +1786,10 @@ impl Store {
             .bind(group_id)
             .bind(kind)
             .bind(id)
-            .execute(self.pool())
+            .execute(self.writer())
             .await?;
         } else {
-            sqlx::query("UPDATE group_perm SET rights = ? WHERE group_id = ? AND trustee_kind = ? AND trustee_id = ?").bind(i64::from(left)).bind(group_id).bind(kind).bind(id).execute(self.pool()).await?;
+            sqlx::query("UPDATE group_perm SET rights = ? WHERE group_id = ? AND trustee_kind = ? AND trustee_id = ?").bind(i64::from(left)).bind(group_id).bind(kind).bind(id).execute(self.writer()).await?;
         }
         self.dir_touched().await;
         Ok(left)
@@ -1739,7 +1812,7 @@ impl Store {
             .bind(group_id)
             .bind(name)
             .bind(value)
-            .execute(self.pool())
+            .execute(self.writer())
             .await?;
         self.dir_touched().await;
         Ok(())
@@ -1749,7 +1822,7 @@ impl Store {
         let n = sqlx::query("DELETE FROM dir_group_attr WHERE group_id = ? AND name = ?")
             .bind(group_id)
             .bind(name)
-            .execute(self.pool())
+            .execute(self.writer())
             .await?
             .rows_affected();
         if n > 0 {
@@ -1784,7 +1857,7 @@ impl Store {
             .bind(contact_id)
             .bind(name)
             .bind(value)
-            .execute(self.pool())
+            .execute(self.writer())
             .await?;
         self.dir_touched().await;
         Ok(())
@@ -1794,7 +1867,7 @@ impl Store {
         let n = sqlx::query("DELETE FROM dir_contact_attr WHERE contact_id = ? AND name = ?")
             .bind(contact_id)
             .bind(name)
-            .execute(self.pool())
+            .execute(self.writer())
             .await?
             .rows_affected();
         if n > 0 {
@@ -1838,7 +1911,7 @@ impl Store {
             .bind(&a)
             .bind(if display_name.trim().is_empty() { a.as_str() } else { display_name })
             .bind(mail_user)
-            .fetch_one(self.pool())
+            .fetch_one(self.writer())
             .await?;
         self.dir_touched().await;
         self.contact(id).await
@@ -1889,7 +1962,7 @@ impl Store {
             .bind(ad_guid)
             .bind(ad_dn)
             .bind(id)
-            .execute(self.pool())
+            .execute(self.writer())
             .await?;
         self.dir_touched().await;
         Ok(())
@@ -1922,7 +1995,7 @@ impl Store {
                     .bind(contact_id)
                     .bind(name)
                     .bind(v)
-                    .execute(self.pool())
+                    .execute(self.writer())
                     .await?;
                 self.dir_touched().await;
             }
@@ -1951,14 +2024,19 @@ impl Store {
             c.display_name = d.to_owned();
         }
         c.hidden = hidden.unwrap_or(c.hidden);
+        // Only the values given are written, so a change another writer makes to the others meanwhile stays.
         sqlx::query(
-            "UPDATE dir_contact SET address = ?, display_name = ?, hidden = ? WHERE id = ?",
+            "UPDATE dir_contact SET address = CASE WHEN ? THEN ? ELSE address END, display_name = CASE WHEN ? THEN ? ELSE display_name END, \
+             hidden = CASE WHEN ? THEN ? ELSE hidden END WHERE id = ?",
         )
+        .bind(address.is_some())
         .bind(&c.address)
+        .bind(display_name.is_some())
         .bind(&c.display_name)
+        .bind(hidden.is_some())
         .bind(c.hidden)
         .bind(id)
-        .execute(self.pool())
+        .execute(self.writer())
         .await?;
         self.dir_touched().await;
         Ok(c)
@@ -1975,6 +2053,8 @@ impl Store {
             return Err(Error::NotFound);
         }
         clear_forwarding_links(&mut tx, &format!("contact:{id}")).await?;
+        // a deleted contact owns no group any more (the account and group triggers do the same for theirs)
+        sqlx::query("DELETE FROM dir_group_sender WHERE trustee_kind = 'contact' AND trustee_id = ?").bind(id).execute(&mut *tx).await?;
         tx.commit().await?;
         self.dir_touched().await;
         Ok(())
@@ -1998,6 +2078,10 @@ impl Store {
             }
             Trustee::Group(id) => {
                 self.group(id).await?;
+            }
+            // A contact owns a group (`GroupList::Owner`, see `checked_list_trustee`) and holds no permission.
+            Trustee::Contact(_) => {
+                return Err(Error::Invalid("a mail contact or mail user holds no permissions".into()));
             }
             Trustee::Default | Trustee::Anonymous if !folder => {
                 return Err(Error::Invalid(
@@ -2040,7 +2124,7 @@ impl Store {
         .bind(id)
         .bind(i64::from(rights))
         .bind(automap)
-        .execute(self.pool())
+        .execute(self.writer())
         .await?;
         self.dir_touched().await;
         Ok(())
@@ -2082,7 +2166,7 @@ impl Store {
         .bind(kind)
         .bind(id)
         .bind(i64::from(rights))
-        .execute(self.pool())
+        .execute(self.writer())
         .await?;
         self.dir_touched().await;
         Ok(())
@@ -2123,7 +2207,7 @@ impl Store {
             (allow & !rights, denied)
         };
         if allow == 0 && denied == 0 {
-            sqlx::query("DELETE FROM mailbox_perm WHERE account_id = ? AND trustee_kind = ? AND trustee_id = ?").bind(account_id).bind(kind).bind(id).execute(self.pool()).await?;
+            sqlx::query("DELETE FROM mailbox_perm WHERE account_id = ? AND trustee_kind = ? AND trustee_id = ?").bind(account_id).bind(kind).bind(id).execute(self.writer()).await?;
         } else {
             sqlx::query("UPDATE mailbox_perm SET rights = ?, deny = ? WHERE account_id = ? AND trustee_kind = ? AND trustee_id = ?")
                 .bind(i64::from(allow))
@@ -2131,7 +2215,7 @@ impl Store {
                 .bind(account_id)
                 .bind(kind)
                 .bind(id)
-                .execute(self.pool())
+                .execute(self.writer())
                 .await?;
         }
         self.dir_touched().await;
@@ -2165,7 +2249,7 @@ impl Store {
         .bind(kind)
         .bind(id)
         .bind(i64::from(rights))
-        .execute(self.pool())
+        .execute(self.writer())
         .await?;
         self.dir_touched().await;
         Ok(())
@@ -2179,7 +2263,7 @@ impl Store {
         .bind(folder_id)
         .bind(kind)
         .bind(id)
-        .execute(self.pool())
+        .execute(self.writer())
         .await?
         .rows_affected();
         if n == 0 {
@@ -2220,7 +2304,7 @@ impl Store {
         sqlx::query("INSERT INTO booking_policy (account_id, policy) VALUES (?, ?) ON CONFLICT (account_id) DO UPDATE SET policy = excluded.policy")
             .bind(account_id)
             .bind(serde_json::to_string(policy)?)
-            .execute(self.pool())
+            .execute(self.writer())
             .await?;
         self.dir_touched().await;
         Ok(())
@@ -2234,7 +2318,7 @@ impl Store {
     ) -> Result<()> {
         self.account(account_id).await?;
         let (kind, id) = self.checked_trustee(trustee, false).await?;
-        sqlx::query("INSERT INTO booking_acl (account_id, list, trustee_kind, trustee_id) VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING").bind(account_id).bind(list.as_str()).bind(kind).bind(id).execute(self.pool()).await?;
+        sqlx::query("INSERT INTO booking_acl (account_id, list, trustee_kind, trustee_id) VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING").bind(account_id).bind(list.as_str()).bind(kind).bind(id).execute(self.writer()).await?;
         self.dir_touched().await;
         Ok(())
     }
@@ -2246,7 +2330,7 @@ impl Store {
         trustee: Trustee,
     ) -> Result<()> {
         let (kind, id) = trustee.columns();
-        let n = sqlx::query("DELETE FROM booking_acl WHERE account_id = ? AND list = ? AND trustee_kind = ? AND trustee_id = ?").bind(account_id).bind(list.as_str()).bind(kind).bind(id).execute(self.pool()).await?.rows_affected();
+        let n = sqlx::query("DELETE FROM booking_acl WHERE account_id = ? AND list = ? AND trustee_kind = ? AND trustee_id = ?").bind(account_id).bind(list.as_str()).bind(kind).bind(id).execute(self.writer()).await?.rows_affected();
         if n == 0 {
             return Err(Error::NotFound);
         }
@@ -2283,10 +2367,11 @@ impl Store {
             return self.account(id).await;
         }
         let mut tx = self.begin_write().await?;
-        let inserted: Option<i64> = sqlx::query_scalar(
-            "INSERT INTO account (primary_address, display_name, password_hash, created_at, kind, hidden) \
-             VALUES (?, 'Public Folders', NULL, ?, 'public', 1) ON CONFLICT DO NOTHING RETURNING id",
-        )
+        let inserted: Option<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "INSERT INTO account_all (id, primary_address, display_name, password_hash, created_at, kind, hidden) \
+             VALUES ({}, ?, 'Public Folders', NULL, ?, 'public', 1) ON CONFLICT DO NOTHING RETURNING id",
+            crate::store::NEXT_ACCOUNT_ID,
+        )))
         .bind(PUBLIC_ACCOUNT_ADDRESS)
         .bind(Utc::now())
         .fetch_optional(&mut *tx)
@@ -2308,7 +2393,7 @@ impl Store {
             Some(FolderRole::Root),
         )
         .await?;
-        store::insert_folder(
+        let subtree = store::insert_folder(
             &mut tx,
             id,
             Some(root),
@@ -2317,6 +2402,18 @@ impl Store {
             Some(FolderRole::MsgFolderRoot),
         )
         .await?;
+        // The root of the hierarchy (IPM_SUBTREE) gives Default the Author role and Anonymous none; new
+        // folders take their permissions from their parent, so without these nobody could open them.
+        for (t, r) in [(Trustee::Default, folder_rights::ROLE_AUTHOR), (Trustee::Anonymous, folder_rights::ROLE_NONE)] {
+            let (kind, trustee) = t.columns();
+            sqlx::query("INSERT INTO folder_perm (folder_id, trustee_kind, trustee_id, rights) VALUES (?, ?, ?, ?)")
+                .bind(subtree)
+                .bind(kind)
+                .bind(trustee)
+                .bind(i64::from(r))
+                .execute(&mut *tx)
+                .await?;
+        }
         crate::mapi::ensure_special_folders_tx(&mut tx, id).await?;
         tx.commit().await?;
         self.dir_touched().await;
@@ -2328,6 +2425,23 @@ impl Store {
         let acct = self.public_account().await?;
         self.folder_by_role(acct.id, FolderRole::MsgFolderRoot)
             .await
+    }
+
+    /// Removes the public folder pseudo-account with its tree (`Remove-Mailbox -PublicFolder` of the hierarchy mailbox).
+    /// The next use of public folders creates it again, unprovisioned.
+    pub async fn delete_public_account(&self) -> Result<()> {
+        let Some(id) = self.public_account_id().await? else { return Ok(()) };
+        let mut tx = self.begin_write().await?;
+        sqlx::query("INSERT OR REPLACE INTO blob_orphan (hash, at) SELECT DISTINCT blob, ? FROM item WHERE account_id = ? AND blob IS NOT NULL")
+            .bind(Utc::now().timestamp())
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        crate::store::retire_account_id(&mut tx, id).await?;
+        sqlx::query("DELETE FROM account_all WHERE id = ? AND kind = 'public'").bind(id).execute(&mut *tx).await?;
+        tx.commit().await?;
+        self.dir_touched().await;
+        Ok(())
     }
 
     /// Creates a public folder under `parent_id` (a folder of the public account). Like Exchange 2016, the new
@@ -2346,6 +2460,25 @@ impl Store {
             self.set_folder_ace(folder.id, ace.trustee, ace.rights)
                 .await?;
         }
+        self.inherit_pf_limits(parent_id, folder.id).await?;
+        Ok(folder)
+    }
+
+    /// A folder a client creates (or copies) below `parent_id`. In the public folders it takes the parent's permissions
+    /// and limits, and the creator owns it.
+    pub async fn create_client_folder(
+        &self,
+        account_id: i64,
+        parent_id: i64,
+        name: &str,
+        folder_class: &str,
+        creator: i64,
+    ) -> Result<Folder> {
+        if self.public_account_id().await? != Some(account_id) {
+            return self.create_folder(account_id, parent_id, name, folder_class).await;
+        }
+        let folder = self.create_public_folder(parent_id, name, folder_class).await?;
+        self.set_folder_ace(folder.id, Trustee::Account(creator), folder_rights::ROLE_OWNER).await?;
         Ok(folder)
     }
 
@@ -2362,7 +2495,7 @@ impl Store {
         sqlx::query("INSERT INTO public_folder_address (address, folder_id) VALUES (?, ?)")
             .bind(a)
             .bind(folder_id)
-            .execute(self.pool())
+            .execute(self.writer())
             .await?;
         self.dir_touched().await;
         Ok(())
@@ -2371,7 +2504,7 @@ impl Store {
     pub async fn remove_public_folder_address(&self, address: &str) -> Result<()> {
         let n = sqlx::query("DELETE FROM public_folder_address WHERE address = ?")
             .bind(address.trim())
-            .execute(self.pool())
+            .execute(self.writer())
             .await?
             .rows_affected();
         if n == 0 {
@@ -2381,9 +2514,76 @@ impl Store {
         Ok(())
     }
 
+    /// Replaces the addresses of a mail-enabled public folder in one transaction: `primary` and `others` are what it
+    /// has afterwards, except that an address added since `known` was read stays. An address another recipient has is
+    /// refused (`Error::Conflict`) and nothing changes.
+    pub async fn set_public_folder_addresses(&self, folder_id: i64, primary: &str, others: &[String], known: &[String]) -> Result<()> {
+        let acct = self.public_account().await?;
+        self.folder(acct.id, folder_id).await?;
+        let primary = check_address(primary)?;
+        let mut wanted = vec![primary.clone()];
+        for a in others {
+            let a = check_address(a)?;
+            if !wanted.iter().any(|w| w.eq_ignore_ascii_case(&a)) {
+                wanted.push(a);
+            }
+        }
+        let mut tx = self.begin_write().await?;
+        let now: Vec<String> = sqlx::query_scalar("SELECT address FROM public_folder_address WHERE folder_id = ?")
+            .bind(folder_id)
+            .fetch_all(&mut *tx)
+            .await?;
+        for a in &now {
+            let gone = !wanted.iter().any(|w| w.eq_ignore_ascii_case(a));
+            if gone && known.iter().any(|k| k.eq_ignore_ascii_case(a)) {
+                sqlx::query("DELETE FROM public_folder_address WHERE address = ?").bind(a).execute(&mut *tx).await?;
+            }
+        }
+        for a in &wanted {
+            if now.iter().any(|x| x.eq_ignore_ascii_case(a)) {
+                continue;
+            }
+            if sqlx::query_scalar::<_, bool>(ADDRESS_IN_USE).bind(a).fetch_one(&mut *tx).await? {
+                return Err(Error::Conflict(a.clone()));
+            }
+            sqlx::query("INSERT INTO public_folder_address (address, folder_id) VALUES (?, ?)")
+                .bind(a)
+                .bind(folder_id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        sqlx::query("UPDATE public_folder_address SET is_primary = (address = ?1) WHERE folder_id = ?2")
+            .bind(&primary)
+            .bind(folder_id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        self.dir_touched().await;
+        Ok(())
+    }
+
+    /// The display name stored for a mail-enabled public folder's recipient; `None` when none was stored.
+    pub async fn public_folder_display_name(&self, folder_id: i64) -> Result<Option<String>> {
+        Ok(sqlx::query_scalar("SELECT display_name FROM public_folder_mail WHERE folder_id = ?")
+            .bind(folder_id)
+            .fetch_optional(self.pool())
+            .await?)
+    }
+
+    /// Stores (or with `None` forgets) the display name of a mail-enabled public folder's recipient.
+    pub async fn set_public_folder_display_name(&self, folder_id: i64, name: Option<&str>) -> Result<()> {
+        match name {
+            Some(n) => sqlx::query("INSERT OR REPLACE INTO public_folder_mail (folder_id, display_name) VALUES (?, ?)").bind(folder_id).bind(n),
+            None => sqlx::query("DELETE FROM public_folder_mail WHERE folder_id = ?").bind(folder_id),
+        }
+        .execute(self.writer())
+        .await?;
+        Ok(())
+    }
+
     pub async fn public_folder_addresses(&self, folder_id: i64) -> Result<Vec<String>> {
         Ok(sqlx::query_scalar(
-            "SELECT address FROM public_folder_address WHERE folder_id = ? ORDER BY address",
+            "SELECT address FROM public_folder_address WHERE folder_id = ? ORDER BY is_primary DESC, address",
         )
         .bind(folder_id)
         .fetch_all(self.pool())
@@ -2497,7 +2697,7 @@ impl Store {
                 .fetch_all(self.pool())
                 .await?;
         d.folder_acls = aces_from(f)?;
-        d.folder_addresses = sqlx::query_as("SELECT address, folder_id FROM public_folder_address")
+        d.folder_addresses = sqlx::query_as("SELECT address, folder_id FROM public_folder_address ORDER BY folder_id, is_primary DESC, address")
             .fetch_all(self.pool())
             .await?;
         let b: Vec<(i64, String)> = sqlx::query("SELECT account_id, policy FROM booking_policy")
@@ -2586,10 +2786,10 @@ fn aces_from(rows: Vec<(i64, String, i64, i64)>) -> Result<Vec<FolderAce>> {
 /// Removes every mailbox's `ForwardingAddress` (`forwarding_address` attribute) that names a removed recipient, as
 /// AD drops the linked `altRecipient` value with its target; ids may be reused, so a stale reference would otherwise
 /// forward to a new recipient.
-async fn clear_forwarding_links(tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>, reference: &str) -> Result<()> {
+async fn clear_forwarding_links(tx: &mut sqlx::SqliteConnection, reference: &str) -> Result<()> {
     sqlx::query("DELETE FROM account_attr WHERE name = 'forwarding_address' AND value = ?")
         .bind(reference)
-        .execute(&mut **tx)
+        .execute(&mut *tx)
         .await?;
     Ok(())
 }

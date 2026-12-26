@@ -7,7 +7,7 @@
 //! (`MapiMailbox.CreateSystemFolders`).
 
 use chrono::{DateTime, Utc};
-use sqlx::{Sqlite, Transaction};
+
 
 use crate::error::{Error, Result};
 use crate::store::Store;
@@ -41,12 +41,12 @@ fn class_match(stored: &str, asked: &str) -> i64 {
 /// Creates the default rows of an account that has none (a mailbox made before the table existed, or a new one): "", "IPM"
 /// and "REPORT.IPM" -> Inbox, "IPC" -> the root folder. Called from `ensure_special_folders_tx`.
 pub(crate) async fn seed_defaults_tx(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut sqlx::SqliteConnection,
     account_id: i64,
 ) -> Result<()> {
     let have: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM receive_folder WHERE account_id = ?")
         .bind(account_id)
-        .fetch_one(&mut **tx)
+        .fetch_one(&mut *tx)
         .await?;
     if have > 0 {
         return Ok(());
@@ -67,7 +67,7 @@ pub(crate) async fn seed_defaults_tx(
         .bind(now)
         .bind(account_id)
         .bind(role)
-        .execute(&mut **tx)
+        .execute(&mut *tx)
         .await?;
     }
     Ok(())

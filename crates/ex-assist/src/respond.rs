@@ -27,6 +27,8 @@ pub struct Answer {
     pub status: ResponseStatus,
     /// Body of the response.
     pub comment: Option<String>,
+    /// `comment` is HTML.
+    pub comment_html: bool,
     /// Proposed new time (start, end).
     pub proposed: Option<(DateTime<Utc>, DateTime<Utc>)>,
     /// Answers one occurrence of a recurring meeting (its original start): the series keeps its own response and the
@@ -38,7 +40,7 @@ pub struct Answer {
 
 impl Answer {
     pub fn new(status: ResponseStatus) -> Answer {
-        Answer { status, comment: None, proposed: None, instance: None, importance: None }
+        Answer { status, comment: None, comment_html: false, proposed: None, instance: None, importance: None }
     }
 }
 
@@ -155,14 +157,17 @@ pub async fn respond(host: &dyn Host, acting: i64, account: i64, reference: &Ite
     }
     let now = Utc::now();
     let opts = ExportOptions::new(now);
+    let kind_of_body = if answer.comment_html { ex_pim::BodyKind::Html } else { ex_pim::BodyKind::Text };
+    let body = answer.comment.clone().map(|text| ex_pim::Body { kind: kind_of_body, text });
+    let plain = body.as_ref().map(ex_pim::Body::as_plain);
     let r = match answer.instance {
-        Some(i) => itip::respond_occurrence(c, i, &principal.address, status, answer.comment.as_deref(), &opts)?,
-        None => itip::respond(c, &principal.address, status, answer.comment.as_deref(), &opts)?,
+        Some(i) => itip::respond_occurrence(c, i, &principal.address, status, plain.as_deref(), &opts)?,
+        None => itip::respond(c, &principal.address, status, plain.as_deref(), &opts)?,
     };
     let mut reply = r.reply.filter(|_| disposition != Disposition::None);
     if let (Some((s, e)), Some(_), None) = (answer.proposed, reply.as_ref(), answer.instance) {
         // The proposal goes with the answer's response type (MeetingResponse.SetTimeProposal on the response).
-        reply = Some(itip::counter(c, &principal.address, status, s, e, answer.comment.as_deref(), &opts)?);
+        reply = Some(itip::counter(c, &principal.address, status, s, e, plain.as_deref(), &opts)?);
     }
     let _ = kind(status);
     let mut done = Done::default();
@@ -172,7 +177,8 @@ pub async fn respond(host: &dyn Host, acting: i64, account: i64, reference: &Ite
         done.calendar = Some(calendar::save(store, principal.id, &entry.item, &r.item).await?);
     }
     if let Some(msg) = reply {
-        let raw = meeting::compose(&msg, &principal.display_name, now, host.hostname(), Some(answer.comment.clone().unwrap_or_default()), None)?;
+        let html = body.as_ref().filter(|b| b.kind == ex_pim::BodyKind::Html).map(|b| b.text.clone());
+        let raw = meeting::compose(&msg, &principal.display_name, now, host.hostname(), Some(plain.clone().unwrap_or_default()), html)?;
         let raw = meeting::with_importance(raw, answer.importance);
         let raw = meeting::with_child_index(raw, entry.item.conv_index.as_deref(), now);
         match disposition {
@@ -192,6 +198,8 @@ pub async fn respond(host: &dyn Host, acting: i64, account: i64, reference: &Ite
                 done.sent = true;
                 if disposition == Disposition::SendAndSaveCopy {
                     meeting::save_sent_copy(store, acting, &raw, &msg).await?;
+                } else {
+                    meeting::keep_unsaved(store, acting, &raw, &msg).await;
                 }
             }
         }

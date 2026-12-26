@@ -28,7 +28,14 @@ impl From<ex_store::Error> for EwsError {
             ex_store::Error::NotFound => EwsError::new("ErrorItemNotFound"),
             ex_store::Error::Conflict(n) => EwsError::msg("ErrorFolderExists", format!("A folder with the name '{n}' already exists.")),
             ex_store::Error::Invalid(m) => EwsError::msg("ErrorInvalidOperation", m),
+            ex_store::Error::QuotaExceeded(ex_store::QuotaKind::PublicFolderItemSize) => EwsError::new("ErrorMessageSizeExceeded"),
             ex_store::Error::QuotaExceeded(_) => EwsError::new("ErrorQuotaExceeded"),
+            // Lab: a delete of an item of a held mailbox that is in Purges already.
+            ex_store::Error::Held => EwsError::msg("ErrorCannotDeleteObject", "Object cannot be deleted."),
+            ex_store::Error::DumpsterUpdate(reason) => EwsError::msg(
+                "ErrorItemSave",
+                format!("The item save operation did not succeed., Operation can not access the Recoverable Items folder Recoverable Items; reason: {reason}."),
+            ),
             other => {
                 tracing::error!(error = %other, "store error in EWS");
                 EwsError::new("ErrorInternalServerError")
@@ -41,6 +48,11 @@ impl From<ex_store::Error> for EwsError {
 pub fn default_message(code: &str) -> &'static str {
     match code {
         "NoError" => "",
+        "ErrorInvalidRetentionTagNone" => "No retention tags were found for this user.",
+        "ErrorInvalidRetentionTagInvisible" => "The retention tag is not allowed to be applied.",
+        "ErrorInvalidRetentionTagTypeMismatch" => "The retention tag to be applied doesn't match the target archive or policy tag type.",
+        "ErrorInvalidRetentionTagInheritance" => "Retention tag can only be applied explicitly.  Please set the IsExplicit attribute to true.",
+        "ErrorInvalidRetentionTagIdGuid" => "Retention tag ID should be a non-empty GUID.",
         "ErrorInvalidPropertySet" => "Set action is invalid for property.",
         "ErrorInvalidPropertyDelete" => "The delete action is not supported for this property.",
         "ErrorInvalidPropertyAppend" => "The append action is not supported for this property.",

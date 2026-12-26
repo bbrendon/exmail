@@ -23,6 +23,8 @@ pub struct Ctx {
     pub accept_multipart: bool,
     /// The device is in quarantine (or device discovery): Sync, GetItemEstimate and Ping see no server changes.
     pub quarantined: bool,
+    /// `X-MS-PolicyKey` (or the binary query's policy key).
+    pub header_policy_key: Option<u32>,
 }
 
 impl Ctx {

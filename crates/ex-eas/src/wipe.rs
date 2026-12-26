@@ -215,6 +215,7 @@ fn row_to_info(r: &sqlx::sqlite::SqliteRow, folders: i64) -> (i64, MobileDeviceI
         client_version: version,
         remote_wipe_supported: supported,
         policy_application_status: POLICY_STATUS[usize::try_from(r.try_get::<i64, _>("policy_status").unwrap_or(1)).unwrap_or(0).min(4)].to_owned(),
+        policy_applied: s("policy_applied"),
         folders_synced: folders,
         access_state: s("access_state").unwrap_or_default(),
         access_state_reason: s("access_reason").unwrap_or_default(),
@@ -233,7 +234,7 @@ impl MobileDevices for EasDevices {
         Box::pin(async move {
             let db = self.db().await?;
             // Named columns, not `*`: a statement prepared before a migration added columns would read past the row.
-            let rows = sqlx::query("SELECT account_id, device_id, device_type, first_seen, friendly_name, imei, model, os, os_language, phone_number, mobile_operator, user_agent, outbound_sms, ping_hbi, client_version, policy_status, provision_supported, last_policy_time, last_sync_attempt, last_sync_success, wipe_request, wipe_sent, wipe_ack, wipe_requestor, ao_wipe_request, ao_wipe_sent, ao_wipe_ack, ao_wipe_requestor, access_state, access_reason, access_rule, info_received FROM device WHERE (?1 IS NULL OR account_id = ?1) ORDER BY first_seen, account_id, device_id")
+            let rows = sqlx::query("SELECT account_id, device_id, device_type, first_seen, friendly_name, imei, model, os, os_language, phone_number, mobile_operator, user_agent, outbound_sms, ping_hbi, client_version, policy_status, policy_applied, provision_supported, last_policy_time, last_sync_attempt, last_sync_success, wipe_request, wipe_sent, wipe_ack, wipe_requestor, ao_wipe_request, ao_wipe_sent, ao_wipe_ack, ao_wipe_requestor, access_state, access_reason, access_rule, info_received FROM device WHERE (?1 IS NULL OR account_id = ?1) ORDER BY first_seen, account_id, device_id")
                 .bind(account_id)
                 .fetch_all(&db.pool)
                 .await

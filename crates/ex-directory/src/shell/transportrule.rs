@@ -17,7 +17,7 @@ pub static RULE_ERROR_ACTION: EnumDef = EnumDef { ty: "Microsoft.Exchange.Messag
 pub static SENDER_LOCATION: EnumDef = EnumDef { ty: "Microsoft.Exchange.MessagingPolicies.Rules.SenderAddressLocation", names: SenderLocation::NAMES };
 pub static FROM_SCOPE: EnumDef = EnumDef { ty: "Microsoft.Exchange.MessagingPolicies.Rules.Tasks.FromUserScope", names: Scope::FROM_NAMES };
 pub static TO_SCOPE: EnumDef = EnumDef { ty: "Microsoft.Exchange.MessagingPolicies.Rules.Tasks.ToUserScope", names: Scope::TO_NAMES };
-pub static IMPORTANCE: EnumDef = EnumDef { ty: "Microsoft.Exchange.Data.Importance", names: Importance::NAMES };
+pub static IMPORTANCE: EnumDef = EnumDef { ty: "Microsoft.Exchange.Management.Tasks.Importance", names: Importance::NAMES };
 pub static DISCLAIMER_LOCATION: EnumDef = EnumDef { ty: "Microsoft.Exchange.MessagingPolicies.Rules.Tasks.DisclaimerLocation", names: DisclaimerLocation::NAMES };
 pub static DISCLAIMER_FALLBACK: EnumDef = EnumDef { ty: "Microsoft.Exchange.MessagingPolicies.Rules.Tasks.DisclaimerFallbackAction", names: Fallback::NAMES };
 pub static RULE_SUB_TYPE: EnumDef = EnumDef { ty: "Microsoft.Exchange.MessagingPolicies.Rules.RuleSubType", names: &["None", "Dlp"] };
@@ -95,6 +95,8 @@ pub(crate) fn params(set: bool) -> Vec<Param> {
         p("AddToRecipients", Kind::List),
         p("CopyTo", Kind::List),
         p("BlindCopyTo", Kind::List),
+        p("ModerateMessageByUser", Kind::List),
+        p("ModerateMessageByManager", Kind::Bool),
         p("RedirectMessageTo", Kind::List),
         p("RejectMessageEnhancedStatusCode", Kind::Str),
         p("RejectMessageReasonText", Kind::Str),
@@ -589,7 +591,8 @@ fn build_actions(ctx: &mut Ctx<'_>, snap: &Snapshot, b: &Bound, existing: &[Act]
         ("AddToRecipients", 5u8, Act::AddToRecipients as fn(Vec<String>) -> Act),
         ("CopyTo", 6, Act::CopyTo),
         ("BlindCopyTo", 7, Act::BlindCopyTo),
-        ("RedirectMessageTo", 8, Act::RedirectMessageTo),
+        ("ModerateMessageByUser", 8, Act::ModerateMessageByUser),
+        ("RedirectMessageTo", 10, Act::RedirectMessageTo),
     ] {
         if !modified(b, param) {
             continue;
@@ -639,13 +642,16 @@ fn build_actions(ctx: &mut Ctx<'_>, snap: &Snapshot, b: &Bound, existing: &[Act]
                 return Err(bind_error("RejectMessageReasonText", &text, "Microsoft.Exchange.Data.DsnText", INVALID_INPUT));
             }
         }
-        replace(&mut acts, 9, (!clear).then_some(Act::RejectMessage { status, text }));
+        replace(&mut acts, 11, (!clear).then_some(Act::RejectMessage { status, text }));
+    }
+    if let Some(v) = b.bool("ModerateMessageByManager") {
+        replace(&mut acts, 9, v.then_some(Act::ModerateMessageByManager));
     }
     if let Some(v) = b.bool("DeleteMessage") {
-        replace(&mut acts, 10, v.then_some(Act::DeleteMessage));
+        replace(&mut acts, 12, v.then_some(Act::DeleteMessage));
     }
     if let Some(v) = b.bool("StopRuleProcessing") {
-        replace(&mut acts, 11, v.then_some(Act::StopRuleProcessing));
+        replace(&mut acts, 13, v.then_some(Act::StopRuleProcessing));
     }
     acts.sort_by_key(Act::rank);
     Ok(acts)
@@ -744,6 +750,34 @@ fn priority_arg(b: &Bound) -> Result<Option<usize>, Error> {
     }
 }
 
+/// `Rule.RuleVersion`: `TransportRule.MinimumVersion` of the stored rule, the highest of `Rule.BaseVersion` (14.0.0.0), the activation and expiry date
+/// (15.0.2.0, `Rule.MinimumVersion`) and what each predicate needs (`Condition.MinimumVersion`): `matchesRegex` (every `*MatchesPatterns`, as exmail
+/// never writes the legacy `matches`) and `Message.Size` (`MessageSizeOver`) 15.0.0.0, `Message.AttachmentExtensions` (`IsPredicate`) 15.0.1.1, `domainIs`
+/// (`DomainIsPredicate`) and a recipient domain (`RuleBifurcationInfo.RecipientDomainIsVersion`) 15.0.5.2. Lab: analysis/live/ecp/bodies/tr10c-getobject*.
+fn min_version(r: &Rule) -> String {
+    let mut v: (u32, u32, u32, u32) = (14, 0, 0, 0);
+    if r.activation.is_some() || r.expiry.is_some() {
+        v = v.max((15, 0, 2, 0));
+    }
+    for p in r.conditions.iter().chain(r.exceptions.iter()) {
+        let need = match p {
+            Pred::SubjectMatchesPatterns(_)
+            | Pred::SubjectOrBodyMatchesPatterns(_)
+            | Pred::HeaderMatches { .. }
+            | Pred::FromAddressMatchesPatterns(_)
+            | Pred::RecipientAddressMatchesPatterns(_)
+            | Pred::AnyOfRecipientAddressMatchesPatterns(_)
+            | Pred::AttachmentNameMatchesPatterns(_)
+            | Pred::MessageSizeOver(_) => (15, 0, 0, 0),
+            Pred::AttachmentExtensionMatchesWords(_) => (15, 0, 1, 1),
+            Pred::SenderDomainIs(_) | Pred::RecipientDomainIs(_) => (15, 0, 5, 2),
+            _ => (14, 0, 0, 0),
+        };
+        v = v.max(need);
+    }
+    format!("{}.{}.{}.{}", v.0, v.1, v.2, v.3)
+}
+
 /// `Rule` as `Get-TransportRule` shows it.
 fn object(ctx: &Ctx<'_>, r: &Rule, position: usize) -> Obj {
     let state = if r.enabled { "Enabled" } else { "Disabled" };
@@ -757,7 +791,7 @@ fn object(ctx: &Ctx<'_>, r: &Rule, position: usize) -> Obj {
         .with("SenderAddressLocation", Cell::text(r.sender_location.name()))
         .with("ActivationDate", date_cell(r.activation))
         .with("ExpiryDate", date_cell(r.expiry))
-        .with("RuleVersion", Cell::text("15.0.3.0"));
+        .with("RuleVersion", Cell::text(min_version(r)));
     // The properties of the predicates and actions in use; the others of the class are empty.
     for prefix in ["", "ExceptIf"] {
         let preds = if prefix.is_empty() { &r.conditions } else { &r.exceptions };
@@ -805,6 +839,8 @@ fn object(ctx: &Ctx<'_>, r: &Rule, position: usize) -> Obj {
         .with("AddToRecipients", act(&|a| if let Act::AddToRecipients(v) = a { Some(Cell::multi(v.clone())) } else { None }))
         .with("CopyTo", act(&|a| if let Act::CopyTo(v) = a { Some(Cell::multi(v.clone())) } else { None }))
         .with("BlindCopyTo", act(&|a| if let Act::BlindCopyTo(v) = a { Some(Cell::multi(v.clone())) } else { None }))
+        .with("ModerateMessageByUser", act(&|a| if let Act::ModerateMessageByUser(v) = a { Some(Cell::multi(v.clone())) } else { None }))
+        .with("ModerateMessageByManager", Cell::Bool(r.actions.contains(&Act::ModerateMessageByManager)))
         .with("RedirectMessageTo", act(&|a| if let Act::RedirectMessageTo(v) = a { Some(Cell::multi(v.clone())) } else { None }))
         .with("RejectMessageEnhancedStatusCode", act(&|a| if let Act::RejectMessage { status, .. } = a { Some(Cell::text(status)) } else { None }))
         .with("RejectMessageReasonText", act(&|a| if let Act::RejectMessage { text, .. } = a { Some(Cell::text(text)) } else { None }))
@@ -866,12 +902,12 @@ pub(crate) async fn new_transport_rule(ctx: &mut Ctx<'_>, b: Bound) -> Result<Ou
     r.exceptions.sort_by_key(pred_rank);
     r.actions = build_actions(ctx, &snap, &b, &[])?;
     // `Utils.IsNotifySenderIgnoringRejectParameters` aside, a reject action gets the DSN warning.
-    if let Some(Act::RejectMessage { status, .. }) = r.actions.iter().find(|a| matches!(a, Act::RejectMessage { .. })) {
+    if let Some(Act::RejectMessage { status, .. }) = r.actions.iter().find(|a| matches!(a, Act::RejectMessage { .. })).filter(|a| !matches!(a, Act::RejectMessage { status, .. } if status.eq_ignore_ascii_case("5.7.1"))) {
         ctx.warn(format!("No custom DSN text is configured for the enhanced status code '{status}'. You can use the New-SystemMessage cmdlet to customize DSNs."));
     }
     apply_settings(ctx, &mut r, &b, false)?;
     finish(&r)?;
-    let mut all = rules::load_all(ctx.store).await?;
+    let mut all = rules::edit_all(ctx.store).await?;
     // `ADRuleStorageManager.NewRule`: the position, -1 (not given) is the end; then the name.
     let position = priority_arg(&b)?.unwrap_or(all.len());
     if position > all.len() {
@@ -891,7 +927,7 @@ pub(crate) async fn new_transport_rule(ctx: &mut Ctx<'_>, b: Bound) -> Result<Ou
 
 pub(crate) async fn set_transport_rule(ctx: &mut Ctx<'_>, b: Bound) -> Result<Out, Error> {
     let ident = b.str("Identity").unwrap_or_default().to_owned();
-    let mut all = rules::load_all(ctx.store).await?;
+    let mut all = rules::edit_all(ctx.store).await?;
     let pos = find(ctx, &all, &ident)?;
     validate(ctx, &b, true)?;
     let snap = ctx.snapshot().await?;
@@ -905,7 +941,13 @@ pub(crate) async fn set_transport_rule(ctx: &mut Ctx<'_>, b: Bound) -> Result<Ou
         target.sort_by_key(pred_rank);
     }
     r.actions = build_actions(ctx, &snap, &b, &r.actions)?;
-    if let Some(Act::RejectMessage { status, .. }) = r.actions.iter().find(|a| matches!(a, Act::RejectMessage { .. })).filter(|_| modified(&b, "RejectMessageEnhancedStatusCode") || modified(&b, "RejectMessageReasonText")) {
+    if let Some(Act::RejectMessage { status, .. }) = r
+        .actions
+        .iter()
+        .find(|a| matches!(a, Act::RejectMessage { .. }))
+        .filter(|_| modified(&b, "RejectMessageEnhancedStatusCode") || modified(&b, "RejectMessageReasonText"))
+        .filter(|a| !matches!(a, Act::RejectMessage { status, .. } if status.eq_ignore_ascii_case("5.7.1")))
+    {
         ctx.warn(format!("No custom DSN text is configured for the enhanced status code '{status}'. You can use the New-SystemMessage cmdlet to customize DSNs."));
     }
     apply_settings(ctx, &mut r, &b, true)?;
@@ -935,7 +977,7 @@ pub(crate) async fn set_transport_rule(ctx: &mut Ctx<'_>, b: Bound) -> Result<Ou
 
 pub(crate) async fn remove_transport_rule(ctx: &mut Ctx<'_>, b: Bound) -> Result<Out, Error> {
     let ident = b.str("Identity").unwrap_or_default().to_owned();
-    let mut all = rules::load_all(ctx.store).await?;
+    let mut all = rules::edit_all(ctx.store).await?;
     let pos = find(ctx, &all, &ident)?;
     all.remove(pos);
     rules::save_all(ctx.store, &all).await?;
@@ -944,7 +986,7 @@ pub(crate) async fn remove_transport_rule(ctx: &mut Ctx<'_>, b: Bound) -> Result
 
 async fn set_enabled(ctx: &mut Ctx<'_>, b: Bound, enabled: bool) -> Result<Out, Error> {
     let ident = b.str("Identity").unwrap_or_default().to_owned();
-    let mut all = rules::load_all(ctx.store).await?;
+    let mut all = rules::edit_all(ctx.store).await?;
     let pos = find(ctx, &all, &ident)?;
     if all[pos].enabled != enabled {
         all[pos].enabled = enabled;

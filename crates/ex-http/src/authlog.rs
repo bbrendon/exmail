@@ -92,6 +92,25 @@ pub fn clip(value: Option<&str>, max: usize) -> String {
     }
 }
 
+/// The query string for the access log (IIS `cs-uri-query`), "-" when there is none. Values of parameters that
+/// can carry a secret (OWA's `X-OWA-CANARY`, OAuth `access_token` / `code`, passwords) are replaced by `***`;
+/// control characters are dropped and the result is cut at `max` chars.
+pub fn query(value: Option<&str>, max: usize) -> String {
+    let Some(q) = value.filter(|q| !q.is_empty()) else { return "-".into() };
+    let secret = |k: &str| {
+        let k = k.to_ascii_lowercase();
+        ["canary", "token", "password", "passwd", "pwd", "secret", "code", "key"].iter().any(|s| k.contains(s))
+    };
+    let masked: Vec<String> = q
+        .split('&')
+        .map(|kv| match kv.split_once('=') {
+            Some((k, _)) if secret(k) => format!("{k}=***"),
+            _ => kv.to_owned(),
+        })
+        .collect();
+    clip(Some(&masked.join("&")), max)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -174,5 +193,15 @@ mod tests {
         assert_eq!(challenge_schemes(&h), "NTLM*");
         assert_eq!(clip(None, 10), "-");
         assert_eq!(clip(Some("abcdef"), 3), "abc");
+    }
+
+    #[test]
+    fn query_masks_secrets() {
+        assert_eq!(query(None, 100), "-");
+        assert_eq!(query(Some(""), 100), "-");
+        assert_eq!(query(Some("@evil.com/mapi/nspi?&Email=autodiscover"), 100), "@evil.com/mapi/nspi?&Email=autodiscover");
+        assert_eq!(query(Some("id=AAMk&X-OWA-CANARY=abc123&access_token=eyJ&Code=9"), 100), "id=AAMk&X-OWA-CANARY=***&access_token=***&Code=***");
+        assert_eq!(query(Some("a=1\r\nb"), 100), "a=1b");
+        assert_eq!(query(Some("x=0123456789"), 5), "x=012");
     }
 }

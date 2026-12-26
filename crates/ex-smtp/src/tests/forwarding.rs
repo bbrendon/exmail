@@ -329,6 +329,7 @@ async fn a_report_caught_in_a_forwarding_loop_is_badmailed() {
     let bad = of("BADMAIL");
     assert_eq!(bad.len(), 1);
     assert_eq!((bad[0].source.as_str(), bad[0].message_subject.as_str()), ("DSN", "Undeliverable: rep3"));
+    assert!(bad[0].source_context.is_empty() && bad[0].custom_data.starts_with("S:BadmailReason="), "{bad:?}");
 }
 
 /// An inbox rule of the addressee applies to a report too (the store driver's rules agent sees it like any message).

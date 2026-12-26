@@ -90,14 +90,15 @@ fn eq(list: &[String], addr: &str) -> bool {
 
 /// The Recipient Filter's answer to `RCPT TO` (`RecipientFilterAgent.RcptToHandler`): `None` accepts. `known` is
 /// whether the address resolves to a recipient, `accepted_domain` whether it is in one of our domains.
-pub fn recipient_filter(state: &AppState, addr: &str, known: bool, accepted_domain: bool) -> Option<Reply> {
+pub fn recipient_filter(state: &AppState, addr: &str, known: bool, looked_up: bool) -> Option<Reply> {
+    // `looked_up`: the recipient's accepted domain has `AddressBookEnabled` (RecipientFilterAgent: `UseAddressBook`).
     let c = &state.config.antispam;
     let f = &c.recipient_filter;
     if !c.enabled || !on(f.enabled, f.external_mail_enabled) {
         return None;
     }
     let not_found = || Reply::new(550, "5.1.10", format!("RESOLVER.ADR.RecipientNotFound; Recipient {addr} not found by SMTP address lookup"));
-    if f.recipient_validation_enabled && accepted_domain && !known {
+    if f.recipient_validation_enabled && looked_up && !known {
         return Some(not_found());
     }
     if f.block_list_enabled && eq(&f.blocked_recipients, addr) {

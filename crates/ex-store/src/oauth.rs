@@ -9,9 +9,9 @@
 use crate::{Error, Result, Store};
 use serde::{Deserialize, Serialize};
 
-const AUTH_SERVERS: &str = "oauth.auth_servers";
-const AUTH_POLICIES: &str = "oauth.auth_policies";
-const ORG: &str = "oauth.org";
+pub(crate) const AUTH_SERVERS: &str = "oauth.auth_servers";
+pub(crate) const AUTH_POLICIES: &str = "oauth.auth_policies";
+pub(crate) const ORG: &str = "oauth.org";
 const REVISION: &str = "oauth.rev";
 
 /// An RSA public key from an OpenID Connect JWKS (`RsaKeyModulusExponent`): base64url `e`, `n` and the `kid`.
@@ -130,27 +130,21 @@ impl Store {
         self.bump_oauth_revision().await
     }
 
-    async fn bump_oauth_revision(&self) -> Result<()> {
+    pub(crate) async fn bump_oauth_revision(&self) -> Result<()> {
         // `<random>:<counter>`: the random part is made once per store, so two stores never share a revision
         // (readers cache by it) and any write, by any process, changes it.
-        let cur = self.oauth_revision().await?;
-        let (tag, n) = match cur.split_once(':') {
-            Some((t, n)) => (t.to_owned(), n.parse::<u64>().unwrap_or(0)),
-            None => {
-                use std::hash::{BuildHasher, Hasher};
-                (
-                    format!(
-                        "{:016x}",
-                        std::collections::hash_map::RandomState::new()
-                            .build_hasher()
-                            .finish()
-                    ),
-                    0,
-                )
-            }
-        };
-        self.set_dir_meta(REVISION, Some(&format!("{tag}:{}", n.wrapping_add(1))))
-            .await
+        self.update_dir_meta(REVISION, |current| {
+            let cur = current.unwrap_or_default();
+            let (tag, n) = match cur.split_once(':') {
+                Some((t, n)) => (t.to_owned(), n.parse::<u64>().unwrap_or(0)),
+                None => {
+                    use std::hash::{BuildHasher, Hasher};
+                    (format!("{:016x}", std::collections::hash_map::RandomState::new().build_hasher().finish()), 0)
+                }
+            };
+            Ok(Some(Some(format!("{tag}:{}", n.wrapping_add(1)))))
+        })
+        .await
     }
 
     /// Changes whenever an Auth Server, policy or organization setting is written (by any process); empty while

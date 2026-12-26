@@ -36,7 +36,7 @@ pub fn time_zones() -> Vec<(String, String)> {
     list.iter().filter_map(|z| Some((z["Name"].as_str()?.to_owned(), z["Value"].as_str()?.to_owned()))).collect()
 }
 
-fn time_zone_display_name(key: &str) -> String {
+pub(crate) fn time_zone_display_name(key: &str) -> String {
     let list: Vec<Value> = serde_json::from_str(TIME_ZONES).unwrap_or_default();
     list.iter().find(|z| z["Value"] == key).and_then(|z| z["Name"].as_str()).unwrap_or(key).to_owned()
 }

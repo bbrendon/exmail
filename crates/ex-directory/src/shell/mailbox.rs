@@ -28,7 +28,7 @@ fn mailbox_obj(
 ) -> Option<Obj> {
     let a = snap.account(id)?;
     let f = snap.facts(Target::Account(id))?;
-    let mut o = recipient_obj(ctx, snap, Target::Account(id))?;
+    let mut o = super::mailtip::with_cells(snap, Target::Account(id), recipient_obj(ctx, snap, Target::Account(id))?);
     let server = ctx
         .env
         .hostname
@@ -95,9 +95,28 @@ fn mailbox_obj(
             "ExternalOofOptions",
             Cell::text(if a.allow_external_oofs() { "External" } else { "InternalOnly" }),
         );
+    o = storage_props(o, snap, Target::Account(id)).with("IsInactiveMailbox", Cell::Bool(false));
     let quotas = ex_store::MailboxQuotas::from_attrs(|n| f.attrs.get(n).map(String::as_str));
     o = super::quota::mailbox_props(o, &quotas, db);
     o = o.with("RetentionPolicy", Cell::opt(f.attrs.get(crate::retention::POLICY_NAME_ATTR).map(String::as_str)));
+    // The properties of `MailboxSchema`/`ADRecipientSchema` exmail keeps no value for show their schema defaults: the
+    // `LitigationHoldDuration` `Unlimited` and the default
+    // policies every mailbox gets when it is created. Read by the ECP mailbox features page (`MailboxService` `MailboxFeatures`).
+    let limits = crate::mailboxlimits::MailboxLimits::from_attrs(&f.attrs);
+    o = o
+        .with("MaxSendSize", Cell::text(ex_store::Limit(limits.max_send).to_string()))
+        .with("MaxReceiveSize", Cell::text(ex_store::Limit(limits.max_receive).to_string()))
+        .with("RecipientLimits", Cell::text(limits.recipients.map_or_else(|| "Unlimited".to_owned(), |n| n.to_string())))
+        .with("LitigationHoldDate", hold_date(f.attrs.get(ex_store::quota::attrs::LITIGATION_HOLD_DATE)))
+        .with("LitigationHoldDuration", Cell::text("Unlimited"))
+        .with("LitigationHoldOwner", Cell::opt(f.attrs.get(ex_store::quota::attrs::LITIGATION_HOLD_OWNER).map(String::as_str)))
+        .with("RetentionUrl", Cell::opt(f.attrs.get(super::quota::RETENTION_URL_ATTR).map(String::as_str)))
+        .with("RetentionComment", Cell::opt(f.attrs.get(super::quota::RETENTION_COMMENT_ATTR).map(String::as_str)))
+        .with("SharingPolicy", Cell::text("Default Sharing Policy"))
+        .with("RoleAssignmentPolicy", Cell::text(crate::rbac_model::DEFAULT_POLICY))
+        .with("AddressBookPolicy", Cell::Empty)
+;
+    o = super::restrictions::props(ctx, snap, id, o);
     if a.kind.is_resource() {
         let custom: Vec<&str> = f
             .attrs
@@ -159,25 +178,19 @@ async fn new_public_folder_mailbox(ctx: &mut Ctx<'_>, b: &Bound) -> Result<Out, 
     let acc = ctx.store.public_account().await?;
     ctx.store.set_primary_address(acc.id, &address).await?;
     ctx.store.set_display_name(acc.id, b.str("DisplayName").unwrap_or(&name)).await?;
-    // The root of the hierarchy (IPM_SUBTREE) gives Default the Author role and Anonymous none.
-    let root = ctx.store.public_root().await?;
-    let acl = ctx.store.folder_acl(root.id).await?;
-    for (t, r) in [
-        (ex_store::Trustee::Default, ex_store::folder_rights::ROLE_AUTHOR),
-        (ex_store::Trustee::Anonymous, ex_store::folder_rights::ROLE_NONE),
-    ] {
-        if !acl.iter().any(|a| a.trustee == t) {
-            ctx.store.set_folder_ace(root.id, t, r).await?;
-        }
-    }
-    Ok(Out::table(vec![pf_mailbox_obj(ctx, &ctx.store.account(acc.id).await?)], MAILBOX_VIEW))
+    let snap = ctx.snapshot().await?;
+    Ok(Out::table(vec![pf_mailbox_obj(ctx, &snap, &ctx.store.account(acc.id).await?)], MAILBOX_VIEW))
 }
 
 /// The public folder mailbox is not part of the directory snapshot (it is not a recipient of the address lists), so its object is
 /// built from the account.
-fn pf_mailbox_obj(ctx: &Ctx<'_>, a: &ex_store::Account) -> Obj {
+fn pf_mailbox_obj(ctx: &Ctx<'_>, snap: &Snapshot, a: &ex_store::Account) -> Obj {
     let server = ctx.env.hostname.split('.').next().unwrap_or(&ctx.env.hostname).to_owned();
     Obj::new()
+        .with("Identity", Cell::text(ctx.env.identity(&a.display_name)))
+        .with("Guid", Cell::text(snap.object_guid(Target::Account(a.id)).to_string()))
+        .with("OrganizationalUnit", Cell::text(format!("{}/Users", ctx.env.default_domain())))
+        .with("Database", Cell::text(snap.database_name()))
         .with("Name", Cell::text(&a.display_name))
         .with("DisplayName", Cell::text(&a.display_name))
         .with("Alias", Cell::text(a.primary_address.split('@').next().unwrap_or_default()))
@@ -195,6 +208,15 @@ pub(crate) async fn new_mailbox(ctx: &mut Ctx<'_>, b: Bound) -> Result<Out, Erro
     if b.set == "PublicFolder" {
         return new_public_folder_mailbox(ctx, &b).await;
     }
+    // exmail keeps no password expiry: `$false` is what the
+    // parameter's absence means, `$true` cannot be honoured.
+    if b.bool("ResetPasswordOnNextLogon") == Some(true) {
+        return Err(Error::new("The parameter ResetPasswordOnNextLogon is not supported by this server.").with_param("ResetPasswordOnNextLogon"));
+    }
+    super::ou::check(ctx, &b)?;
+    super::archive::check_database(ctx, &b, "Database").await?;
+    super::archive::check_database(ctx, &b, "ArchiveDatabase").await?;
+    let mobile_policy = super::mobilepolicy::resolve_assignment(ctx, &b).await?;
     let snap = ctx.snapshot().await?;
     let name = b.str("Name").unwrap_or_default().to_owned();
     if lookup::name_taken(&snap, &name, None) {
@@ -231,7 +253,13 @@ pub(crate) async fn new_mailbox(ctx: &mut Ctx<'_>, b: Bound) -> Result<Out, Erro
             .set_nt_hash(acc.id, &(ctx.env.nt_hash)(password))
             .await?;
     }
+    if let Some(Some(pol)) = &mobile_policy {
+        crate::mobilepolicy::assign(ctx.store, acc.id, Some(pol)).await?;
+    }
     let t = Target::Account(acc.id);
+    if b.switch("Archive") {
+        super::archive::new_mailbox_archive(ctx, acc.id, if display.is_empty() { &name } else { &display }).await?;
+    }
     set_attr(ctx, t, attrs::NAME, Some(&name)).await?;
     set_attr(ctx, t, attrs::ALIAS, Some(&alias)).await?;
     if let Some(u) = b.str("UserPrincipalName") {
@@ -275,7 +303,54 @@ fn one_mailbox(ctx: &Ctx<'_>, snap: &Snapshot, b: &Bound) -> Result<i64, Error> 
     }
 }
 
+/// The public folder mailbox `-PublicFolder` names (exmail has one, the hierarchy mailbox).
+async fn pf_mailbox(ctx: &mut Ctx<'_>, b: &Bound) -> Result<ex_store::Account, Error> {
+    let ident = b.str("Identity").unwrap_or_default();
+    if let Some(id) = ctx.store.public_account_id().await? {
+        let a = ctx.store.account(id).await?;
+        let alias = a.primary_address.split('@').next().unwrap_or_default();
+        let leaf = ident.rsplit(['/', '\\']).next().unwrap_or(ident);
+        let guid = ctx.snapshot().await?.object_guid(Target::Account(id)).to_string();
+        if [a.display_name.as_str(), a.primary_address.as_str(), alias, &guid].iter().any(|x| x.eq_ignore_ascii_case(ident) || x.eq_ignore_ascii_case(leaf)) {
+            return Ok(a);
+        }
+    }
+    Err(lookup::miss_error(ctx, ident, Miss::Object))
+}
+
+fn limit_values(b: &Bound) -> Result<Vec<(&'static str, Option<String>)>, Error> {
+    use crate::mailboxlimits::{MAX_RECEIVE, MAX_SEND, RECIPIENTS};
+    let mut out = Vec::new();
+    for (param, key) in [("MaxSendSize", MAX_SEND), ("MaxReceiveSize", MAX_RECEIVE)] {
+        if let Some(v) = b.str(param) {
+            out.push((key, super::transportconfig::size(param, v)?.map(|n| n.to_string())));
+        } else if b.is_null(param) {
+            out.push((key, None));
+        }
+    }
+    if let Some(n) = b.int("RecipientLimits") {
+        if n > i64::from(i32::MAX) {
+            return Err(Error::new(format!(
+                "Cannot bind parameter 'RecipientLimits' to the target. Exception setting \"RecipientLimits\": \"The property, ({n}), is out of range. The valid range is from 0 to 2147483647 or unlimited.\""
+            )));
+        }
+        out.push((RECIPIENTS, (n >= 0).then(|| n.to_string())));
+    }
+    Ok(out)
+}
+
 pub(crate) async fn set_mailbox(ctx: &mut Ctx<'_>, b: Bound) -> Result<Out, Error> {
+    // exmail has no address book policies: `$null` / empty is what there is, a name is not found (lab text).
+    if let Some(p) = b.str("AddressBookPolicy").filter(|p| !p.is_empty()) {
+        return Err(Error::new(format!("Exchange address book policy \"{p}\" was not found. Make sure you have typed the policy name correctly.")).with_param("AddressBookPolicy"));
+    }
+    if b.switch("PublicFolder") {
+        let a = pf_mailbox(ctx, &b).await?;
+        if let Some(d) = b.str("DisplayName").or(b.str("Name")) {
+            ctx.store.set_display_name(a.id, d).await?;
+        }
+        return Ok(Out::none());
+    }
     let snap = ctx.snapshot().await?;
     let id = one_mailbox(ctx, &snap, &b)?;
     let a = snap
@@ -283,6 +358,21 @@ pub(crate) async fn set_mailbox(ctx: &mut Ctx<'_>, b: Bound) -> Result<Out, Erro
         .ok_or_else(|| Error::new("mailbox vanished"))?
         .clone();
     let t = Target::Account(id);
+    let restrictions = super::restrictions::resolve(ctx, &snap, id, &b)?;
+    // Before anything is saved: a value out of range refuses the whole command.
+    let limits = limit_values(&b)?;
+    let old = b.str("OldPassword").filter(|p| !p.is_empty());
+    let new = b.str("NewPassword").filter(|p| !p.is_empty());
+    if new.is_some() && b.str("Password").is_some_and(|p| !p.is_empty()) {
+        return Err(Error::new("The \"NewPassword\" and \"Password\" parameters can't be specified at the same time."));
+    }
+    if old.is_some() != new.is_some() {
+        return Err(Error::new("In order to change a password both the OldPassword and NewPassword parameters are required."));
+    }
+    if let (Some(old), Some(new)) = (old, new) {
+        crate::password::change(ctx.store, id, old, new).await.map_err(Error::new)?;
+    }
+    super::mailtip::apply(ctx, &snap, t, &b).await?;
     let forwarding_address = if b.is_null("ForwardingAddress") {
         Some(None)
     } else if let Some(ident) = b.str("ForwardingAddress") {
@@ -341,7 +431,9 @@ pub(crate) async fn set_mailbox(ctx: &mut Ctx<'_>, b: Bound) -> Result<Out, Erro
         }
         let now = ctx.store.addresses(id).await?;
         for existing in now {
-            if !want.iter().any(|(_, x)| x.eq_ignore_ascii_case(&existing)) {
+            // With `@{..}` an address another administrator added meanwhile stays.
+            let known = super::common::is_replaced(&b, "EmailAddresses") || std::iter::once(&a.address).chain(&a.aliases).any(|x| x.eq_ignore_ascii_case(&existing));
+            if known && !want.iter().any(|(_, x)| x.eq_ignore_ascii_case(&existing)) {
                 ctx.store.remove_address(id, &existing).await?;
             }
         }
@@ -360,6 +452,10 @@ pub(crate) async fn set_mailbox(ctx: &mut Ctx<'_>, b: Bound) -> Result<Out, Erro
     }
     if let Some(h) = b.bool("HiddenFromAddressListsEnabled") {
         ctx.store.set_account_hidden(id, h).await?;
+    }
+    restrictions.save(ctx, t).await?;
+    for (key, value) in limits {
+        set_attr(ctx, t, key, value.as_deref()).await?;
     }
     if let Some(m) = b.multi("GrantSendOnBehalfTo") {
         let current: Vec<Target> = snap
@@ -428,13 +524,8 @@ pub(crate) async fn set_mailbox(ctx: &mut Ctx<'_>, b: Bound) -> Result<Out, Erro
             .map(|v| v.split('\n').map(str::to_owned).collect())
             .unwrap_or_default();
         let v = apply_multi(current, m);
-        set_attr(
-            ctx,
-            t,
-            attrs::RESOURCE_CUSTOM,
-            (!v.is_empty()).then(|| v.join("\n")).as_deref(),
-        )
-        .await?;
+        let stored = a.attrs.get(attrs::RESOURCE_CUSTOM).map(String::as_str);
+        set_attr_list(ctx, t, attrs::RESOURCE_CUSTOM, stored, (!v.is_empty()).then(|| v.join("\n")).as_deref(), Some('\n'), super::common::is_replaced(&b, "ResourceCustom"), None).await?;
     }
     if let Some(ty) = b.str("Type") {
         let kind = match ty {
@@ -459,16 +550,25 @@ pub(crate) async fn set_mailbox(ctx: &mut Ctx<'_>, b: Bound) -> Result<Out, Erro
             .await?;
     }
     super::quota::apply_set_mailbox(ctx, id, &b).await?;
+    super::archive::apply_set_mailbox(ctx, id, &b).await?;
     super::retention::apply_set_mailbox(ctx, id, &b).await?;
+    super::moderation::apply(ctx, &snap, t, &b).await?;
     apply_attr_params(ctx, t, &b, &[]).await?;
     Ok(Out::none())
+}
+
+/// The stored hold date in the server's time zone. A hold enabled before exmail kept the date has none, and stays empty.
+fn hold_date(stored: Option<&String>) -> Cell {
+    stored.and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok()).map_or(Cell::Empty, |d| {
+        Cell::text(d.with_timezone(&chrono::Local).format("%-m/%-d/%Y %-I:%M:%S %p").to_string())
+    })
 }
 
 pub(crate) async fn get_mailbox(ctx: &mut Ctx<'_>, b: Bound) -> Result<Out, Error> {
     let snap = ctx.snapshot().await?;
     if b.switch("PublicFolder") {
         let objs = match ctx.store.public_account_id().await? {
-            Some(id) => vec![pf_mailbox_obj(ctx, &ctx.store.account(id).await?)],
+            Some(id) => vec![pf_mailbox_obj(ctx, &snap, &ctx.store.account(id).await?)],
             None => Vec::new(),
         };
         return Ok(Out::table(objs, MAILBOX_VIEW));
@@ -486,6 +586,7 @@ pub(crate) async fn get_mailbox(ctx: &mut Ctx<'_>, b: Bound) -> Result<Out, Erro
     } else {
         select(ctx, &snap, &b, Scope::Mailbox, "Filter")?
     };
+    filter_found(&snap, &b, Scope::Mailbox, &mut ts)?;
     let details = b.list("RecipientTypeDetails");
     if !details.is_empty() {
         ts.retain(|t| {
@@ -493,23 +594,50 @@ pub(crate) async fn get_mailbox(ctx: &mut Ctx<'_>, b: Bound) -> Result<Out, Erro
                 .is_some_and(|f| details.iter().any(|d| d == f.details))
         });
     }
+    identity_hit(ctx, &b, &ts)?;
     let size = result_size(&b, 1000);
     let ts = limit(ctx, ts, size);
     let db = ctx.store.database_defaults().await?;
-    let objs = ts
-        .iter()
-        .filter_map(|t| {
-            if let Target::Account(id) = t {
-                mailbox_obj(ctx, &snap, *id, &db)
-            } else {
-                None
-            }
-        })
-        .collect();
+    let db_name = ctx.store.dir_meta(ex_store::quota::db_keys::NAME).await?.unwrap_or_else(|| "Mailbox Database".to_owned());
+    let mut objs = Vec::new();
+    for t in &ts {
+        if let Target::Account(id) = t
+            && let Some(o) = mailbox_obj(ctx, &snap, *id, &db)
+        {
+            let link = ctx.store.archive_of(*id).await?;
+            let o = match snap.facts(*t) {
+                Some(f) => super::archive::mailbox_props(o, &f, link.as_ref(), &db_name),
+                None => o,
+            };
+            objs.push(o);
+        }
+    }
     Ok(Out::table(objs, MAILBOX_VIEW))
 }
 
 /// The recipients in scope that match `-Filter`, `-Anr` and `-OrganizationalUnit`, sorted by name.
+/// `-Filter`, `-RecipientTypeDetails` and the like also narrow what `-Identity` finds, and nothing left is an error.
+// GetObjectWithIdentityTaskBase.InternalProcessRecord (`ManagementObjectNotFoundException` when nothing is written).
+pub(crate) fn filter_found(snap: &Snapshot, b: &Bound, scope: Scope, ts: &mut Vec<Target>) -> Result<(), Error> {
+    let expr = match b.str("Filter") {
+        Some(q) if scope == Scope::Mailbox => parse_filter_in("Filter", q, &crate::props::MailboxSchema)?,
+        Some(q) => parse_filter("Filter", q)?,
+        None => None,
+    };
+    if let (Some(_), Some(e)) = (b.str("Identity"), &expr) {
+        let hits = snap.filter_recipients(Some(e));
+        ts.retain(|t| hits.contains(t));
+    }
+    Ok(())
+}
+
+pub(crate) fn identity_hit(ctx: &Ctx<'_>, b: &Bound, ts: &[Target]) -> Result<(), Error> {
+    match b.str("Identity") {
+        Some(i) if ts.is_empty() => Err(lookup::miss_error(ctx, i, Miss::Object)),
+        _ => Ok(()),
+    }
+}
+
 pub(crate) fn select(
     ctx: &Ctx<'_>,
     snap: &Snapshot,
@@ -518,6 +646,7 @@ pub(crate) fn select(
     filter_param: &str,
 ) -> Result<Vec<Target>, Error> {
     let expr = match b.str(filter_param) {
+        Some(q) if scope == Scope::Mailbox => parse_filter_in(filter_param, q, &crate::props::MailboxSchema)?,
         Some(q) => parse_filter(filter_param, q)?,
         None => None,
     };
@@ -559,10 +688,37 @@ pub(crate) fn select(
 }
 
 pub(crate) async fn remove_mailbox(ctx: &mut Ctx<'_>, b: Bound) -> Result<Out, Error> {
+    if b.set == "StoreMailboxIdentity" {
+        return super::disconnected::remove_by_store_identity(ctx, &b).await;
+    }
+    if b.switch("PublicFolder") {
+        let a = pf_mailbox(ctx, &b).await?;
+        let root = ctx.store.public_root().await?;
+        let folders = ctx.store.folders(a.id).await?;
+        if folders.iter().any(|f| f.parent_id == Some(root.id) && f.role().is_none()) {
+            // `-Force` skips the check in Exchange, which keeps the removed mailbox for its retention time. exmail cannot keep
+            // it, so it does not take the switch then: refused like a parameter the role does not give.
+            if b.switch("Force") {
+                return Err(Error::new("A parameter cannot be found that matches parameter name 'Force'."));
+            }
+            return Err(Error::new("The public folder mailbox contains folders. Please remove them before removing the mailbox. You can find resident folders in a mailbox by using Get-PublicFolder command."));
+        }
+        ctx.store.delete_public_account().await?;
+        return Ok(Out::none());
+    }
     let snap = ctx.snapshot().await?;
     let id = one_mailbox(ctx, &snap, &b)?;
-    ctx.store.delete_account(id).await?;
-    Ok(Out::none())
+    block_litigation_hold(ctx, &snap, &b, id, "remove").await?;
+    super::disconnected::remove(ctx, id, b.bool("Permanent") == Some(true)).await
+}
+
+/// Refuses to remove or disable a mailbox on litigation hold without `-IgnoreLegalHold`.
+pub(crate) async fn block_litigation_hold(ctx: &Ctx<'_>, snap: &Snapshot, b: &Bound, id: i64, verb: &str) -> Result<(), Error> {
+    if !b.switch("IgnoreLegalHold") && ctx.store.hold(id).await?.litigation {
+        let name = lookup::identity_of(ctx, snap, Target::Account(id));
+        return Err(Error::new(format!("Exchange can't {verb} the mailbox \"{name}\" because it is on litigation hold.")));
+    }
+    Ok(())
 }
 
 // ------------------------------------------------------------------------------------------ users
@@ -571,8 +727,14 @@ fn user_obj(ctx: &Ctx<'_>, snap: &Snapshot, t: Target) -> Option<Obj> {
     let mut o = recipient_obj(ctx, snap, t)?;
     // Get-User: RecipientType is `UserMailbox`, `MailUser`, ... and the user has no mail-only properties.
     o.props
-        .retain(|(n, _)| !matches!(*n, "HiddenFromAddressListsEnabled"));
-    Some(o)
+        .retain(|(n, _)| !matches!(*n, "HiddenFromAddressListsEnabled" | "EmailAddressPolicyEnabled"));
+    let reports: Vec<String> = snap
+        .direct_reports(t)
+        .into_iter()
+        .map(|r| lookup::identity_of(ctx, snap, r))
+        .collect();
+    let o = with_upn(snap, t, o.with("DirectReports", Cell::multi(reports)));
+    Some(o.with("ResetPasswordOnNextLogon", Cell::Bool(false)))
 }
 
 pub(crate) async fn get_user(ctx: &mut Ctx<'_>, b: Bound) -> Result<Out, Error> {
@@ -589,6 +751,7 @@ pub(crate) async fn get_user(ctx: &mut Ctx<'_>, b: Bound) -> Result<Out, Error> 
     } else {
         select(ctx, &snap, &b, Scope::User, "Filter")?
     };
+    filter_found(&snap, &b, Scope::User, &mut ts)?;
     let details = b.list("RecipientTypeDetails");
     if !details.is_empty() {
         ts.retain(|t| {
@@ -596,6 +759,7 @@ pub(crate) async fn get_user(ctx: &mut Ctx<'_>, b: Bound) -> Result<Out, Error> 
                 .is_some_and(|f| details.iter().any(|d| d == f.details))
         });
     }
+    identity_hit(ctx, &b, &ts)?;
     let size = result_size(&b, 1000);
     let ts = limit(ctx, ts, size);
     let mut objs = Vec::new();
@@ -687,6 +851,7 @@ pub(crate) async fn get_recipient(ctx: &mut Ctx<'_>, b: Bound) -> Result<Out, Er
         });
         v
     };
+    filter_found(&snap, &b, Scope::Recipient, &mut ts)?;
     let types = b.list("RecipientType");
     if !types.is_empty() {
         ts.retain(|t| {
@@ -704,11 +869,25 @@ pub(crate) async fn get_recipient(ctx: &mut Ctx<'_>, b: Bound) -> Result<Out, Er
                 .is_some_and(|f| details.iter().any(|d| d == f.details))
         });
     }
+    identity_hit(ctx, &b, &ts)?;
     let size = result_size(&b, 1000);
     let ts = limit(ctx, ts, size);
+    let props = b.list("Properties");
+    let blank_name = b.str("Identity").is_none() && !props.is_empty() && !props.iter().flat_map(|p| p.split(',')).any(|p| p.trim().eq_ignore_ascii_case("Name"));
     Ok(Out::table(
         ts.iter()
-            .filter_map(|t| recipient_obj(ctx, &snap, *t))
+            .filter_map(|t| recipient_obj(ctx, &snap, *t).map(|o| (*t, o)))
+            .map(|(t, o)| archive_props(storage_props(o, &snap, t), &snap, t))
+            .map(|mut o| {
+                if blank_name {
+                    for (n, c) in &mut o.props {
+                        if n.eq_ignore_ascii_case("Name") {
+                            *c = Cell::Text(String::new());
+                        }
+                    }
+                }
+                o
+            })
             .collect(),
         NAME_TYPE,
     ))
@@ -738,7 +917,15 @@ fn select_filtered(snap: &Snapshot, b: &Bound, expr: Option<&crate::Expr>) -> Ve
 // ------------------------------------------------------------------------------------------ contacts
 
 fn contact_obj(ctx: &Ctx<'_>, snap: &Snapshot, t: Target) -> Option<Obj> {
-    recipient_obj(ctx, snap, t)
+    // A mail contact or mail user accepts mail from anyone: `RequireSenderAuthenticationEnabled` is false.
+    recipient_obj(ctx, snap, t).map(|o| with_upn(snap, t, o.with("RequireSenderAuthenticationEnabled", Cell::Bool(false))))
+}
+
+fn with_upn(snap: &Snapshot, t: Target, o: Obj) -> Obj {
+    match snap.facts(t) {
+        Some(f) if f.details == "MailUser" => o.with("UserPrincipalName", Cell::opt(f.attrs.get("user_principal_name").map(String::as_str))),
+        _ => o,
+    }
 }
 
 pub(crate) async fn new_contact(
@@ -746,6 +933,9 @@ pub(crate) async fn new_contact(
     b: Bound,
     mail_user: bool,
 ) -> Result<Out, Error> {
+    // exmail's mail user
+    // is a directory entry without a sign-in: the password is required (as in Exchange) and not kept.
+    super::ou::check(ctx, &b)?;
     let snap = ctx.snapshot().await?;
     let name = b.str("Name").unwrap_or_default().to_owned();
     if lookup::name_taken(&snap, &name, None) {
@@ -761,12 +951,36 @@ pub(crate) async fn new_contact(
         .create_contact_kind(&external, &display, mail_user)
         .await?;
     let t = Target::Contact(c.id);
+    if mail_user {
+        let upn = match b.str("UserPrincipalName") {
+            Some(u) => check_smtp(u)?,
+            None => {
+                let domain = ctx.env.default_domain().to_owned();
+                let local = alias_of(&name).to_lowercase();
+                let mut cand = format!("{local}@{domain}");
+                let mut n = 1;
+                let taken = |c: &str| {
+                    snap.filter_recipients(None).into_iter().filter_map(|t| snap.facts(t)).any(|f| f.attrs.get("user_principal_name").is_some_and(|u| u.eq_ignore_ascii_case(c)))
+                };
+                while snap.resolve(&cand).is_some() || taken(&cand) {
+                    n += 1;
+                    cand = format!("{local}{n}@{domain}");
+                }
+                cand
+            }
+        };
+        set_attr(ctx, t, "user_principal_name", Some(&upn)).await?;
+    }
     let alias = b
         .str("Alias")
         .map(str::to_owned)
         .unwrap_or_else(|| alias_of(&name));
     set_attr(ctx, t, attrs::NAME, Some(&name)).await?;
     set_attr(ctx, t, attrs::ALIAS, Some(&alias)).await?;
+    // A recipient without an explicit primary address follows the default address policy.
+    if b.str("PrimarySmtpAddress").is_none() {
+        set_attr(ctx, t, crate::objprops::POLICIES_INCLUDED, Some("{26491cfc-9e50-4857-861b-0cb8df22b5d7}")).await?;
+    }
     for (param, attr) in [
         ("FirstName", attrs::FIRST_NAME),
         ("LastName", attrs::LAST_NAME),
@@ -778,7 +992,7 @@ pub(crate) async fn new_contact(
     }
     let snap = ctx.snapshot().await?;
     Ok(Out::table(
-        contact_obj(ctx, &snap, t).into_iter().collect(),
+        contact_obj(ctx, &snap, t).map(|o| super::mailtip::with_cells(&snap, t, o)).into_iter().collect(),
         CONTACT_VIEW,
     ))
 }
@@ -808,6 +1022,7 @@ pub(crate) async fn set_contact(
     let Target::Contact(id) = t else {
         return Ok(Out::none());
     };
+    super::mailtip::apply(ctx, &snap, t, &b).await?;
     if let Some(name) = b.str("Name") {
         if lookup::name_taken(&snap, name, Some(t)) {
             return Err(lookup::exists_error(ctx, name));
@@ -817,9 +1032,22 @@ pub(crate) async fn set_contact(
     if let Some(alias) = b.str("Alias") {
         set_attr(ctx, t, attrs::ALIAS, Some(alias)).await?;
     }
-    let external = match b.str("ExternalEmailAddress") {
+    // exmail's contact
+    // has its external address only: the primary SMTP entry becomes the external address and secondary SMTP addresses are refused.
+    let from_list = match b.multi("EmailAddresses") {
+        Some(m) => {
+            let now = snap.facts(t).and_then(|f| f.external.clone()).map(|e| format!("SMTP:{e}")).into_iter().collect();
+            let wanted = apply_multi(now, m);
+            if wanted.iter().filter(|w| w.starts_with("SMTP:")).count() > 1 || wanted.iter().any(|w| w.starts_with("smtp:")) {
+                return Err(Error::new("Secondary SMTP addresses of a mail contact or mail user are not supported by this server.").with_param("EmailAddresses"));
+            }
+            wanted.iter().find(|w| w.starts_with("SMTP:")).map(|w| w[5..].to_owned())
+        }
+        None => None,
+    };
+    let external = match b.str("ExternalEmailAddress").map(str::to_owned).or(from_list) {
         Some(e) => {
-            let e = check_smtp(e)?;
+            let e = check_smtp(&e)?;
             if let Some(other) = snap.resolve(&e)
                 && !matches!(&other, crate::Recipient::Contact { id: cid, .. } if *cid == id)
             {
@@ -844,13 +1072,39 @@ pub(crate) async fn set_contact(
     Ok(Out::none())
 }
 
+/// `Get-Contact`: the contacts of the organization.
+/// exmail has mail contacts only. A mailbox or mail user is not a contact (lab: "couldn't be found").
+pub(crate) async fn get_plain_contact(ctx: &mut Ctx<'_>, b: Bound) -> Result<Out, Error> {
+    let snap = ctx.snapshot().await?;
+    let mut ts = if let Some(ident) = b.str("Identity") {
+        vec![lookup::find_one(ctx, &snap, ident, Scope::Contact, Miss::Object, Many::Entries)?]
+    } else {
+        select(ctx, &snap, &b, Scope::Contact, "Filter")?
+    };
+    filter_found(&snap, &b, Scope::Contact, &mut ts)?;
+    identity_hit(ctx, &b, &ts)?;
+    let size = result_size(&b, 1000);
+    let ts = limit(ctx, ts, size);
+    let direct = |t: Target| Cell::multi(snap.direct_reports(t).into_iter().map(|r| lookup::identity_of(ctx, &snap, r)).collect::<Vec<_>>());
+    Ok(Out::table(ts.iter().filter_map(|t| contact_obj(ctx, &snap, *t).map(|o| o.with("DirectReports", direct(*t)))).collect(), &["Name"]))
+}
+
+/// `Set-Contact`: the person attributes of a contact.
+pub(crate) async fn set_plain_contact(ctx: &mut Ctx<'_>, b: Bound) -> Result<Out, Error> {
+    let snap = ctx.snapshot().await?;
+    let ident = b.str("Identity").unwrap_or_default();
+    let t = lookup::find_one(ctx, &snap, ident, Scope::Contact, Miss::Object, Many::Entries)?;
+    apply_person(ctx, &snap, t, &b).await?;
+    Ok(Out::none())
+}
+
 pub(crate) async fn get_contact(
     ctx: &mut Ctx<'_>,
     b: Bound,
     mail_user: bool,
 ) -> Result<Out, Error> {
     let snap = ctx.snapshot().await?;
-    let ts = if let Some(ident) = b.str("Identity") {
+    let mut ts = if let Some(ident) = b.str("Identity") {
         vec![lookup::find_one(
             ctx,
             &snap,
@@ -862,11 +1116,13 @@ pub(crate) async fn get_contact(
     } else {
         select(ctx, &snap, &b, scope_of(mail_user), "Filter")?
     };
+    filter_found(&snap, &b, scope_of(mail_user), &mut ts)?;
+    identity_hit(ctx, &b, &ts)?;
     let size = result_size(&b, 1000);
     let ts = limit(ctx, ts, size);
     Ok(Out::table(
         ts.iter()
-            .filter_map(|t| contact_obj(ctx, &snap, *t))
+            .filter_map(|t| contact_obj(ctx, &snap, *t).map(|o| super::mailtip::with_cells(&snap, *t, o)))
             .collect(),
         CONTACT_VIEW,
     ))

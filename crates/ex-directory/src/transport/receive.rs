@@ -2,6 +2,7 @@
 //! Exchange SE server has, and the property syntax (`IPBinding`, `IPRange`).
 //!
 
+use ex_store::{Loaded, Shape};
 use ex_store::Store;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -375,6 +376,9 @@ pub struct ReceiveConnector {
     /// The access control entries an administrator added (`Add-ADPermission`); stored lists from before have none.
     #[serde(default)]
     pub acl: Vec<ConnectorAce>,
+    /// `ADObject.WhenChanged` (Unix seconds), stamped by New/Set-ReceiveConnector; 0 while the connector is a default one.
+    #[serde(default)]
+    pub changed: i64,
 }
 
 pub const SIZE_MODES: &[&str] = &["Disabled", "Enabled", "EnabledWithoutValue"];
@@ -423,6 +427,7 @@ impl ReceiveConnector {
             live_credential_enabled: false,
             options: OPTIONS.iter().map(|(n, d)| ((*n).to_owned(), *d)).collect(),
             acl: Vec::new(),
+            changed: 0,
         }
     }
 
@@ -631,9 +636,10 @@ pub fn machine_name(fqdn: &str) -> String {
 }
 
 fn all_ranges() -> Vec<String> {
+    // lab (`Get-ReceiveConnector | fl RemoteIPRanges` of the five default connectors): the IPv6 range first
     vec![
-        "0.0.0.0-255.255.255.255".into(),
         "::-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff".into(),
+        "0.0.0.0-255.255.255.255".into(),
     ]
 }
 
@@ -735,11 +741,22 @@ pub async fn load(store: &Store, fqdn: &str) -> ex_store::Result<Vec<ReceiveConn
     Ok(stored(store).await?.unwrap_or_else(|| defaults(fqdn)))
 }
 
-/// Replaces the connectors (an empty list stays stored: the defaults do not come back).
+/// The connectors, to be changed and given to [`save`].
+pub async fn edit(store: &Store, fqdn: &str) -> ex_store::Result<Loaded<Vec<ReceiveConnector>>> {
+    Ok(Loaded::new(load(store, fqdn).await?, &defaults(fqdn)))
+}
+
+/// Replaces all connectors (a first write; a writer that read them first uses [`save_changes`]).
 pub async fn save(store: &Store, connectors: &[ReceiveConnector]) -> ex_store::Result<()> {
     let json =
         serde_json::to_string(connectors).map_err(|e| ex_store::Error::Invalid(e.to_string()))?;
     store.set_dir_meta(KEY, Some(&json)).await
+}
+
+/// Stores the changes to the connectors (an empty list stays stored: the defaults do not come back).
+pub async fn save_changes(store: &Store, connectors: &Loaded<Vec<ReceiveConnector>>) -> ex_store::Result<()> {
+    let shape = Shape::Objects { id: "name", name: Some("name"), item: &Shape::Record(&[]) };
+    store.save_dir_meta(KEY, connectors, shape, None).await.map(drop)
 }
 
 /// The default connector that serves a listener of ex-smtp: port 25 is the Default Frontend connector, 587 the Client

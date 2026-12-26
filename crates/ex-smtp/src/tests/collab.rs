@@ -133,26 +133,37 @@ async fn groups_refuse_senders_like_exchange() {
         t,
         "5.7.133 RESOLVER.RST.SenderNotAuthenticatedForGroup; authentication required; Delivery restriction check failed because the sender was not authenticated when sending to this group"
     );
-    let t = c.expect("RCPT TO:<friends@example.test>", 550).await;
-    assert!(t.starts_with("5.7.124 RESOLVER.RST.RestrictedToGroupPermission; not authorized to send to the distribution list"), "{t}");
-    // An unauthenticated sender whose address is alice's is on the sender list (Exchange resolves P1 as is),
-    // but "require authentication" still stops it.
-    c.expect("RSET", 250).await;
-    c.expect("MAIL FROM:<alice@example.test>", 250).await;
+    // A sender list judges the P2 sender, which only DATA brings: accepted here as Exchange does (bounced after DATA).
     c.expect("RCPT TO:<friends@example.test>", 250).await;
+    c.expect("QUIT", 221).await;
+    // "Require authentication" does not depend on the message: still refused at RCPT.
+    let mut c = relay(&e).await;
+    c.expect("MAIL FROM:<alice@example.test>", 250).await;
     c.expect("RCPT TO:<board@example.test>", 550).await;
     c.expect("QUIT", 221).await;
+
+    // Unauthenticated: the From address decides, not the envelope sender.
+    for (mail_from, from, delivered) in [("ext@remote.test", "alice@example.test", 1), ("alice@example.test", "ext@remote.test", 1)] {
+        let mut c = relay(&e).await;
+        c.expect(&format!("MAIL FROM:<{mail_from}>"), 250).await;
+        c.expect("RCPT TO:<friends@example.test>", 250).await;
+        c.expect("DATA", 354).await;
+        c.send(&format!("From: {from}\r\nTo: friends@example.test\r\nSubject: p2\r\n\r\nx\r\n.")).await;
+        assert_eq!(c.reply().await.0, 250);
+        c.expect("QUIT", 221).await;
+        assert_eq!(count(&e, "bob@example.test").await, delivered, "{mail_from} / {from}");
+    }
 
     // Authenticated members of the sender list: delivered. Others: accepted at RCPT, bounced after DATA.
     let addr = start(&e, Mode::Submission, Limits::default()).await;
     let mut c = Client::submission_session(addr, "alice@example.test").await;
     let (code, t) = mail(&mut c, "alice@example.test", &["board@example.test", "friends@example.test"], "From: alice@example.test\r\n").await;
     assert_eq!(code, 250, "{t}");
-    assert_eq!(count(&e, "bob@example.test").await, 1, "both groups reach bob: one copy");
+    assert_eq!(count(&e, "bob@example.test").await, 2, "both groups reach bob: one copy");
     let mut c = Client::submission_session(addr, "carol@example.test").await;
     let (code, t) = mail(&mut c, "carol@example.test", &["friends@example.test", "bob@example.test"], "From: carol@example.test\r\n").await;
     assert_eq!(code, 250, "{t}");
-    assert_eq!(count(&e, "bob@example.test").await, 2, "only the direct copy arrived");
+    assert_eq!(count(&e, "bob@example.test").await, 3, "only the direct copy arrived");
     let carols = inbox(&e, "carol@example.test").await;
     assert_eq!(carols.len(), 1, "one NDR");
     let ndr = String::from_utf8(carols[0].clone()).unwrap().replace("=\r\n", "");
@@ -437,4 +448,145 @@ fn delivery_kinds_and_the_report_allowance() {
     assert!(!over_quota(gb + gb / 10, gb, true) && over_quota(gb * 110 / 100 + 1, gb, true));
     let mb100 = 100u64 << 20;
     assert!(!over_quota(mb100 + (50 << 20), mb100, true) && over_quota(mb100 + (50 << 20) + 1, mb100, true));
+}
+
+// ------------------------------------------------------------------------------------------ mailbox delivery restrictions
+
+/// Delivers a message the way the transport's own paths do: envelope sender, `From` and, when `auth` is given, an internal
+/// authenticated submission.
+async fn transport(e: &Env, auth: Option<&str>, sender: &str, from: &str, headers: &str, journal_report: bool) {
+    let mut inb = delivery::Inbound { helo: "t".into(), peer: None, local: None, tls: None, auth_as: auth.map(Into::into), stamps: String::new(), refused: vec![], quarantine: false, dsn: Default::default(), arrived: None, client_proxied: false, store_submit: false, submission_hop: false, system: auth.is_some(), rule_history: vec![], forwarding: Default::default() };
+    inb.forwarding.journal.report = journal_report;
+    inb.forwarding.journal.skip = journal_report;
+    let raw = format!("From: {from}\r\nTo: bob@example.test\r\n{headers}Subject: r\r\nMessage-ID: <r{}@x>\r\n\r\nx\r\n", uuid::Uuid::new_v4());
+    let account = e.state.store.account_by_address(sender).await.unwrap().map(|a| a.id);
+    delivery::deliver(&e.state, &inb, sender, account, &[delivery::Rcpt::new("bob@example.test")], raw.as_bytes()).await.unwrap();
+}
+
+/// How many messages one `transport` call adds to bob's Inbox.
+async fn arrives(e: &Env, auth: Option<&str>, sender: &str, from: &str, headers: &str, journal_report: bool) -> usize {
+    let before = count(e, "bob@example.test").await;
+    transport(e, auth, sender, from, headers, journal_report).await;
+    count(e, "bob@example.test").await - before
+}
+
+async fn restrict(e: &Env, name: &str, value: &str) {
+    let bob = id_of(e, "bob@example.test").await;
+    e.state.store.set_attr(bob, name, value, Source::Local).await.unwrap();
+}
+
+/// Without a restriction nothing is refused, whoever the sender claims to be.
+#[tokio::test]
+async fn an_unrestricted_mailbox_gets_every_kind_of_message() {
+    let e = env().await;
+    let system = "MicrosoftExchange329e71ec88ae4615bbc36ab6ce41109e@example.test";
+    for (auth, sender, from, journal) in [
+        (None, "ext@remote.test", "ext@remote.test", false),
+        (None, "", "MAILER-DAEMON@remote.test", false),
+        (None, "", "", false),
+        (Some(system), "", system, false),
+        (Some(system), "", system, true),
+        (Some("alice@example.test"), "alice@example.test", "alice@example.test", false),
+    ] {
+        assert_eq!(arrives(&e, auth, sender, from, "", journal).await, 1, "{sender} / {from}");
+    }
+}
+
+#[tokio::test]
+async fn a_restricted_mailbox_judges_the_p2_sender() {
+    use ex_store::attrs;
+    let e = env().await;
+    let alice = id_of(&e, "alice@example.test").await;
+    let partner = e.state.store.create_contact("partner@elsewhere.test", "Partner").await.unwrap().id;
+    let listed = e.state.store.create_contact("member@elsewhere.test", "Member").await.unwrap().id;
+    let mail_user = e.state.store.create_contact_kind("mu@elsewhere.test", "Mu", true).await.unwrap().id;
+    let team = group(&e, "team", None).await;
+    let inner = group(&e, "inner", None).await;
+    member(&e, team, Member::Group(inner)).await;
+    member(&e, inner, Member::Contact(listed)).await;
+    member(&e, inner, Member::Contact(mail_user)).await;
+    restrict(&e, attrs::ACCEPT_SENDERS, &format!("account:{alice} contact:{partner} group:{team}")).await;
+
+    let system = "MicrosoftExchange329e71ec88ae4615bbc36ab6ce41109e@example.test";
+    // Allowed, authenticated or not, found by the From (or Sender) header: an alias of a mailbox, a contact, contacts and
+    // mail users inside nested listed groups.
+    for from in ["alice@example.test", "ally@example.test", "partner@elsewhere.test", "member@elsewhere.test", "mu@elsewhere.test"] {
+        assert_eq!(arrives(&e, None, "bounce@remote.test", from, "", false).await, 1, "{from}");
+    }
+    assert_eq!(arrives(&e, None, "x@remote.test", "x@remote.test", "Sender: partner@elsewhere.test\r\n", false).await, 1);
+    // Refused: the envelope sender alone does not count.
+    assert_eq!(arrives(&e, None, "alice@example.test", "ext@remote.test", "", false).await, 0);
+    assert_eq!(arrives(&e, None, "partner@elsewhere.test", "partner@elsewhere.test", "Sender: ext@remote.test\r\n", false).await, 0);
+    // A report with the null reverse path from outside is refused, and nothing is sent about it.
+    let queued = queued_rcpts(&e);
+    assert_eq!(arrives(&e, None, "", "MAILER-DAEMON@remote.test", "", false).await, 0);
+    assert_eq!(queued_rcpts(&e), queued);
+    // An out-of-office reply (null path) of an allowed mailbox.
+    assert_eq!(arrives(&e, Some("alice@example.test"), "", "alice@example.test", "Auto-Submitted: auto-replied\r\n", false).await, 1);
+    // The transport's own reports, journal reports and an authenticated postmaster are exempt; an unauthenticated one is not.
+    assert_eq!(arrives(&e, Some(system), "", system, "", false).await, 1);
+    assert_eq!(arrives(&e, Some(system), "", "journal@remote.test", "", true).await, 1);
+    assert_eq!(arrives(&e, Some("alice@example.test"), "", "postmaster@example.test", "", false).await, 1);
+    assert_eq!(arrives(&e, None, "", "postmaster@example.test", "", false).await, 0);
+    assert_eq!(arrives(&e, None, "", system, "", false).await, 0);
+
+    // Require authentication and a reject list: the reject entry wins over the accept list.
+    restrict(&e, attrs::REJECT_SENDERS, &format!("contact:{partner}")).await;
+    assert_eq!(arrives(&e, None, "p@remote.test", "partner@elsewhere.test", "", false).await, 0);
+    restrict(&e, attrs::REQUIRE_SENDER_AUTH, "true").await;
+    assert_eq!(arrives(&e, None, "a@remote.test", "alice@example.test", "", false).await, 0);
+    assert_eq!(arrives(&e, Some("alice@example.test"), "alice@example.test", "alice@example.test", "", false).await, 1);
+}
+
+/// A mailbox forwarding to a restricted one: the message keeps its sender, which the target judges.
+#[tokio::test]
+async fn forwarding_to_a_restricted_mailbox_keeps_the_sender() {
+    use ex_store::attrs;
+    let e = env().await;
+    let (alice, bob) = (id_of(&e, "alice@example.test").await, id_of(&e, "bob@example.test").await);
+    let carol = user(&e, "carol@example.test").await;
+    restrict(&e, attrs::ACCEPT_SENDERS, &format!("account:{alice}")).await;
+    e.state.store.set_attr(carol, "forwarding_address", &format!("account:{bob}"), Source::Local).await.unwrap();
+    for (from, got) in [("alice@example.test", 1), ("ext@remote.test", 0)] {
+        let before = count(&e, "bob@example.test").await;
+        deliver_from(&e, from, "carol@example.test", "").await;
+        assert_eq!(count(&e, "bob@example.test").await - before, got, "{from}");
+    }
+}
+
+/// A post to a public folder over its limits is not delivered; the sender gets the NDR of the store's error
+/// (StorageExceptionHandler, MailboxTransportExceptionMapping: 5.2.2 QuotaExceededException, 5.2.0
+/// MessageSubmissionExceededException).
+#[tokio::test]
+async fn delivery_over_a_public_folder_limit_bounces() {
+    let e = env().await;
+    let store = &e.state.store;
+    let root = store.public_root().await.unwrap();
+    let f = store.create_public_folder(root.id, "Internal", "IPF.Note").await.unwrap();
+    store.add_public_folder_address(f.id, "internal@example.test").await.unwrap();
+    store.set_folder_ace(f.id, Trustee::Default, folder_rights::CREATE).await.unwrap();
+    let public = store.public_account().await.unwrap().id;
+    store.append_message(public, f.id, b"Subject: old\r\n\r\nx\r\n", ex_store::Flags::default(), &[], None).await.unwrap();
+    store.set_pf_limits(f.id, &[(ex_store::pflimits::PROHIBIT_POST, 0)], &[]).await.unwrap();
+    let addr = start(&e, Mode::Submission, Limits::default()).await;
+
+    let mut c = Client::submission_session(addr, "alice@example.test").await;
+    let (code, t) = mail(&mut c, "alice@example.test", &["internal@example.test"], "From: alice@example.test\r\n").await;
+    assert_eq!(code, 250, "{t}");
+    let ndr = String::from_utf8(inbox(&e, "alice@example.test").await.pop().unwrap()).unwrap();
+    assert!(ndr.contains("Status: 5.2.2") && ndr.contains("QuotaExceededException"), "{ndr}");
+
+    store.set_pf_limits(f.id, &[(ex_store::pflimits::MAX_ITEM, 0)], &[ex_store::pflimits::PROHIBIT_POST]).await.unwrap();
+    // Over MaxItemSize by more than the 1 MB that is let through.
+    let mut c = Client::submission_session(addr, "alice@example.test").await;
+    c.expect("MAIL FROM:<alice@example.test>", 250).await;
+    c.expect("RCPT TO:<internal@example.test>", 250).await;
+    c.expect("DATA", 354).await;
+    let body = format!("{}\r\n", "0123456789".repeat(7)).repeat(16_000);
+    c.raw(format!("From: alice@example.test\r\nSubject: s\r\n\r\n{body}.\r\n").as_bytes()).await;
+    let (code, t) = c.reply().await;
+    assert_eq!(code, 250, "{t:?}");
+    let ndr = String::from_utf8(inbox(&e, "alice@example.test").await.pop().unwrap()).unwrap();
+    assert!(ndr.contains("Status: 5.2.0") && ndr.contains("MessageSubmissionExceededException"), "{ndr}");
+    assert_eq!(store.items(public, f.id).await.unwrap().len(), 1, "neither message was delivered");
 }

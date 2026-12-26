@@ -73,6 +73,8 @@ mod verb_quota_tests;
 #[cfg(test)]
 mod multimailbox_tests;
 #[cfg(test)]
+mod archive_tests;
+#[cfg(test)]
 mod rules_tests;
 #[cfg(test)]
 mod junk_rule_tests;
@@ -90,6 +92,8 @@ pub async fn handle(state: AppState, req: Request) -> Response {
 mod table_tests;
 #[cfg(test)]
 mod meeting_tests;
+#[cfg(test)]
+mod moderation_tests;
 #[cfg(test)]
 mod pim_names_tests;
 #[cfg(test)]

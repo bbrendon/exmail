@@ -262,8 +262,8 @@ impl ExtUri {
         match &self.key {
             Key::Tag(t) if *t >= 0x8000 => Err(EwsError::new("ErrorNoPropertyTagForCustomProperties")),
             Key::Tag(_) => Ok(()),
-            _ => match self.named_key().as_ref().and_then(ex_mapi::named::definition) {
-                Some(def) if def.ptype != self.mapi_type => Err(self.error_with_path("ErrorInvalidExtendedProperty")),
+            _ => match self.named_key().as_ref().and_then(known_type) {
+                Some(ptype) if ptype != self.mapi_type => Err(self.error_with_path("ErrorInvalidExtendedProperty")),
                 _ => Ok(()),
             },
         }
@@ -295,6 +295,18 @@ impl ExtUri {
             Key::Id(i) => format!("ext:named:{}:{}", self.set.map(|g| g.to_string()).unwrap_or_default(), i),
             Key::Name(n) => format!("ext:named:{}:{}", self.set.map(|g| g.to_string()).unwrap_or_default(), n),
         }
+    }
+}
+
+/// The type of a well-known named property. Exchange checks against its own schema, which differs from MS-OXPROPS (the
+/// table behind `ex_mapi::named`) for these three: OWA deletes `SharingInstanceGuid` as `CLSID` in every draft update.
+fn known_type(key: &NamedPropKey) -> Option<u16> {
+    const SHARING: Uuid = Uuid::from_u128(0x0006204000000000C000000000000046);
+    const UNIFIED_MESSAGING: Uuid = Uuid::from_u128(0x4442858EA9E34E80B900317A210CC15B);
+    match key {
+        NamedPropKey::Lid { guid, lid: 0x8A01 | 0x8A1C } if *guid == SHARING => Some(pt::CLSID),
+        NamedPropKey::Name { guid, name } if *guid == UNIFIED_MESSAGING && name == "UMAudioNotes" => Some(pt::MV | pt::UNICODE),
+        _ => ex_mapi::named::definition(key).map(|d| d.ptype),
     }
 }
 
@@ -529,8 +541,25 @@ pub async fn apply_folder(ctx: &Ctx, folder_id: i64, changes: &[Change]) -> R<()
     if changes.is_empty() {
         return Ok(());
     }
-    let (set, del) = blobs_of(ctx, changes).await?;
-    ctx.store().set_folder_overlay(ctx.aid(), folder_id, &set, &del).await?;
+    let (mut set, mut del) = blobs_of(ctx, changes).await?;
+    // A public folder's limits are not a client's to write. The other
+    // properties are saved; the save then fails as partially successful (ServiceCommandBase.ValidateFolderSaveResult).
+    let refused = ctx.store().client_refused_folder_props(ctx.aid()).await?;
+    let denied = set.iter().map(|p| (p.tag >> 16) as u16).chain(del.iter().copied()).find(|id| refused.contains(id));
+    set.retain(|p| !refused.contains(&((p.tag >> 16) as u16)));
+    del.retain(|id| !refused.contains(id));
+    if !set.is_empty() || !del.is_empty() {
+        ctx.store().set_folder_overlay(ctx.aid(), folder_id, &set, &del).await?;
+    }
+    if let Some(id) = denied {
+        let mut e = EwsError::msg("ErrorFolderSavePropertyError", "The folder save operation failed due to invalid property values.");
+        let tag = format!("0x{id:04x}");
+        let ptype = if id == 0x66C5 { "Boolean" } else { "Integer" };
+        let mut o = crate::xml::Out::new();
+        o.empty("t:ExtendedFieldURI", &[("PropertyTag", tag.as_str()), ("PropertyType", ptype)]);
+        e.message_xml = Some(o.finish());
+        return Err(e);
+    }
     Ok(())
 }
 

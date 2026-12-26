@@ -68,16 +68,28 @@ pub async fn get(state: &AppState, uri: &axum::http::Uri) -> Response {
     // Anti-farming (on by default on-prem): unknown users get the same answer as real ones. (The lab picks "the
     // next user in the sorted list" for an unknown address and may redirect like that user: it depends on the
     // directory's own ordering, which is not reproduced.) Every user lives on this one server anyway.
-    let urls = Urls::new(state);
+    let urls = Urls::new(state).await;
     if protocol.eq_ignore_ascii_case("Substratesearchservice") {
         return error(StatusCode::NOT_FOUND, "NotAvailable", "Substratesearchservice is not available on OnPrem deployments.");
     }
-    let url = match parse_protocol(protocol) {
-        0 => urls.rest(),
-        1 => urls.activesync(),
-        2 => urls.ews(),
+    let value = parse_protocol(protocol);
+    // AutoDiscoverV2.GetResourceUrlResponse.
+    let host = match value {
+        1 => urls.v2_host("activesync"),
+        0 | 2 | 3 => urls.v2_host("ews"),
+        _ => Some(urls.host.clone()),
+    };
+    let Some(host) = host else {
+        return error(StatusCode::INTERNAL_SERVER_ERROR, "InternalServerError", "No ExternalUrl set for autodiscover");
+    };
+    let url = match value {
+        // ResourceUrlBuilder: no suffix for a Microsoft Graph host
+        0 if host.starts_with("graph") => format!("https://{host}"),
+        0 => format!("https://{host}/api"),
+        1 => format!("https://{host}/Microsoft-Server-ActiveSync"),
+        2 => format!("https://{host}/EWS/Exchange.asmx"),
         5 => urls.autodiscover(),
-        _ => format!("https://{}", urls.host),
+        _ => format!("https://{host}"),
     };
     let body = serde_json::json!({ "Protocol": protocol, "Url": url });
     (StatusCode::OK, [(header::CONTENT_TYPE, "application/json; charset=utf-8")], js_escape(&body.to_string())).into_response()

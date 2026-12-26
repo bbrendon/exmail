@@ -17,10 +17,18 @@ pub static MAILBOX_RIGHTS: EnumDef = EnumDef {
         "ChangeOwner",
     ],
 };
+pub static STORE_MAILBOX_STATE: EnumDef = EnumDef {
+    ty: "Microsoft.Exchange.Management.StoreTasks.MailboxStateParameter",
+    names: &["Disabled", "SoftDeleted"],
+};
 pub static RECIPIENT_ACCESS_RIGHT: EnumDef = EnumDef {
     ty: "Microsoft.Exchange.Data.RecipientAccessRight",
     names: &["SendAs"],
 };
+pub static TRACKING_DETAIL_LEVEL: EnumDef = EnumDef { ty: "Microsoft.Exchange.InfoWorker.Common.MessageTracking.MessageTrackingDetailLevel", names: &["Basic", "Verbose"] };
+pub static TRACKING_REPORT_TEMPLATE: EnumDef = EnumDef { ty: "Microsoft.Exchange.InfoWorker.Common.MessageTracking.ReportTemplate", names: &["Summary", "RecipientPath"] };
+pub static TRACKING_STATUS: EnumDef = EnumDef { ty: "Microsoft.Exchange.Management.Tracking._DeliveryStatus", names: &["Unsuccessful", "Pending", "Delivered", "Transferred", "Read"] };
+
 pub static INHERITANCE: EnumDef = EnumDef {
     ty: "System.DirectoryServices.ActiveDirectorySecurityInheritance",
     names: &["None", "All", "Descendents", "SelfAndChildren", "Children"],
@@ -42,16 +50,20 @@ pub static MEMBER_UPDATE: EnumDef = EnumDef {
     names: &["Closed", "Open", "ApprovalRequired"],
 };
 pub static MAILBOX_TYPE: EnumDef = EnumDef {
-    ty: "Microsoft.Exchange.Data.Directory.Recipient.ConvertibleMailboxSubType",
-    names: &["Regular", "Room", "Equipment", "Shared"],
+    ty: "Microsoft.Exchange.Management.RecipientTasks.ConvertibleMailboxSubType",
+    names: &["Regular", "Shared", "Room", "Equipment"],
 };
 pub static EXTERNAL_OOF_OPTIONS: EnumDef = EnumDef {
     ty: "Microsoft.Exchange.Data.Directory.Recipient.ExternalOofOptions",
     names: &["InternalOnly", "External"],
 };
+pub static ACCEPTED_DOMAIN_TYPE: EnumDef = EnumDef {
+    ty: "Microsoft.Exchange.Data.Directory.SystemConfiguration.AcceptedDomainType",
+    names: &["Authoritative", "ExternalRelay", "InternalRelay"],
+};
 pub static ALLOWED_OOF_TYPE: EnumDef = EnumDef {
     ty: "Microsoft.Exchange.Data.Directory.SystemConfiguration.AllowedOOFType",
-    names: &["External", "InternalLegacy", "ExternalLegacy", "None"],
+    names: &["External", "ExternalLegacy", "None", "InternalLegacy"],
 };
 pub static REMOTE_CONTENT_TYPE: EnumDef = EnumDef {
     ty: "Microsoft.Exchange.Data.Directory.SystemConfiguration.ContentType",
@@ -234,14 +246,7 @@ pub static MESSAGE_RATE_SOURCE: EnumDef = EnumDef {
 pub static SERVER_ROLE: EnumDef = EnumDef {
     ty: "Microsoft.Exchange.Data.Directory.SystemConfiguration.ServerRole",
     names: &[
-        "None",
-        "Mailbox",
-        "ClientAccess",
-        "UnifiedMessaging",
-        "HubTransport",
-        "Edge",
-        "FrontendTransport",
-        "All",
+        "None", "Cafe", "Mailbox", "ClientAccess", "EopBackground", "UnifiedMessaging", "HubTransport", "Edge", "Monitoring", "CentralAdmin", "CentralAdminDatabase", "DomainController", "MDB", "ProvisionedServer", "LanguagePacks", "FrontendTransport", "All", "CafeArray", "FfoWebService", "OSP", "OfficeDns", "ManagementFrontEnd", "ManagementBackEnd", "SCOM", "CentralAdminFrontEnd", "NAT", "DHCP", "CM", "TF", "CY", "TC", "OC", "PAVC",
     ],
 };
 pub static SEND_USAGE: EnumDef = EnumDef {
@@ -284,9 +289,18 @@ pub static AUTH_METHOD: EnumDef = EnumDef {
         "NegoEx", "OAuth", "Adfs", "Kerberos", "Negotiate", "LiveIdNegotiate", "Misconfigured",
     ],
 };
+pub static CLIENT_CERT_AUTH: EnumDef = EnumDef {
+    ty: "Microsoft.Exchange.Data.Directory.SystemConfiguration.ClientCertAuthTypes",
+    names: &["Ignore", "Accepted", "Required"],
+};
 pub static SORT_ORDER: EnumDef = EnumDef {
     ty: "Microsoft.Exchange.Data.SortOrder",
     names: &["Ascending", "Descending"],
+};
+
+pub static EWS_ACCESS_POLICY: EnumDef = EnumDef {
+    ty: "Microsoft.Exchange.Data.Directory.EwsApplicationAccessPolicy",
+    names: &crate::casmailbox::EwsAccessPolicy::NAMES,
 };
 
 pub const CUSTOM: [&str; 15] = [
@@ -354,7 +368,7 @@ fn customs() -> Vec<Param> {
     v
 }
 
-const PERSON: [&str; 16] = [
+const PERSON: [&str; 17] = [
     "FirstName",
     "LastName",
     "Initials",
@@ -366,6 +380,7 @@ const PERSON: [&str; 16] = [
     "MobilePhone",
     "Fax",
     "HomePhone",
+    "WebPage",
     "City",
     "StateOrProvince",
     "CountryOrRegion",
@@ -420,6 +435,8 @@ fn build() -> HashMap<&'static str, &'static Spec> {
                 .mandatory(&["Regular"]),
             p("Office", Kind::Str),
             p("Phone", Kind::Str),
+            p("OrganizationalUnit", Kind::Str),
+            p("ResetPasswordOnNextLogon", Kind::Bool).sets(&["Regular"]),
             p("Shared", Kind::Switch)
                 .sets(&["Shared"])
                 .mandatory(&["Shared"]),
@@ -431,8 +448,12 @@ fn build() -> HashMap<&'static str, &'static Spec> {
                 .sets(&["PublicFolder"])
                 .mandatory(&["PublicFolder"]),
             p("ResourceCapacity", Kind::Int).sets(&["Room", "Equipment"]),
+            p("Database", Kind::Str),
+            p("Archive", Kind::Switch),
+            p("ArchiveDatabase", Kind::Str),
         ];
         v.extend(strs(&[]));
+        v.push(p("ActiveSyncMailboxPolicy", Kind::Str));
         add(
             "New-Mailbox",
             v,
@@ -444,12 +465,21 @@ fn build() -> HashMap<&'static str, &'static Spec> {
         let mut v = vec![
             p("Identity", Kind::Str).req(),
             p("Name", Kind::Str),
+            p("PublicFolder", Kind::Switch),
+            p("AddressBookPolicy", Kind::Str),
             p("Alias", Kind::Str),
             p("DisplayName", Kind::Str),
             p("PrimarySmtpAddress", Kind::Str),
             p("WindowsEmailAddress", Kind::Str),
             p("EmailAddresses", Kind::Multi),
             p("HiddenFromAddressListsEnabled", Kind::Bool),
+            p("RequireSenderAuthenticationEnabled", Kind::Bool),
+            p("AcceptMessagesOnlyFrom", Kind::Multi),
+            p("AcceptMessagesOnlyFromDLMembers", Kind::Multi),
+            p("AcceptMessagesOnlyFromSendersOrMembers", Kind::Multi),
+            p("RejectMessagesFrom", Kind::Multi),
+            p("RejectMessagesFromDLMembers", Kind::Multi),
+            p("RejectMessagesFromSendersOrMembers", Kind::Multi),
             p("GrantSendOnBehalfTo", Kind::Multi),
             p("MessageCopyForSentAsEnabled", Kind::Bool),
             p("MessageCopyForSendOnBehalfEnabled", Kind::Bool),
@@ -457,6 +487,10 @@ fn build() -> HashMap<&'static str, &'static Spec> {
             p("ForwardingSmtpAddress", Kind::Str),
             p("DeliverToMailboxAndForward", Kind::Bool),
             p("ExternalOofOptions", Kind::Enum(&EXTERNAL_OOF_OPTIONS)),
+            p("ModerationEnabled", Kind::Bool),
+            p("ModeratedBy", Kind::Multi),
+            p("BypassModerationFromSendersOrMembers", Kind::Multi),
+            p("SendModerationNotifications", Kind::Enum(&super::moderation::NOTIFICATION_FLAGS)),
             p("ResourceCapacity", Kind::Int),
             p("ResourceCustom", Kind::Multi),
             p("Type", Kind::Enum(&MAILBOX_TYPE)),
@@ -474,8 +508,23 @@ fn build() -> HashMap<&'static str, &'static Spec> {
             p("RetainDeletedItemsFor", Kind::Str),
             p("SingleItemRecoveryEnabled", Kind::Bool),
             p("LitigationHoldEnabled", Kind::Bool),
+            p("LitigationHoldDuration", Kind::Str),
+            p("LitigationHoldDate", Kind::Str),
+            p("LitigationHoldOwner", Kind::Str),
+            p("RetentionComment", Kind::Str),
+            p("RetentionUrl", Kind::Str),
             p("RetentionPolicy", Kind::Str),
+            p("ArchiveName", Kind::Multi),
+            p("ArchiveQuota", Kind::Str),
+            p("ArchiveWarningQuota", Kind::Str),
         ];
+        v.push(p("MaxSendSize", Kind::Str));
+        v.push(p("MaxReceiveSize", Kind::Str));
+        v.push(p("RecipientLimits", Kind::Unlimited));
+        v.push(p("MailTip", Kind::Str));
+        v.push(p("MailTipTranslations", Kind::Multi));
+        v.push(p("OldPassword", Kind::Str));
+        v.push(p("NewPassword", Kind::Str));
         v.extend(customs());
         add("Set-Mailbox", v, &[], &["Identity"]);
     }
@@ -492,6 +541,7 @@ fn build() -> HashMap<&'static str, &'static Spec> {
         "Get-MailboxStatistics",
         vec![
             p("Identity", Kind::Str),
+            p("StoreMailboxIdentity", Kind::Str),
             p("Filter", Kind::Str),
             p("Database", Kind::Str),
             p("Server", Kind::Str),
@@ -516,7 +566,16 @@ fn build() -> HashMap<&'static str, &'static Spec> {
             p("Identity", Kind::Str),
             p("Status", Kind::Switch),
             p("Server", Kind::Str),
+            p("IncludePreExchange2013", Kind::Switch),
         ],
+        &[],
+        &["Identity"],
+    );
+    add("Get-MailboxServer", vec![p("Identity", Kind::Str)], &[], &["Identity"]);
+    add("Get-ClientAccessService", vec![p("Identity", Kind::Str)], &[], &["Identity"]);
+    add(
+        "Get-MailboxDatabaseCopyStatus",
+        vec![p("Identity", Kind::Str), p("Server", Kind::Str), p("Active", Kind::Switch)],
         &[],
         &["Identity"],
     );
@@ -531,15 +590,69 @@ fn build() -> HashMap<&'static str, &'static Spec> {
             p("RecoverableItemsWarningQuota", Kind::Str),
             p("DeletedItemRetention", Kind::Str),
             p("MailboxRetention", Kind::Str),
+            p("JournalRecipient", Kind::Str),
+        ],
+        &[],
+        &["Identity"],
+    );
+    add(
+        "Enable-Mailbox",
+        vec![
+            p("Identity", Kind::Str).req(),
+            p("Archive", Kind::Switch),
+            p("ArchiveName", Kind::Multi),
+            p("ArchiveDatabase", Kind::Str),
+            p("ArchiveGuid", Kind::Str),
+        ],
+        &[],
+        &["Identity"],
+    );
+    add(
+        "Disable-Mailbox",
+        vec![
+            p("Identity", Kind::Str).req(),
+            p("Archive", Kind::Switch),
+            p("IgnoreLegalHold", Kind::Switch),
         ],
         &[],
         &["Identity"],
     );
     add(
         "Remove-Mailbox",
-        vec![p("Identity", Kind::Str).req(), p("Force", Kind::Switch)],
-        &[],
+        vec![
+            p("Identity", Kind::Str).sets(&["Identity"]).mandatory(&["Identity"]),
+            p("Permanent", Kind::Bool).sets(&["Identity"]),
+            p("Force", Kind::Switch).sets(&["Identity"]),
+            p("PublicFolder", Kind::Switch).sets(&["Identity"]),
+            p("IgnoreLegalHold", Kind::Switch),
+            p("Database", Kind::Str).sets(&["StoreMailboxIdentity"]).mandatory(&["StoreMailboxIdentity"]),
+            p("StoreMailboxIdentity", Kind::Str).sets(&["StoreMailboxIdentity"]).mandatory(&["StoreMailboxIdentity"]),
+        ],
+        &["Identity", "StoreMailboxIdentity"],
         &["Identity"],
+    );
+    add(
+        "Connect-Mailbox",
+        vec![
+            p("Identity", Kind::Str).req(),
+            p("Database", Kind::Str).req(),
+            p("User", Kind::Str),
+            p("Alias", Kind::Str),
+            p("Shared", Kind::Switch).sets(&["Shared"]).mandatory(&["Shared"]),
+            p("Room", Kind::Switch).sets(&["Room"]).mandatory(&["Room"]),
+            p("Equipment", Kind::Switch).sets(&["Equipment"]).mandatory(&["Equipment"]),
+            p("Archive", Kind::Switch).sets(&["User"]),
+            p("AllowLegacyDNMismatch", Kind::Switch).sets(&["User"]),
+            p("Force", Kind::Switch),
+        ],
+        &["User", "Shared", "Room", "Equipment"],
+        &["Identity", "Database"],
+    );
+    add(
+        "Remove-StoreMailbox",
+        vec![p("Database", Kind::Str).req(), p("Identity", Kind::Str).req(), p("MailboxState", Kind::Enum(&STORE_MAILBOX_STATE)).req()],
+        &[],
+        &[],
     );
     add(
         "Get-User",
@@ -578,6 +691,7 @@ fn build() -> HashMap<&'static str, &'static Spec> {
         "Get-Recipient",
         getter(vec![
             p("RecipientPreviewFilter", Kind::Str),
+            p("Properties", Kind::List),
             p("RecipientType", Kind::EnumList(&RECIPIENT_TYPE)),
             p(
                 "RecipientTypeDetails",
@@ -593,6 +707,7 @@ fn build() -> HashMap<&'static str, &'static Spec> {
         let mut v = vec![
             p("Name", Kind::Str).req(),
             p("ExternalEmailAddress", Kind::Str).req(),
+            p("OrganizationalUnit", Kind::Str),
             p("Alias", Kind::Str),
             p("DisplayName", Kind::Str),
             p("FirstName", Kind::Str),
@@ -602,6 +717,10 @@ fn build() -> HashMap<&'static str, &'static Spec> {
         let _ = g;
         if n == "New-MailContact" {
             v.push(p("PrimarySmtpAddress", Kind::Str));
+        } else {
+            v.push(p("UserPrincipalName", Kind::Str));
+            v.push(p("Password", Kind::Str).req());
+            v.push(p("ResetPasswordOnNextLogon", Kind::Bool));
         }
         add(n, v, &[], &[]);
     }
@@ -612,11 +731,15 @@ fn build() -> HashMap<&'static str, &'static Spec> {
             p("Alias", Kind::Str),
             p("DisplayName", Kind::Str),
             p("ExternalEmailAddress", Kind::Str),
+            p("EmailAddresses", Kind::Multi),
             p("HiddenFromAddressListsEnabled", Kind::Bool),
         ];
+        v.push(p("MailTip", Kind::Str));
+        v.push(p("MailTipTranslations", Kind::Multi));
         v.extend(customs());
         add(n, v, &[], &["Identity"]);
     }
+    add("Get-Contact", getter(vec![]), &[], &["Identity"]);
     for n in ["Get-MailContact", "Get-MailUser"] {
         add(n, getter(vec![]), &[], &["Identity"]);
     }
@@ -632,6 +755,7 @@ fn build() -> HashMap<&'static str, &'static Spec> {
             p("Alias", Kind::Str),
             p("DisplayName", Kind::Str),
             p("PrimarySmtpAddress", Kind::Str),
+            p("OrganizationalUnit", Kind::Str),
             p("Type", Kind::Enum(&GROUP_TYPE)),
             p("ManagedBy", Kind::List),
             p("Members", Kind::List),
@@ -639,8 +763,13 @@ fn build() -> HashMap<&'static str, &'static Spec> {
             p("MemberJoinRestriction", Kind::Enum(&MEMBER_UPDATE)),
             p("MemberDepartRestriction", Kind::Enum(&MEMBER_UPDATE)),
             p("RequireSenderAuthenticationEnabled", Kind::Bool),
+            p("ModerationEnabled", Kind::Bool),
+            p("ModeratedBy", Kind::Multi),
+            p("SendModerationNotifications", Kind::Enum(&super::moderation::NOTIFICATION_FLAGS)),
             p("Notes", Kind::Str),
             p("CopyOwnerToMember", Kind::Switch),
+            // Group naming policy; exmail has none, the switch changes nothing.
+            p("IgnoreNamingPolicy", Kind::Switch),
         ],
         &[],
         &[],
@@ -669,9 +798,16 @@ fn build() -> HashMap<&'static str, &'static Spec> {
             p("RejectMessagesFrom", Kind::Multi),
             p("RejectMessagesFromDLMembers", Kind::Multi),
             p("RejectMessagesFromSendersOrMembers", Kind::Multi),
+            p("ModerationEnabled", Kind::Bool),
+            p("ModeratedBy", Kind::Multi),
+            p("BypassModerationFromSendersOrMembers", Kind::Multi),
+            p("SendModerationNotifications", Kind::Enum(&super::moderation::NOTIFICATION_FLAGS)),
             p("RoomList", Kind::Switch),
             p("BypassSecurityGroupManagerCheck", Kind::Switch),
+            p("IgnoreNamingPolicy", Kind::Switch),
         ];
+        v.push(p("MailTip", Kind::Str));
+        v.push(p("MailTipTranslations", Kind::Multi));
         v.extend(customs());
         add("Set-DistributionGroup", v, &[], &["Identity"]);
     }
@@ -684,6 +820,31 @@ fn build() -> HashMap<&'static str, &'static Spec> {
             ),
             p("ManagedBy", Kind::Str),
         ]),
+        &[],
+        &["Identity"],
+    );
+    add("Get-Group", getter(vec![]), &[], &["Identity"]);
+    add(
+        "Set-Group",
+        vec![
+            p("Identity", Kind::Str).req(),
+            p("Name", Kind::Str),
+            p("DisplayName", Kind::Str),
+            p("Notes", Kind::Str),
+            p("ManagedBy", Kind::Multi),
+            p("Universal", Kind::Switch),
+            p("BypassSecurityGroupManagerCheck", Kind::Switch),
+        ],
+        &[],
+        &["Identity"],
+    );
+    add(
+        "Update-DistributionGroupMember",
+        vec![
+            p("Identity", Kind::Str).req(),
+            p("Members", Kind::Multi),
+            p("BypassSecurityGroupManagerCheck", Kind::Switch),
+        ],
         &[],
         &["Identity"],
     );
@@ -704,7 +865,7 @@ fn build() -> HashMap<&'static str, &'static Spec> {
             n,
             vec![
                 p("Identity", Kind::Str).req(),
-                p("Member", Kind::Str).req(),
+                p("Member", Kind::Str),
                 p("BypassSecurityGroupManagerCheck", Kind::Switch),
             ],
             &[],
@@ -737,6 +898,11 @@ fn build() -> HashMap<&'static str, &'static Spec> {
             p("ConditionalDepartment", Kind::List).sets(&["Precanned"]),
             p("ConditionalCompany", Kind::List).sets(&["Precanned"]),
             p("ConditionalStateOrProvince", Kind::List).sets(&["Precanned"]),
+            p("OrganizationalUnit", Kind::Str),
+            p("RecipientContainer", Kind::Str),
+            p("ModerationEnabled", Kind::Bool),
+            p("ModeratedBy", Kind::Multi),
+            p("SendModerationNotifications", Kind::Enum(&super::moderation::NOTIFICATION_FLAGS)),
         ];
         v.extend(
             CONDITIONAL
@@ -757,12 +923,12 @@ fn build() -> HashMap<&'static str, &'static Spec> {
             p("PrimarySmtpAddress", Kind::Str),
             p("WindowsEmailAddress", Kind::Str),
             p("EmailAddresses", Kind::Multi),
-            p("ManagedBy", Kind::Multi),
-            p("RecipientFilter", Kind::Str).sets(&["Custom"]),
-            p("IncludedRecipients", Kind::EnumList(&WELL_KNOWN)).sets(&["Precanned"]),
-            p("ConditionalDepartment", Kind::List).sets(&["Precanned"]),
-            p("ConditionalCompany", Kind::List).sets(&["Precanned"]),
-            p("ConditionalStateOrProvince", Kind::List).sets(&["Precanned"]),
+            p("ManagedBy", Kind::Str),
+            p("RecipientFilter", Kind::Str),
+            p("IncludedRecipients", Kind::EnumList(&WELL_KNOWN)),
+            p("ConditionalDepartment", Kind::List),
+            p("ConditionalCompany", Kind::List),
+            p("ConditionalStateOrProvince", Kind::List),
             p("RequireSenderAuthenticationEnabled", Kind::Bool),
             p("ReportToOriginatorEnabled", Kind::Bool),
             p("ReportToManagerEnabled", Kind::Bool),
@@ -776,19 +942,18 @@ fn build() -> HashMap<&'static str, &'static Spec> {
             p("RejectMessagesFromDLMembers", Kind::Multi),
             p("RejectMessagesFromSendersOrMembers", Kind::Multi),
             p("Notes", Kind::Str),
+            p("ModerationEnabled", Kind::Bool),
+            p("ModeratedBy", Kind::Multi),
+            p("BypassModerationFromSendersOrMembers", Kind::Multi),
+            p("SendModerationNotifications", Kind::Enum(&super::moderation::NOTIFICATION_FLAGS)),
+            p("EmailAddressPolicyEnabled", Kind::Bool),
+            p("RecipientContainer", Kind::Str),
+            p("MailTip", Kind::Str),
+            p("MailTipTranslations", Kind::Multi),
         ];
-        v.extend(
-            CONDITIONAL
-                .iter()
-                .map(|n| p(n, Kind::List).sets(&["Precanned"])),
-        );
+        v.extend(CONDITIONAL.iter().map(|n| p(n, Kind::List)));
         v.extend(customs());
-        add(
-            "Set-DynamicDistributionGroup",
-            v,
-            &["Precanned", "Custom"],
-            &["Identity"],
-        );
+        add("Set-DynamicDistributionGroup", v, &[], &["Identity"]);
         add(
             "Get-DynamicDistributionGroup",
             getter(vec![
@@ -890,6 +1055,46 @@ fn build() -> HashMap<&'static str, &'static Spec> {
         &["Identity"],
     );
 
+    // ---- mailbox folders
+    add(
+        "Get-MailboxFolder",
+        vec![
+            p("Identity", Kind::Str),
+            p("Recurse", Kind::Switch).sets(&["Recurse"]).mandatory(&["Recurse"]),
+            p("GetChildren", Kind::Switch).sets(&["GetChildren"]).mandatory(&["GetChildren"]),
+            p("MailFolderOnly", Kind::Switch).sets(&["Recurse", "GetChildren"]),
+            p("ResultSize", Kind::Unlimited).sets(&["Recurse", "GetChildren"]),
+        ],
+        &["Identity", "Recurse", "GetChildren"],
+        &["Identity"],
+    );
+    add(
+        "New-MailboxFolder",
+        vec![p("Name", Kind::Str).req(), p("Parent", Kind::Str).req()],
+        &[],
+        &["Name"],
+    );
+
+    // ---- a draft of the caller's own mailbox
+    add(
+        "New-MailMessage",
+        vec![
+            p("Body", Kind::Str),
+            p("Subject", Kind::Str),
+            p("BodyFormat", Kind::Enum(&super::mailmessage::BODY_FORMAT)),
+        ],
+        &[],
+        &["Body"],
+    );
+
+    // ---- master category list
+    add(
+        "Get-MessageCategory",
+        vec![p("Identity", Kind::Str), p("Mailbox", Kind::Str)],
+        &[],
+        &["Identity"],
+    );
+
     // ---- folder permissions
     for n in ["Add-MailboxFolderPermission", "Set-MailboxFolderPermission"] {
         add(
@@ -945,6 +1150,14 @@ fn build() -> HashMap<&'static str, &'static Spec> {
         &[],
         &["Identity"],
     );
+
+    // ---- the user's own settings
+    add("Get-MailboxRegionalConfiguration", super::useroptions::regional_get_params(), &[], &["Identity"]);
+    add("Set-MailboxRegionalConfiguration", super::useroptions::regional_set_params(), &[], &["Identity"]);
+    add("Get-MailboxMessageConfiguration", super::useroptions::message_get_params(), &[], &["Identity"]);
+    add("Set-MailboxMessageConfiguration", super::useroptions::message_set_params(), &[], &["Identity"]);
+    add("Get-MailboxCalendarConfiguration", super::calendarconfig::get_params(), &[], &["Identity"]);
+    add("Set-MailboxCalendarConfiguration", super::calendarconfig::set_params(), &[], &["Identity"]);
 
     // ---- calendar processing and junk e-mail
     {
@@ -1202,6 +1415,7 @@ fn build() -> HashMap<&'static str, &'static Spec> {
                 p("ExternalPostmasterAddress", Kind::Str),
                 p("MaxDumpsterTime", Kind::Str),
                 p("OpenDomainRoutingEnabled", Kind::Bool),
+                p("JournalingReportNdrTo", Kind::Str),
                 p("Force", Kind::Switch),
             ],
             &[],
@@ -1254,13 +1468,14 @@ fn build() -> HashMap<&'static str, &'static Spec> {
                 p("Role", Kind::Str).req(),
                 p("User", Kind::Str).sets(&["User"]).mandatory(&["User"]),
                 p("SecurityGroup", Kind::Str).sets(&["SecurityGroup"]).mandatory(&["SecurityGroup"]),
-                p("Delegating", Kind::Switch).sets(&["User", "SecurityGroup"]),
+                p("Policy", Kind::Str).sets(&["Policy"]).mandatory(&["Policy"]),
+                p("Delegating", Kind::Switch).sets(&["User", "SecurityGroup", "Policy"]),
                 p("RecipientRelativeWriteScope", Kind::Enum(&RECIPIENT_WRITE_SCOPE)),
                 p("CustomRecipientWriteScope", Kind::Str),
                 p("ExclusiveRecipientWriteScope", Kind::Str),
                 p("Force", Kind::Switch),
             ],
-            &["User", "SecurityGroup"],
+            &["User", "SecurityGroup", "Policy"],
             &["Name"],
         );
         add(
@@ -1276,6 +1491,23 @@ fn build() -> HashMap<&'static str, &'static Spec> {
                 p("RecipientWriteScope", Kind::Enum(&RECIPIENT_WRITE_SCOPE)),
                 p("CustomRecipientWriteScope", Kind::Str),
                 p("ExclusiveRecipientWriteScope", Kind::Str),
+                p("GetEffectiveUsers", Kind::Bool),
+            ],
+            &[],
+            &["Identity"],
+        );
+        add(
+            "Set-ManagementRoleAssignment",
+            vec![
+                p("Identity", Kind::Str).req(),
+                p("RecipientRelativeWriteScope", Kind::Enum(&RECIPIENT_WRITE_SCOPE)),
+                p("CustomRecipientWriteScope", Kind::Str),
+                p("RecipientOrganizationalUnitScope", Kind::Str),
+                p("RecipientAdministrativeUnitScope", Kind::Str),
+                p("CustomConfigWriteScope", Kind::Str),
+                p("ExclusiveRecipientWriteScope", Kind::Str),
+                p("ExclusiveConfigWriteScope", Kind::Str),
+                p("Enabled", Kind::Bool),
             ],
             &[],
             &["Identity"],
@@ -1289,6 +1521,67 @@ fn build() -> HashMap<&'static str, &'static Spec> {
         );
         add("Get-ManagementScope", vec![p("Identity", Kind::Str), p("Exclusive", Kind::Bool), p("Orphan", Kind::Switch)], &[], &["Identity"]);
         add("Remove-ManagementScope", vec![p("Identity", Kind::Str).req(), p("Force", Kind::Switch)], &[], &["Identity"]);
+    }
+
+    // ---- management roles, role groups and role assignment policies (RbacTasks; shell/roles.rs)
+    {
+        add(
+            "Get-ManagementRole",
+            vec![
+                p("Identity", Kind::Str),
+                p("Cmdlet", Kind::Str),
+                p("CmdletParameters", Kind::List),
+                p("Recurse", Kind::Switch),
+                p("GetChildren", Kind::Switch),
+                p("RoleType", Kind::Str),
+            ],
+            &[],
+            &["Identity"],
+        );
+        add(
+            "Get-RoleGroup",
+            vec![p("Identity", Kind::Str), p("Filter", Kind::Str), p("ResultSize", Kind::Int), p("ShowPartnerLinked", Kind::Switch), p("SortBy", Kind::Str)],
+            &[],
+            &["Identity"],
+        );
+        add(
+            "New-RoleGroup",
+            vec![
+                p("Name", Kind::Str).req(),
+                p("SamAccountName", Kind::Str),
+                p("ManagedBy", Kind::List),
+                p("Members", Kind::List),
+                p("Roles", Kind::List),
+                p("RecipientOrganizationalUnitScope", Kind::Str),
+                p("CustomRecipientWriteScope", Kind::Str),
+                p("CustomConfigWriteScope", Kind::Str),
+                p("Description", Kind::Str),
+                p("DisplayName", Kind::Str),
+            ],
+            &[],
+            &["Name"],
+        );
+        add(
+            "Set-RoleGroup",
+            vec![
+                p("Identity", Kind::Str).req(),
+                p("ManagedBy", Kind::List),
+                p("DisplayName", Kind::Str),
+                p("Description", Kind::Str),
+                p("BypassSecurityGroupManagerCheck", Kind::Switch),
+            ],
+            &[],
+            &["Identity"],
+        );
+        add("Remove-RoleGroup", vec![p("Identity", Kind::Str).req(), p("BypassSecurityGroupManagerCheck", Kind::Switch)], &[], &["Identity"]);
+        add("Add-RoleGroupMember", vec![p("Identity", Kind::Str).req(), p("Member", Kind::Str).req(), p("BypassSecurityGroupManagerCheck", Kind::Switch)], &[], &["Identity", "Member"]);
+        add("Remove-RoleGroupMember", vec![p("Identity", Kind::Str).req(), p("Member", Kind::Str).req(), p("BypassSecurityGroupManagerCheck", Kind::Switch)], &[], &["Identity", "Member"]);
+        add("Update-RoleGroupMember", vec![p("Identity", Kind::Str).req(), p("Members", Kind::List), p("BypassSecurityGroupManagerCheck", Kind::Switch)], &[], &["Identity"]);
+        add("Get-RoleGroupMember", vec![p("Identity", Kind::Str).req(), p("ResultSize", Kind::Int)], &[], &["Identity"]);
+        add("Get-RoleAssignmentPolicy", vec![p("Identity", Kind::Str)], &[], &["Identity"]);
+        add("New-RoleAssignmentPolicy", vec![p("Name", Kind::Str).req(), p("Description", Kind::Str), p("IsDefault", Kind::Switch), p("Roles", Kind::List)], &[], &["Name"]);
+        add("Remove-RoleAssignmentPolicy", vec![p("Identity", Kind::Str).req()], &[], &["Identity"]);
+        add("Set-RoleAssignmentPolicy", vec![p("Identity", Kind::Str).req(), p("Description", Kind::Str), p("IsDefault", Kind::Bool)], &[], &["Identity"]);
     }
 
     // ---- messaging records management (`NewRetentionPolicyTag` ... `StartElcAssistant`)
@@ -1312,7 +1605,9 @@ fn build() -> HashMap<&'static str, &'static Spec> {
         v.extend(tag_params());
         add("New-RetentionPolicyTag", v, &[], &["Name"]);
         let mut v = vec![
-            p("Identity", Kind::Str).req(),
+            p("Identity", Kind::Str),
+            p("Mailbox", Kind::Str),
+            p("OptionalInMailbox", Kind::List),
             p("Name", Kind::Str),
             p("IsDefaultAutoGroupPolicyTag", Kind::Bool),
             p("IsDefaultModeratedRecipientsPolicyTag", Kind::Bool),
@@ -1322,7 +1617,7 @@ fn build() -> HashMap<&'static str, &'static Spec> {
         add("Set-RetentionPolicyTag", v, &[], &["Identity"]);
         add(
             "Get-RetentionPolicyTag",
-            vec![p("Identity", Kind::Str), p("IncludeSystemTags", Kind::Switch), p("Types", Kind::List), p("Mailbox", Kind::Str)],
+            vec![p("Identity", Kind::Str), p("IncludeSystemTags", Kind::Switch), p("Types", Kind::List), p("Mailbox", Kind::Str), p("OptionalInMailbox", Kind::Switch)],
             &[],
             &["Identity"],
         );
@@ -1355,6 +1650,76 @@ fn build() -> HashMap<&'static str, &'static Spec> {
         add("Get-RetentionPolicy", vec![p("Identity", Kind::Str)], &[], &["Identity"]);
         add("Remove-RetentionPolicy", vec![p("Identity", Kind::Str).req(), p("Force", Kind::Switch)], &[], &["Identity"]);
         add("Start-ManagedFolderAssistant", vec![p("Identity", Kind::Str).req()], &[], &["Identity"]);
+    }
+
+    // ---- accepted domains (`GetAcceptedDomain`, `NewAcceptedDomain`, `SetAcceptedDomain`, `RemoveAcceptedDomain`)
+    {
+        add("Get-AcceptedDomain", vec![p("Identity", Kind::Str)], &[], &["Identity"]);
+        add("Get-ExchangeServer", vec![p("Identity", Kind::Str), p("Status", Kind::Switch)], &[], &["Identity"]);
+        add(
+            "Get-SecurityPrincipal",
+            vec![
+                p("Identity", Kind::Str),
+                p("OrganizationalUnit", Kind::Str),
+                p("IncludeDomainLocalFrom", Kind::Str),
+                p("ResultSize", Kind::Unlimited),
+                p("Types", Kind::EnumList(&super::server::SECURITY_PRINCIPAL_TYPE)),
+                p("RoleGroupAssignable", Kind::Switch),
+                p("Filter", Kind::Str),
+            ],
+            &[],
+            &["Identity"],
+        );
+        add(
+            "Enable-MailUser",
+            vec![
+                p("Identity", Kind::Str).req(),
+                p("ExternalEmailAddress", Kind::Str),
+                p("Alias", Kind::Str),
+                p("DisplayName", Kind::Str),
+                p("PrimarySmtpAddress", Kind::Str),
+                p("MessageFormat", Kind::Str),
+                p("MessageBodyFormat", Kind::Str),
+                p("MacAttachmentFormat", Kind::Str),
+                p("UsePreferMessageFormat", Kind::Bool),
+            ],
+            &[],
+            &["Identity"],
+        );
+        add("Get-OrganizationalUnit", vec![p("Identity", Kind::Str), p("IncludeContainers", Kind::Switch), p("SearchText", Kind::Str), p("SingleNodeOnly", Kind::Switch), p("ResultSize", Kind::Str)], &[], &["Identity"]);
+        add("Get-UserPrincipalNamesSuffix", vec![p("OrganizationalUnit", Kind::Str)], &[], &[]);
+        add(
+            "New-AcceptedDomain",
+            vec![
+                p("Name", Kind::Str).req(),
+                p("DomainName", Kind::Str).req(),
+                p("DomainType", Kind::Enum(&ACCEPTED_DOMAIN_TYPE)),
+                p("EmailOnly", Kind::Bool),
+                p("MatchSubDomains", Kind::Bool),
+                p("OutboundOnly", Kind::Bool),
+                p("SkipDnsProvisioning", Kind::Switch),
+                p("SkipDomainNameValidation", Kind::Switch),
+            ],
+            &[],
+            &["Name"],
+        );
+        add(
+            "Set-AcceptedDomain",
+            vec![
+                p("Identity", Kind::Str).req(),
+                p("Name", Kind::Str),
+                p("DomainType", Kind::Enum(&ACCEPTED_DOMAIN_TYPE)),
+                p("AddressBookEnabled", Kind::Bool),
+                p("MakeDefault", Kind::Bool),
+                p("MatchSubDomains", Kind::Bool),
+                p("OutboundOnly", Kind::Bool),
+                p("PendingCompletion", Kind::Bool),
+                p("PendingRemoval", Kind::Bool),
+            ],
+            &[],
+            &["Identity"],
+        );
+        add("Remove-AcceptedDomain", vec![p("Identity", Kind::Str).req()], &[], &["Identity"]);
     }
 
     // ---- remote domains (`NewRemoteDomain`, `GetRemoteDomain`, `SetRemoteDomain`, `RemoveRemoteDomain`)
@@ -1401,6 +1766,16 @@ fn build() -> HashMap<&'static str, &'static Spec> {
         add("New-TransportRule", super::transportrule::params(false), &[], &["Name"]);
         add("Set-TransportRule", super::transportrule::params(true), &[], &["Identity"]);
         for cmdlet in ["Remove-TransportRule", "Enable-TransportRule", "Disable-TransportRule"] {
+            add(cmdlet, vec![p("Identity", Kind::Str).req()], &[], &["Identity"]);
+        }
+    }
+
+    // ---- journal rules (`NewJournalRule`, `GetJournalRule`, `SetJournalRule`, `RemoveJournalRule`, `EnableJournalRule`, `DisableJournalRule`)
+    {
+        add("New-JournalRule", super::journalrule::new_params(), &[], &["Name"]);
+        add("Get-JournalRule", vec![p("Identity", Kind::Str)], &[], &["Identity"]);
+        add("Set-JournalRule", super::journalrule::set_params(), &[], &["Identity"]);
+        for cmdlet in ["Remove-JournalRule", "Enable-JournalRule", "Disable-JournalRule"] {
             add(cmdlet, vec![p("Identity", Kind::Str).req()], &[], &["Identity"]);
         }
     }
@@ -1505,6 +1880,11 @@ fn build() -> HashMap<&'static str, &'static Spec> {
                 p("DefaultAuthenticationPolicy", Kind::Str),
                 p("ActivityBasedAuthenticationTimeoutInterval", Kind::Str),
                 p("ActivityBasedAuthenticationTimeoutEnabled", Kind::Bool),
+                p("MailTipsAllTipsEnabled", Kind::Bool),
+                p("MailTipsExternalRecipientsTipsEnabled", Kind::Bool),
+                p("MailTipsGroupMetricsEnabled", Kind::Bool),
+                p("MailTipsLargeAudienceThreshold", Kind::Int),
+                p("MailTipsMailboxSourcedTipsEnabled", Kind::Bool),
                 p("AdfsIssuer", Kind::Str).sets(ADFS),
                 p("AdfsAudienceUris", Kind::Multi).sets(ADFS),
                 p("AdfsSignCertificateThumbprints", Kind::Multi).sets(ADFS),
@@ -1537,7 +1917,7 @@ fn build() -> HashMap<&'static str, &'static Spec> {
     // ---- OWA virtual directory (`GetOwaVirtualDirectory`, `SetOwaVirtualDirectory`): the authentication methods
     add(
         "Get-OwaVirtualDirectory",
-        vec![p("Identity", Kind::Str), p("Server", Kind::Str)],
+        vec![p("Identity", Kind::Str), p("Server", Kind::Str), p("ADPropertiesOnly", Kind::Switch)],
         &[],
         &["Identity"],
     );
@@ -1550,6 +1930,8 @@ fn build() -> HashMap<&'static str, &'static Spec> {
             p("BasicAuthentication", Kind::Bool),
             p("WindowsAuthentication", Kind::Bool),
             p("OAuthAuthentication", Kind::Bool),
+            p("InternalUrl", Kind::Str),
+            p("ExternalUrl", Kind::Str),
         ],
         &[],
         &["Identity"],
@@ -1562,18 +1944,23 @@ fn build() -> HashMap<&'static str, &'static Spec> {
         "Get-OabVirtualDirectory",
         "Get-MapiVirtualDirectory",
         "Get-ActiveSyncVirtualDirectory",
+        "Get-EcpVirtualDirectory",
+        "Get-PowerShellVirtualDirectory",
     ] {
-        add(cmdlet, vec![p("Identity", Kind::Str), p("Server", Kind::Str)], &[], &["Identity"]);
+        add(cmdlet, vec![p("Identity", Kind::Str), p("Server", Kind::Str), p("ADPropertiesOnly", Kind::Switch)], &[], &["Identity"]);
     }
-    for cmdlet in ["Set-AutodiscoverVirtualDirectory", "Set-WebServicesVirtualDirectory", "Set-OabVirtualDirectory"] {
-        add(cmdlet, vec![p("Identity", Kind::Str).req(), p("OAuthAuthentication", Kind::Bool)], &[], &["Identity"]);
-    }
-    add(
-        "Set-MapiVirtualDirectory",
-        vec![p("Identity", Kind::Str).req(), p("IISAuthenticationMethods", Kind::EnumList(&AUTH_METHOD))],
-        &[],
-        &["Identity"],
-    );
+    add("Set-AutodiscoverVirtualDirectory", vec![p("Identity", Kind::Str).req(), p("OAuthAuthentication", Kind::Bool)], &[], &["Identity"]);
+    let urls = || vec![p("Identity", Kind::Str).req(), p("InternalUrl", Kind::Str), p("ExternalUrl", Kind::Str)];
+    let with = |extra: Vec<Param>| {
+        let mut v = urls();
+        v.extend(extra);
+        v
+    };
+    add("Set-WebServicesVirtualDirectory", with(vec![p("OAuthAuthentication", Kind::Bool), p("Force", Kind::Switch)]), &[], &["Identity"]);
+    add("Set-OabVirtualDirectory", with(vec![p("OAuthAuthentication", Kind::Bool)]), &[], &["Identity"]);
+    add("Set-EcpVirtualDirectory", urls(), &[], &["Identity"]);
+    add("Set-ActiveSyncVirtualDirectory", with(vec![p("ClientCertAuth", Kind::Enum(&CLIENT_CERT_AUTH))]), &[], &["Identity"]);
+    add("Set-MapiVirtualDirectory", with(vec![p("IISAuthenticationMethods", Kind::EnumList(&AUTH_METHOD))]), &[], &["Identity"]);
 
     // ---- POP3 / IMAP4 settings (`GetPopImapConfiguration`, `SetPopImapConfiguration`) and the per-mailbox switches of
     // `Get-CASMailbox` / `Set-CASMailbox`; only what `ex-pop` and `ex-imap` act on or store
@@ -1603,7 +1990,19 @@ fn build() -> HashMap<&'static str, &'static Spec> {
         pop.push(p("MessageRetrievalSortOrder", Kind::Enum(&SORT_ORDER)));
         add("Set-PopSettings", pop, &[], &[]);
         add("Set-ImapSettings", common_set(), &[], &[]);
-        add("Get-CASMailbox", getter(vec![]), &[], &["Identity"]);
+        // The switches that read more of the mailbox (`ActiveSyncDebugLogging` is what the control
+        // panel's Phone page asks); exmail's object always carries the values.
+        add(
+            "Get-CASMailbox",
+            getter(
+                ["ActiveSyncDebugLogging", "ActiveSyncSuppressReadReceipt", "ProtocolSettings", "ReadIsOptimizedForAccessibility", "RecalculateHasActiveSyncDevicePartnership"]
+                    .iter()
+                    .map(|n| p(n, Kind::Switch))
+                    .collect(),
+            ),
+            &[],
+            &["Identity"],
+        );
         let mut cas = vec![p("Identity", Kind::Str).req()];
         for names in [
             [
@@ -1631,6 +2030,13 @@ fn build() -> HashMap<&'static str, &'static Spec> {
         cas.push(p("ActiveSyncAllowedDeviceIDs", Kind::Multi));
         cas.push(p("ActiveSyncBlockedDeviceIDs", Kind::Multi));
         cas.push(p("ActiveSyncDebugLogging", Kind::Bool));
+        cas.push(p("ActiveSyncMailboxPolicy", Kind::Str));
+        // The switches `casmailbox` stores (`bool` and `bool?` there).
+        cas.extend(["ActiveSyncEnabled", "OWAEnabled", "OWAforDevicesEnabled", "ECPEnabled", "MAPIEnabled"].map(|n| p(n, Kind::Bool)));
+        cas.extend(["EwsEnabled", "EwsAllowOutlook", "EwsAllowMacOutlook", "EwsAllowEntourage"].map(|n| p(n, Kind::NBool)));
+        cas.push(p("EwsApplicationAccessPolicy", Kind::Enum(&EWS_ACCESS_POLICY)));
+        cas.push(p("EwsAllowList", Kind::Multi));
+        cas.push(p("EwsBlockList", Kind::Multi));
         add("Set-CASMailbox", cas, &[], &["Identity"]);
     }
 
@@ -1668,6 +2074,12 @@ fn build() -> HashMap<&'static str, &'static Spec> {
             &[],
         );
         add(
+            "Get-ActiveSyncDeviceClass",
+            vec![p("Identity", Kind::Str), p("SortBy", Kind::Str), p("Filter", Kind::Str)],
+            &[],
+            &["Identity"],
+        );
+        add(
             "Get-ActiveSyncDeviceAccessRule",
             vec![p("Identity", Kind::Str)],
             &[],
@@ -1689,6 +2101,9 @@ fn build() -> HashMap<&'static str, &'static Spec> {
             &["Identity"],
         );
     }
+
+    super::mobilepolicy::specs(&mut add);
+    super::activesync_legacy::specs(&mut add);
 
     // ---- ActiveSync devices (`GetMobileDevice`, `GetMobileDeviceStatistics`, `ClearMobileDevice`, `RemoveMobileDevice`);
     // the parameters are the ones of the lab Exchange SE
@@ -1994,6 +2409,40 @@ fn build() -> HashMap<&'static str, &'static Spec> {
             &["Identity"],
         );
         add(
+            "Search-MessageTrackingReport",
+            vec![
+                p("Identity", Kind::Str).req(),
+                p("Sender", Kind::Str).sets(&["AsRecip"]).mandatory(&["AsRecip"]),
+                p("Recipients", Kind::List).sets(&["AsSender"]),
+                p("Subject", Kind::Str),
+                p("ResultSize", Kind::Unlimited),
+                p("MessageId", Kind::Str),
+                p("MessageEntryId", Kind::Str),
+                p("BypassDelegateChecking", Kind::Switch),
+                p("DoNotResolve", Kind::Switch),
+                p("TraceLevel", Kind::Str),
+            ],
+            &["AsSender", "AsRecip"],
+            &["Identity"],
+        );
+        add(
+            "Get-MessageTrackingReport",
+            vec![
+                p("Identity", Kind::Str).req(),
+                p("RecipientPathFilter", Kind::Str),
+                p("Recipients", Kind::List),
+                p("ResultSize", Kind::Unlimited),
+                p("DetailLevel", Kind::Enum(&TRACKING_DETAIL_LEVEL)),
+                p("ReportTemplate", Kind::Enum(&TRACKING_REPORT_TEMPLATE)),
+                p("DoNotResolve", Kind::Switch),
+                p("Status", Kind::Enum(&TRACKING_STATUS)),
+                p("BypassDelegateChecking", Kind::Switch),
+                p("TraceLevel", Kind::Str),
+            ],
+            &[],
+            &["Identity"],
+        );
+        add(
             "Get-MessageTrackingLog",
             vec![
                 p("EventId", Kind::Str),
@@ -2022,6 +2471,21 @@ fn build() -> HashMap<&'static str, &'static Spec> {
         &[],
         &["Name"],
     );
+    add(
+        "Set-PublicFolder",
+        vec![
+            p("Identity", Kind::Str).req(),
+            p("AgeLimit", Kind::Str),
+            p("RetainDeletedItemsFor", Kind::Str),
+            p("ProhibitPostQuota", Kind::Str),
+            p("IssueWarningQuota", Kind::Str),
+            p("MaxItemSize", Kind::Str),
+            p("PerUserReadStateEnabled", Kind::Bool),
+        ],
+        &[],
+        &["Identity"],
+    );
+    add("Set-MailPublicFolder", vec![p("Identity", Kind::Str).req(), p("DisplayName", Kind::Str), p("EmailAddresses", Kind::Multi)], &[], &["Identity"]);
     add(
         "Get-PublicFolder",
         vec![

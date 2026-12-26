@@ -2,6 +2,7 @@
 
 pub mod config;
 pub mod ids;
+pub mod managed_resources;
 pub mod protocol;
 
 pub use config::Config;

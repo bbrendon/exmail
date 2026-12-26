@@ -71,7 +71,7 @@ fn clear_state_cookie(resp: &mut Response) {
 // ------------------------------------------------------------------------------------------------ flow
 
 fn redirect_uri(r: &Req) -> String {
-    format!("{}{CALLBACK_PATH}", ex_http::oauth::trusted_base(&r.state.config, Some(&r.host)))
+    format!("{}{CALLBACK_PATH}", ex_http::oauth::trusted_base(&r.state.config, &r.state.accepted_domains().names(), Some(&r.host)))
 }
 
 /// A request target that may be redirected to after sign-in: an absolute path on this host (no `//`, no backslash, no
@@ -181,7 +181,7 @@ pub(crate) async fn callback(r: &Req) -> Response {
     let flags = session::FLAG_PRIVATE | session::FLAG_OIDC;
     let o = &r.state.config.owa;
     let life = session::lifetime_secs(flags, o.private_timeout_minutes, o.public_timeout_minutes, false);
-    let target = format!("{}{}", ex_http::oauth::trusted_base(&r.state.config, Some(&r.host)), safe_dest(dest));
+    let target = format!("{}{}", ex_http::oauth::trusted_base(&r.state.config, &r.state.accepted_domains().names(), Some(&r.host)), safe_dest(dest));
     let mut resp = redirect(StatusCode::FOUND, &target.replace('\n', "%0A"));
     for (n, v) in session::issue(&key, account.id, &session::password_tag(account.password_hash.as_deref()), flags, life) {
         logon::add_cookie(&mut resp, &format!("{n}={v}; path=/; secure; HttpOnly"));

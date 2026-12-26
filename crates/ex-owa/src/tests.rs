@@ -307,7 +307,8 @@ async fn boot_data_and_user_configuration() {
     let folders = &sd["findFolders"]["Body"]["ResponseMessages"]["Items"][0];
     assert_eq!(folders["ResponseClass"], "Success", "{folders}");
     let names: Vec<&str> = folders["RootFolder"]["Folders"].as_array().unwrap().iter().filter_map(|f| f["DisplayName"].as_str()).collect();
-    assert!(names.contains(&"Inbox") && names.contains(&"Sent Items"), "{names:?}");
+    // The client lists the folders in the order of the answer (`FoldersToMoveToTop`).
+    assert_eq!(names[..4], ["Inbox", "Drafts", "Sent Items", "Deleted Items"], "{names:?}");
     // The mouse layout asks for conversations (`SessionDataHandler.GetFindConversationJsonRequest`).
     let fc = &sd["findConversation"];
     assert_eq!(fc["Header"]["ServerVersionInfo"]["Version"], "V2017_08_18");
@@ -932,6 +933,144 @@ async fn apply_conversation_action_sets_read_state_and_deletes() {
     assert_eq!(r.json()["Body"]["ResponseMessages"]["Items"][0]["ResponseCode"], "NoError", "{}", r.body);
     assert_eq!(find("inbox").await["TotalConversationsInView"], 0);
     assert_eq!(find("deleteditems").await["TotalConversationsInView"], 1);
+}
+
+/// "Assign policy": the configuration lists the delete tags, the client's own requests put a tag on a message, a
+/// conversation and a folder, and the reading pane gets the tag and the date. Archive tags are a known difference
+/// (analysis/124): not listed, clearing is answered as done, setting one is refused.
+#[tokio::test]
+async fn retention_tags_are_offered_and_assigned_the_way_the_client_does_it() {
+    let e = env().await;
+    let store = &e.state.store;
+    let shell = ex_directory::shell::Env {
+        hostname: "mail.example.test".into(),
+        domains: vec!["example.test".into()],
+        hash_password: Box::new(|p| format!("hash:{p}")),
+        nt_hash: Box::new(|p| [p.len() as u8; 16]),
+        data_dir: e.state.config.data_dir.clone(),
+        devices: None,
+        inbox_rules: None,
+    };
+    for line in [
+        &["New-RetentionPolicyTag", "week", "-Type", "Personal", "-RetentionEnabled", "$true", "-AgeLimitForRetention", "7", "-RetentionAction", "DeleteAndAllowRecovery"][..],
+        &["New-RetentionPolicyTag", "month", "-Type", "Personal", "-RetentionEnabled", "$true", "-AgeLimitForRetention", "30", "-RetentionAction", "PermanentlyDelete"],
+        &["New-RetentionPolicyTag", "old", "-Type", "Personal", "-RetentionEnabled", "$true", "-AgeLimitForRetention", "365", "-RetentionAction", "MoveToArchive"],
+        &["New-RetentionPolicy", "p", "-RetentionPolicyTagLinks", "week,month,old"],
+        &["Set-Mailbox", "alice", "-RetentionPolicy", "p"],
+    ] {
+        let line: Vec<String> = line.iter().map(|s| (*s).to_owned()).collect();
+        ex_directory::shell::run(store, &shell, &line, &mut Vec::new(), &mut Vec::new()).await.unwrap_or_else(|x| panic!("{}", x.0));
+    }
+    let alice = store.account_by_address("alice@example.test").await.unwrap().unwrap().id;
+    ex_directory::mrm::run_mailbox(store, alice, chrono::Utc::now()).await.unwrap();
+    store.enable_archive(alice, None, "Online Archive - alice").await.unwrap();
+    let inbox = store.folder_by_role(alice, ex_store::FolderRole::Inbox).await.unwrap().id;
+    store.append_message(alice, inbox, b"Subject: keep me\r\n\r\nbody\r\n", ex_store::Flags::default(), &[], None).await.unwrap();
+
+    let cookies = logon(&e, "alice@example.test", "secret", "4").await;
+    let (c, k) = get_canary(&e, &cookies).await;
+    let call = async |action: &str, body: Value| {
+        let body = json!({"__type": format!("{action}JsonRequest:#Exchange"), "Header": {"RequestServerVersion": "Exchange2013"}, "Body": body});
+        service(&e, &c, &k, action, &body).await.json()["Body"].clone()
+    };
+    let first = |b: &Value| b["ResponseMessages"]["Items"][0].clone();
+
+    let cfg = service(&e, &c, &k, "GetOwaUserConfiguration", &json!({})).await.json();
+    let tags = cfg["RetentionPolicyTags"].as_array().unwrap();
+    let mut names: Vec<&str> = tags.iter().map(|t| t["DisplayName"].as_str().unwrap()).collect();
+    names.sort_unstable();
+    assert_eq!(names, ["month", "week"], "{tags:?}");
+    let week = tags.iter().find(|t| t["DisplayName"] == "week").unwrap();
+    // `ElcFolderType.Personal`, `RetentionActionType.DeleteAndAllowRecovery`.
+    assert_eq!((week["Type"].clone(), week["RetentionAction"].clone(), week["RetentionPeriod"].clone()), (json!(17), json!(3), json!(7)));
+    assert_eq!((week["IsVisible"].clone(), week["IsArchive"].clone(), week["Description"].clone()), (json!(true), json!(false), Value::Null));
+    let week = week["RetentionId"].as_str().unwrap().to_owned();
+    let month = tags.iter().find(|t| t["DisplayName"] == "month").unwrap()["RetentionId"].as_str().unwrap().to_owned();
+    let old = store.mrm_config(alice).await.unwrap().unwrap().tags.iter().find(|t| t.name == "old").unwrap().retention_id.to_string();
+
+    let folder_id = |name: &str| json!({"__type": "DistinguishedFolderId:#Exchange", "Id": name});
+    let listed = first(&call("FindItem", json!({"__type": "FindItemRequest:#Exchange", "ItemShape": {"__type": "ItemResponseShape:#Exchange", "BaseShape": "IdOnly"},
+        "ShapeName": "MailListItem", "Traversal": "Shallow", "ParentFolderIds": [folder_id("inbox")]})).await);
+    let row = listed["RootFolder"]["Items"][0].clone();
+    let (mut item, conversation) = (row["ItemId"].clone(), row["ConversationId"]["Id"].clone());
+    item["__type"] = json!("ItemId:#Exchange");
+    // The reading pane of the conversation and of the single message.
+    let pane = async || {
+        let got = first(&call("GetItem", json!({"__type": "GetItemRequest:#Exchange", "ItemShape": {"__type": "ItemResponseShape:#Exchange", "BaseShape": "IdOnly"},
+            "ShapeName": "ItemNormalizedBody", "ItemIds": [item.clone()]})).await)["Items"][0]
+            .clone();
+        let conv = call("GetConversationItems", json!({"__type": "GetConversationItemsRequest:#Exchange",
+            "Conversations": [{"__type": "ConversationRequestType:#Exchange", "ConversationId": {"__type": "ItemId:#Exchange", "Id": conversation.clone()}}],
+            "ItemShape": {"__type": "ItemResponseShape:#Exchange", "BaseShape": "IdOnly"}, "ShapeName": "ItemPart", "SortOrder": "DateOrderDescending"})).await;
+        let part = first(&conv)["Conversation"]["ConversationNodes"][0]["Items"][0].clone();
+        assert_eq!(part["PolicyTag"], got["PolicyTag"], "{part}");
+        assert_eq!(part["RetentionDate"], got["RetentionDate"], "{part}");
+        (got["PolicyTag"].clone(), got["RetentionDate"].is_string())
+    };
+    assert_eq!(pane().await, (Value::Null, false));
+
+    let tag_value = |g: &str| json!({"__type": "RetentionTagType:#Exchange", "IsExplicit": true, "Value": g});
+    let update_item = |update: Value| json!({"__type": "UpdateItemRequest:#Exchange", "ConflictResolution": "AlwaysOverwrite", "MessageDisposition": "SaveOnly",
+        "ItemChanges": [{"__type": "ItemChange:#Exchange", "ItemId": item.clone(), "Updates": [update]}]});
+    let uri = |f: &str| json!({"__type": "PropertyUri:#Exchange", "FieldURI": f});
+    let r = call("UpdateItem", update_item(json!({"__type": "SetItemField:#Exchange", "Path": uri("ItemPolicyTag"),
+        "Item": {"__type": "Message:#Exchange", "PolicyTag": tag_value(&week)}}))).await;
+    assert_eq!(first(&r)["ResponseCode"], "NoError", "{r}");
+    assert_eq!(pane().await, (json!({"IsExplicit": true, "Value": week}), true));
+    // The assistant reads the same properties.
+    let id = store.items(alice, inbox).await.unwrap()[0].id;
+    assert_eq!(store.item_retention(alice, id).await.unwrap().period, Some(7));
+
+    let apply = |kind: u8, tag: Option<&str>| {
+        let mut a = json!({"__type": "ConversationAction:#Exchange", "Action": "SetRetentionPolicy", "ConversationId": {"__type": "ItemId:#Exchange", "Id": conversation.clone()},
+            "ContextFolderId": {"__type": "TargetFolderId:#Exchange", "BaseFolderId": folder_id("inbox")}, "RetentionPolicyType": kind});
+        if let Some(t) = tag {
+            a["RetentionPolicyTagId"] = json!(t);
+        }
+        json!({"__type": "ApplyConversationActionRequest:#Exchange", "ConversationActions": [a]})
+    };
+    let r = call("ApplyConversationAction", apply(0, Some(&month))).await;
+    assert_eq!(first(&r)["ResponseCode"], "NoError", "{r}");
+    assert_eq!(pane().await.0["Value"], json!(month));
+    // Archiving by tag: clearing is done (nothing can be set), setting is refused; neither touches the delete tag.
+    let r = call("ApplyConversationAction", apply(1, None)).await;
+    assert_eq!(first(&r)["ResponseCode"], "NoError", "{r}");
+    let r = call("ApplyConversationAction", apply(1, Some(&old))).await;
+    assert_eq!(first(&r)["ResponseCode"], "ErrorInvalidOperation", "{r}");
+    assert_eq!(pane().await.0["Value"], json!(month));
+    // Lab: "use parent folder policy" on a conversation is refused by Exchange too (`PolicyTagSetter` with no tag).
+    let r = call("ApplyConversationAction", apply(0, None)).await;
+    assert_eq!(r["ResponseCode"], "ErrorInternalServerError", "{r}");
+    let r = call("UpdateItem", update_item(json!({"__type": "DeleteItemField:#Exchange", "Path": uri("ItemPolicyTag")}))).await;
+    assert_eq!(first(&r)["ResponseCode"], "NoError", "{r}");
+    assert_eq!(pane().await.0, Value::Null);
+
+    let mut inbox_id = first(&call("GetFolder", json!({"__type": "GetFolderRequest:#Exchange", "FolderShape": {"__type": "FolderResponseShape:#Exchange", "BaseShape": "IdOnly"},
+        "FolderIds": [folder_id("inbox")]})).await)["Folders"][0]["FolderId"]
+        .clone();
+    inbox_id["__type"] = json!("FolderId:#Exchange");
+    let update_folder = |update: Value| json!({"__type": "UpdateFolderRequest:#Exchange",
+        "FolderChanges": [{"__type": "FolderChange:#Exchange", "FolderId": inbox_id.clone(), "Updates": [update]}]});
+    let folder_tag = async || {
+        first(&call("GetFolder", json!({"__type": "GetFolderRequest:#Exchange", "FolderShape": {"__type": "FolderResponseShape:#Exchange", "BaseShape": "IdOnly"},
+            "ShapeName": "Folder", "FolderIds": [folder_id("inbox")]})).await)["Folders"][0]["PolicyTag"]
+            .clone()
+    };
+    let r = call("UpdateFolder", update_folder(json!({"__type": "SetFolderField:#Exchange", "Path": uri("FolderPolicyTag"),
+        "Folder": {"__type": "Folder:#Exchange", "PolicyTag": tag_value(&month)}}))).await;
+    assert_eq!(first(&r)["ResponseCode"], "NoError", "{r}");
+    assert_eq!(folder_tag().await, json!({"IsExplicit": true, "Value": month}));
+    // `RetentionFlags`: NeedsRescan | PersonalTag | ExplicitTag (lab).
+    let flags = first(&call("GetFolder", json!({"__type": "GetFolderRequest:#Exchange", "FolderShape": {"__type": "FolderResponseShape:#Exchange", "BaseShape": "IdOnly",
+        "AdditionalProperties": [{"__type": "ExtendedPropertyUri:#Exchange", "PropertyTag": "0x301d", "PropertyType": "Integer"}]}, "FolderIds": [folder_id("inbox")]})).await)["Folders"][0]["ExtendedProperty"][0]["Value"]
+        .clone();
+    assert_eq!(flags, json!("137"));
+    let r = call("UpdateFolder", update_folder(json!({"__type": "DeleteFolderField:#Exchange", "Path": uri("FolderArchiveTag")}))).await;
+    assert_eq!(first(&r)["ResponseCode"], "NoError", "{r}");
+    assert_eq!(folder_tag().await["Value"], json!(month));
+    let r = call("UpdateFolder", update_folder(json!({"__type": "DeleteFolderField:#Exchange", "Path": uri("FolderPolicyTag")}))).await;
+    assert_eq!(first(&r)["ResponseCode"], "NoError", "{r}");
+    assert_eq!(folder_tag().await, Value::Null);
 }
 
 /// The Tasks list asks `FindItem` on `todosearch` with `ViewFilter` `TaskActive`; the answer lists the open task and not the
@@ -2171,6 +2310,8 @@ mod mailextra_tests;
 mod rtfbody_tests;
 mod birthdayextra_tests;
 mod compose_tests;
+mod draftsend_tests;
+mod calform_tests;
 mod calshare_tests;
 mod mailbulk_tests;
 mod sharing_entity_tests;
@@ -2647,3 +2788,250 @@ async fn complete_flag_is_set_and_shown_through_the_json_service() {
     assert_eq!(f["FlagStatus"], "Complete", "{}", r.body);
     assert!(f["CompleteDate"].as_str().is_some_and(|d| d.starts_with("2026-12-10")), "{f}");
 }
+
+/// OWA's Approve and Reject buttons of a moderation approval request: `CreateItem` with an `ApproveRequestItem` /
+/// `RejectRequestItem` response object. The vote reaches the arbitration mailbox with
+/// `PidLidVerbResponse` and `PidTagReportTag`, and the moderated message is released or rejected.
+#[tokio::test]
+async fn the_approve_and_reject_buttons_decide_a_moderated_message() {
+    let e = env().await;
+    // bob is moderated by alice; carol writes.
+    let shell = ex_directory::shell::Env {
+        hostname: "mail.example.test".into(),
+        domains: vec!["example.test".into()],
+        hash_password: Box::new(|p| format!("hash:{p}")),
+        nt_hash: Box::new(|p| [p.len() as u8; 16]),
+        data_dir: e.state.config.data_dir.clone(),
+        devices: None,
+        inbox_rules: None,
+    };
+    let args: Vec<String> = ["Set-Mailbox", "bob", "-ModerationEnabled", "$true", "-ModeratedBy", "alice@example.test"].iter().map(|s| s.to_string()).collect();
+    ex_directory::shell::run(&e.state.store, &shell, &args, &mut Vec::new(), &mut Vec::new()).await.unwrap();
+    let carol = e.state.store.account_by_address("carol@example.test").await.unwrap().unwrap();
+    for subject in ["Approve me", "Reject me"] {
+        let raw = format!("From: carol@example.test\r\nTo: bob@example.test\r\nSubject: {subject}\r\nMessage-ID: <{}@c.test>\r\n\r\nbody\r\n", subject.replace(' ', ""));
+        ex_smtp::submit(&e.state, &carol, raw.as_bytes(), &[]).await.unwrap();
+    }
+    let bob_inbox = |e: &Env| {
+        let st = e.state.store.clone();
+        async move {
+            let b = st.account_by_address("bob@example.test").await.unwrap().unwrap();
+            let f = st.folder_by_role(b.id, ex_store::FolderRole::Inbox).await.unwrap();
+            st.items(b.id, f.id).await.unwrap().into_iter().map(|i| i.subject).collect::<Vec<_>>()
+        }
+    };
+    assert!(bob_inbox(&e).await.is_empty(), "held for the moderator");
+
+    let cookies = logon(&e, "alice@example.test", "secret", "4").await;
+    let (cookies, canary) = get_canary(&e, &cookies).await;
+    let r = service(&e, &cookies, &canary, "FindItem", &json!({"Header": {"RequestServerVersion": "Exchange2013"}, "Body": {
+        "ItemShape": {"BaseShape": "IdOnly", "AdditionalProperties": [{"__type": "PropertyUri:#Exchange", "FieldURI": "Subject"}, {"__type": "PropertyUri:#Exchange", "FieldURI": "ItemClass"}]},
+        "ParentFolderIds": [{"__type": "DistinguishedFolderId:#Exchange", "Id": "inbox"}],
+        "Paging": {"__type": "IndexedPageView:#Exchange", "BasePoint": "Beginning", "Offset": 0, "MaxEntriesReturned": 10}}})).await;
+    let rows = r.json()["Body"]["ResponseMessages"]["Items"][0]["RootFolder"]["Items"].clone();
+    let rows = rows.as_array().unwrap_or_else(|| panic!("{}", r.body));
+    let request_of = |s: &str| rows.iter().find(|i| i["Subject"].as_str().is_some_and(|x| x.contains(s))).unwrap_or_else(|| panic!("no request for {s}: {rows:?}"))["ItemId"].clone();
+
+    // The reading pane asks for the request's data: the buttons show while it is undecided.
+    let (approve, reject) = (request_of("Approve me"), request_of("Reject me"));
+    let r = service(&e, &cookies, &canary, "GetItem", &json!({"Header": {"RequestServerVersion": "Exchange2013"}, "Body": {
+        "ItemShape": {"BaseShape": "IdOnly", "AdditionalProperties": [{"__type": "PropertyUri:#Exchange", "FieldURI": "ApprovalRequestData"}]},
+        "ItemIds": [{"__type": "ItemId:#Exchange", "Id": approve["Id"]}]}})).await;
+    assert_eq!(r.json()["Body"]["ResponseMessages"]["Items"][0]["Items"][0]["ApprovalRequestData"]["IsUndecidedApprovalRequest"], true, "{}", r.body);
+
+    let vote = |kind: &'static str, id: Value, body: Option<&str>| {
+        let mut item = json!({"__type": format!("{kind}:#Exchange"), "ReferenceItemId": {"__type": "ItemId:#Exchange", "Id": id["Id"], "ChangeKey": id["ChangeKey"]}});
+        if let Some(b) = body {
+            item["Body"] = json!({"__type": "BodyContentType:#Exchange", "BodyType": "Text", "Value": b});
+        }
+        json!({"Header": {"RequestServerVersion": "Exchange2013"}, "Body": {"MessageDisposition": "SendAndSaveCopy",
+            "SavedItemFolderId": {"__type": "TargetFolderId:#Exchange", "BaseFolderId": {"__type": "DistinguishedFolderId:#Exchange", "Id": "sentitems"}},
+            "Items": [item]}})
+    };
+    let r = service(&e, &cookies, &canary, "CreateItem", &vote("ApproveRequestItem", approve.clone(), None)).await;
+    assert_eq!(r.json()["Body"]["ResponseMessages"]["Items"][0]["ResponseCode"], "NoError", "{}", r.body);
+    assert_eq!(r.json()["Body"]["ResponseMessages"]["Items"][0]["Items"], json!([null]), "lab: a sent vote answers Items [null]");
+    assert_eq!(bob_inbox(&e).await, ["Approve me"], "approved: delivered");
+    let r = service(&e, &cookies, &canary, "CreateItem", &vote("RejectRequestItem", reject.clone(), Some("not now"))).await;
+    assert_eq!(r.json()["Body"]["ResponseMessages"]["Items"][0]["ResponseCode"], "NoError", "{}", r.body);
+    assert_eq!(bob_inbox(&e).await, ["Approve me"], "rejected: not delivered");
+    let c = e.state.store.folder_by_role(carol.id, ex_store::FolderRole::Inbox).await.unwrap();
+    let notices: Vec<String> = e.state.store.items(carol.id, c.id).await.unwrap().into_iter().filter(|i| i.item_class == "IPM.Note.Microsoft.Approval.Reply.Reject").map(|i| i.subject).collect();
+    assert_eq!(notices.len(), 1, "the sender is told");
+    // A second decision on a decided request: the recall moved the request, the id is gone.
+    let r = service(&e, &cookies, &canary, "CreateItem", &vote("RejectRequestItem", approve, None)).await;
+    let m = &r.json()["Body"]["ResponseMessages"]["Items"][0];
+    assert_eq!((m["ResponseCode"].clone(), m["ResponseClass"].clone()), (json!("ErrorItemNotFound"), json!("Error")), "{}", r.body);
+}
+
+/// The page of a pop-out window is the client directory's projection.aspx, filled by the class of the start page
+/// (`Owa2.Server.Web.Default`); parameters the server does not keep go to the fragment.
+#[tokio::test]
+async fn pop_out_window_page_is_the_template_of_the_client_directory() {
+    let client = tempfile::tempdir().unwrap();
+    let prem = client.path().join("prem/15.2.1.2");
+    for d in ["manifests", "resources/styles/0", "scripts"] {
+        std::fs::create_dir_all(prem.join(d)).unwrap();
+    }
+    std::fs::write(
+        prem.join("manifests/slabmanifest.standard.mouse.xml"),
+        r#"<slabManifest><slab name="boot"><bindings><binding><scope>OWAFrame</scope></binding></bindings></slab></slabManifest>"#,
+    )
+    .unwrap();
+    for (f, t) in [("controlstyles.css", ".a{}"), ("0/controlstyles.owa.mouse.css", ".b{}"), ("fabric.font.0.css", ".c{}"), ("fabric.color.theme.base.css", ".d{}")] {
+        std::fs::write(prem.join("resources/styles").join(f), t).unwrap();
+    }
+    std::fs::write(
+        client.path().join("projection.aspx"),
+        "<%@ Page Language=\"c#\" %>\r\n<html dir=\"<%=IsRtl ? \"rtl\" : \"ltr\"%>\">\r\n<%=InlineStyles(\"controlstyles.css\") %><%=InlineStyles(\"controlstyles.owa.css\", true, true) %>\
+         <%=InlineFontCss() %><%=InlineFabricCss() %><%=InlineStyles(\"missing.css\") %>\r\n</html>",
+    )
+    .unwrap();
+    let e = env_with(&format!("[owa]\nclient_dir = {:?}\n", client.path())).await;
+    let r = send(&e, "GET", "/owa/projection.aspx", &[("user-agent", CHROME)], "").await;
+    assert_eq!(r.status, StatusCode::FOUND, "without a session the logon form");
+    assert!(r.header("location").starts_with("https://mail.example.test/owa/auth/logon.aspx?url="));
+    let cookies = logon(&e, "alice@example.test", "secret", "0").await;
+    let auth: &[(&str, &str)] = &[("cookie", &cookies), ("user-agent", CHROME)];
+    let r = send(&e, "GET", "/owa/Projection.aspx", auth, "").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.header("content-type"), "text/html; charset=utf-8");
+    assert_eq!((r.header("cache-control"), r.header("pragma"), r.header("expires"), r.header("x-frame-options")), ("no-cache", "no-cache", "-1", "SAMEORIGIN"));
+    assert!(r.body.contains("<html dir=\"ltr\">"), "{}", r.body);
+    assert!(r.body.contains("<style>.a{}</style><style>.b{}</style><style>.c{}</style><style>.d{}</style>"), "{}", r.body);
+    let r = send(&e, "GET", "/owa/projection.aspx?abc=a+b%2F&bFS=1", auth, "").await;
+    assert_eq!((r.status, r.header("location")), (StatusCode::FOUND, "https://mail.example.test/owa/projection.aspx?bFS=1#abc=a+b%2f"));
+    // deeplink.aspx: the same class, with the boot type of a deep link in the session settings.
+    std::fs::write(client.path().join("deeplink.aspx"), "<script>var s = {<%=ServerSettings%>};</script>").unwrap();
+    let r = send(&e, "GET", "/owa/deeplink.aspx", auth, "").await;
+    assert_eq!((r.status, r.header("cache-control")), (StatusCode::OK, "no-cache"));
+    assert!(r.body.contains(",'bootType': 'StandardDeepLinkCompose',};"), "{}", r.body);
+}
+
+/// The S/MIME extension's update manifest and the control's installers are served without a session, from the client
+/// directory (`SmimeCrxUpdate.ashx`, web.config `<location path="smime">`).
+#[tokio::test]
+async fn smime_control_downloads_need_no_session() {
+    let client = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(client.path().join("smime")).unwrap();
+    std::fs::write(client.path().join("smime/owasmime.msi"), "msi").unwrap();
+    std::fs::write(client.path().join("smime/Microsoft.Outlook.Smime.crx"), "crx").unwrap();
+    std::fs::write(client.path().join("web.msi"), "no").unwrap();
+    std::fs::write(
+        client.path().join("SmimeCrxUpdate.ashx"),
+        "private const string smimeExtensionVersion = \"1.2.3\";\r\nprivate const string smimeExtensionId = \"abcdef\";\r\n",
+    )
+    .unwrap();
+    let e = env_with(&format!("[owa]\nclient_dir = {:?}\n", client.path())).await;
+    let r = send(&e, "GET", "/owa/smime/owasmime.msi", &[], "").await;
+    assert_eq!((r.status, r.header("content-type"), r.header("cache-control")), (StatusCode::OK, "application/octet-stream", "public, max-age=2592000"));
+    let r = send(&e, "GET", "/owa/smime/Microsoft.Outlook.Smime.crx", &[], "").await;
+    assert_eq!((r.status, r.header("content-type")), (StatusCode::OK, "application/x-chrome-extension"));
+    assert_eq!(send(&e, "GET", "/owa/smime/../web.msi", &[], "").await.status, StatusCode::NOT_FOUND);
+    let r = send(&e, "GET", "/owa/SmimeCrxUpdate.ashx?os=win", &[], "").await;
+    assert_eq!((r.status, r.header("content-type"), r.header("cache-control")), (StatusCode::OK, "application/xml; charset=utf-8", "no-cache"));
+    assert!(r.body.contains("<app appid=\"abcdef\">"), "{}", r.body);
+    assert!(r.body.contains("version=\"1.2.3\" codebase=\"https://mail.example.test/owa/smime/Microsoft.Outlook.Smime.crx\""), "{}", r.body);
+    let r = send(&e, "GET", "/owa/SmimeCrxUpdate.ashx?os=mac", &[], "").await;
+    assert!(r.body.contains("<app appid=\"abcdef\" />"), "{}", r.body);
+}
+
+/// The view options are the mailbox's `OWA.ViewStateConfiguration`: loading the boot data creates it, so that the client's
+/// `UpdateUserConfiguration` finds it, and what was saved is in `ViewStateConfiguration` at the next load.
+#[tokio::test]
+async fn view_state_is_created_on_load_and_read_back() {
+    let e = env().await;
+    let cookies = logon(&e, "alice@example.test", "secret", "4").await;
+    let (cookies, canary) = get_canary(&e, &cookies).await;
+    let boot = || async { service(&e, &cookies, &canary, "GetOwaUserConfiguration", &Value::Null).await.json()["ViewStateConfiguration"].clone() };
+    let v = boot().await;
+    assert_eq!((v["GlobalFolderViewState"].clone(), v["CalendarViewTypeDesktop"].clone()), (Value::Null, json!(4)));
+    let entry = |k: &str, ty: &str, val: &str| {
+        json!({"__type": "UserConfigurationDictionaryEntry:#Exchange", "DictionaryKey": {"Type": "String", "Value": [k]}, "DictionaryValue": {"Type": ty, "Value": [val]}})
+    };
+    let state = r#"{"Width":375,"IsConversationView":false}"#;
+    let r = service(&e, &cookies, &canary, "UpdateUserConfiguration", &json!({"__type": "UpdateUserConfigurationJsonRequest:#Exchange", "Body": {
+        "__type": "UpdateUserConfigurationOwaRequest:#Exchange", "UserConfiguration": {
+            "UserConfigurationName": {"__type": "UserConfigurationNameType:#Exchange", "BaseFolderId": {"__type": "DistinguishedFolderId:#Exchange", "Id": "root"}, "Name": "OWA.ViewStateConfiguration"},
+            "Dictionary": [entry("GlobalFolderViewState", "String", state), entry("CalendarViewTypeDesktop", "Integer32", "2"), entry("CalendarSidePanelIsExpanded", "Boolean", "false"),
+                entry("SelectedCalendarsDesktop", "StringArray", "abc"), entry("SearchBitFlags", "String", "no number")]}}}))
+    .await;
+    assert_eq!(r.json()["Body"]["ResponseMessages"]["Items"][0]["ResponseCode"], "NoError", "{}", r.body);
+    let v = boot().await;
+    assert_eq!(v["GlobalFolderViewState"], json!(state));
+    assert_eq!((v["CalendarViewTypeDesktop"].clone(), v["CalendarSidePanelIsExpanded"].clone()), (json!(2), json!(false)));
+    assert_eq!((v["SelectedCalendarsDesktop"].clone(), v["SearchBitFlags"].clone()), (json!(["abc"]), json!(0)));
+}
+
+/// `UserOptions`, `SafetyUserOptions`, the Archive folder and the send limit are the mailbox's, not the template's.
+#[tokio::test]
+async fn user_configuration_values_come_from_the_mailbox() {
+    let e = env().await;
+    let cookies = logon(&e, "alice@example.test", "secret", "4").await;
+    let (cookies, canary) = get_canary(&e, &cookies).await;
+    let boot = || async { service(&e, &cookies, &canary, "GetOwaUserConfiguration", &Value::Null).await.json() };
+    let v = boot().await;
+    assert_eq!(v["SessionSettings"]["MaxMessageSizeInKb"], json!(10240));
+    assert_eq!(v["UserOptions"]["ArchiveFolderId"], Value::Null);
+    assert_eq!((v["SafetyUserOptions"]["BlockContentFromUnknownSenders"].clone(), v["SafetyUserOptions"]["ReportToExternalSender"].clone()), (json!(false), json!(true)));
+
+    let shell = ex_directory::shell::Env {
+        hostname: "mail.example.test".into(),
+        domains: vec!["example.test".into()],
+        hash_password: Box::new(|p| format!("hash:{p}")),
+        nt_hash: Box::new(|p| [p.len() as u8; 16]),
+        data_dir: e.state.config.data_dir.clone(),
+        devices: None,
+        inbox_rules: None,
+    };
+    let line: Vec<String> = ["Set-Mailbox", "alice", "-MaxSendSize", "20MB"].iter().map(|s| (*s).to_owned()).collect();
+    ex_directory::shell::run(&e.state.store, &shell, &line, &mut Vec::new(), &mut Vec::new()).await.unwrap_or_else(|x| panic!("{}", x.0));
+    let call = async |action: &str, body: Value| {
+        let body = json!({"__type": format!("{action}JsonRequest:#Exchange"), "Header": {"RequestServerVersion": "Exchange2013"}, "Body": body});
+        service(&e, &cookies, &canary, action, &body).await.json()["Body"]["ResponseMessages"]["Items"][0].clone()
+    };
+    let save = async |name: &str, key: &str, value: &str| {
+        let r = call("UpdateUserConfiguration", json!({"__type": "UpdateUserConfigurationOwaRequest:#Exchange", "UserConfiguration": {
+            "UserConfigurationName": {"__type": "UserConfigurationNameType:#Exchange", "BaseFolderId": {"__type": "DistinguishedFolderId:#Exchange", "Id": "root"}, "Name": name},
+            "Dictionary": [{"__type": "UserConfigurationDictionaryEntry:#Exchange", "DictionaryKey": {"Type": "String", "Value": [key]}, "DictionaryValue": {"Type": "Boolean", "Value": [value]}}]}})).await;
+        assert_eq!(r["ResponseCode"], "NoError", "{r}");
+    };
+    save("Safety.UserOptions", "ReportToExternalSender", "false").await;
+    save("OWA.UserOptions", "CheckForReportJunkDialog", "false").await;
+    let r = call("CreateFolder", json!({"__type": "CreateFolderRequest:#Exchange", "ParentFolderId": {"__type": "TargetFolderId:#Exchange", "BaseFolderId": {"__type": "DistinguishedFolderId:#Exchange", "Id": "msgfolderroot"}},
+        "Folders": [{"__type": "Folder:#Exchange", "DisplayName": "Archive"}]})).await;
+    assert_eq!(r["ResponseCode"], "NoError", "{r}");
+
+    let v = boot().await;
+    assert_eq!(v["SessionSettings"]["MaxMessageSizeInKb"], json!(20480));
+    assert_eq!(v["UserOptions"]["ArchiveFolderId"], r["Folders"][0]["FolderId"]["Id"]);
+    assert_eq!(v["SafetyUserOptions"]["ReportToExternalSender"], json!(false));
+    assert_eq!(v["UserOptions"]["CheckForReportJunkDialog"], json!(false));
+}
+
+/// `/owa/<domain>` is the start page of that realm (`UrlUtilities.ValidateFederatedDomainInURL`), which is what a request
+/// for `manifest.json` is too; the other files of the vdir are cached for 30 days (applicationHost.config).
+#[tokio::test]
+async fn a_domain_in_the_path_is_the_realm_of_the_start_page() {
+    let client = tempfile::tempdir().unwrap();
+    std::fs::write(client.path().join("prefetch.js"), "x").unwrap();
+    let e = env_with(&format!("[owa]\nclient_dir = {:?}\n", client.path())).await;
+    let r = send(&e, "GET", "/owa/contoso.com", &[], "").await;
+    assert_eq!(r.status, StatusCode::FOUND, "without a session the logon form");
+    let cookies = logon(&e, "alice@example.test", "secret", "4").await;
+    let auth: &[(&str, &str)] = &[("cookie", &cookies)];
+    let r = send(&e, "GET", "/owa/Manifest.json", auth, "").await;
+    assert_eq!((r.status, r.header("content-type"), r.header("cache-control")), (StatusCode::OK, "text/html; charset=utf-8", "no-cache"));
+    assert!(r.body.contains(r#"window.location.replace("\x2fowa\x2f\x3frealm\x3dmanifest.json" + window.location.hash);"#), "{}", r.body);
+    let r = send(&e, "GET", "/owa/a.b?x=1", auth, "").await;
+    assert!(r.body.contains(r#"("\x2fowa\x2f\x3fx\x3d1\x26realm\x3da.b" + "#), "{}", r.body);
+    let r = send(&e, "GET", "/owa/prefetch.js", auth, "").await;
+    assert_eq!((r.status, r.header("cache-control")), (StatusCode::OK, "public, max-age=2592000"));
+    assert_eq!(crate::boot::realm_in_path("/owa/15.2.2562.57"), None);
+    assert_eq!(crate::boot::realm_in_path("/owa/bob@contoso.com"), None);
+    assert_eq!(crate::boot::realm_in_path("/owa/default.aspx"), None);
+    assert_eq!(crate::boot::realm_in_path("/owa/a..b"), None);
+}
+
+#[path = "tests_disconnected.rs"]
+mod disconnected;

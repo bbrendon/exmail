@@ -8,6 +8,7 @@ use super::{Ctx, Error};
 use crate::opath::{self, Expr};
 use crate::props::{ATTR_PROPS, RecipientSchema};
 use crate::snapshot::{Facts, Snapshot, Target};
+use ex_store::AttrOwner;
 use ex_store::{Source, Trustee, attrs};
 
 /// `ResultSize`: the default of `Get-Mailbox` and friends is 1000.
@@ -33,7 +34,12 @@ pub(crate) fn limit<T>(ctx: &mut Ctx<'_>, mut v: Vec<T>, size: Option<usize>) ->
 /// Parses a `-Filter` / `-RecipientFilter` argument.
 // The filter parameters convert the text with QueryParser; a failure is reported as a binding error.
 pub(crate) fn parse_filter(param: &str, query: &str) -> Result<Option<Expr>, Error> {
-    opath::parse(query, &RecipientSchema).map_err(|e| {
+    parse_filter_in(param, query, &RecipientSchema)
+}
+
+/// [`parse_filter`] with the filterable properties of a cmdlet.
+pub(crate) fn parse_filter_in(param: &str, query: &str, schema: &dyn opath::Schema) -> Result<Option<Expr>, Error> {
+    opath::parse(query, schema).map_err(|e| {
         Error::new(format!(
             "Cannot bind parameter '{param}' to the target. Exception setting \"{param}\": \"{}\"",
             e.message
@@ -49,6 +55,8 @@ pub(crate) async fn set_attr(
     value: Option<&str>,
 ) -> Result<(), Error> {
     let s = ctx.store;
+    // A string property set to the empty text is cleared (`Set-User -City ''` leaves the attribute unset).
+    let value = value.filter(|v| !v.is_empty());
     match (t, value) {
         (Target::Account(id), Some(v)) => s.set_attr(id, name, v, Source::Local).await?,
         (Target::Account(id), None) => {
@@ -65,6 +73,22 @@ pub(crate) async fn set_attr(
         (Target::PublicFolder(_), _) => {}
     }
     Ok(())
+}
+
+/// Stores a multivalued attribute: as a whole where the parameter gave it (`replaced`), else what led from `base` to
+/// `new` is applied to the values stored now, so another administrator's `@{Add=..}` stays.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn set_attr_list(ctx: &Ctx<'_>, t: Target, name: &str, base: Option<&str>, new: Option<&str>, separator: Option<char>, replaced: bool, most: Option<(usize, &str)>) -> Result<(), Error> {
+    let owner = match t {
+        Target::Account(id) => AttrOwner::Account(id),
+        Target::Group(id) => AttrOwner::Group(id),
+        Target::Contact(id) => AttrOwner::Contact(id),
+        Target::PublicFolder(_) => return Ok(()),
+    };
+    if replaced {
+        return set_attr(ctx, t, name, new).await;
+    }
+    Ok(ctx.store.change_attr_list(owner, name, base.unwrap_or_default(), new.unwrap_or_default(), separator, most).await?)
 }
 
 /// Applies the person and custom attribute parameters that were given (`Department`, `CustomAttribute3`, ...).
@@ -101,25 +125,28 @@ pub(crate) async fn apply_attr_params(
     }
     for (param, n) in EXTENSION.iter().zip(1u8..) {
         if let Some(m) = b.multi(param) {
-            let current: Vec<String> = ctx
-                .snapshot()
-                .await?
-                .facts(t)
-                .and_then(|f| f.attrs.get(&attrs::extension_custom_attribute(n)).cloned())
-                .map(|v| v.split('\n').map(str::to_owned).collect())
-                .unwrap_or_default();
+            let stored = ctx.snapshot().await?.facts(t).and_then(|f| f.attrs.get(&attrs::extension_custom_attribute(n)).cloned());
+            let current: Vec<String> = stored.as_deref().map(|v| v.split('\n').map(str::to_owned).collect()).unwrap_or_default();
             let v = apply_multi(current, m);
             let attr = attrs::extension_custom_attribute(n);
-            set_attr(
-                ctx,
-                t,
-                &attr,
-                (!v.is_empty()).then(|| v.join("\n")).as_deref(),
-            )
-            .await?;
+            set_attr_list(ctx, t, &attr, stored.as_deref(), (!v.is_empty()).then(|| v.join("\n")).as_deref(), Some('\n'), is_replaced(b, param), None).await?;
         }
     }
     Ok(())
+}
+
+/// Whether `-P a,b` or `-P $null` gave the property as a whole (`MultiValuedPropertyBase.WasCleared`), not `@{Add=..;Remove=..}`.
+pub(crate) fn is_replaced(b: &Bound, param: &str) -> bool {
+    b.is_null(param) || b.multi(param).is_some_and(|m| m.replace.is_some())
+}
+
+/// Tells the save of `loaded` which multivalued properties (`(parameter, JSON pointer)`) were given as a whole.
+pub(crate) fn mark_replaced<T>(b: &Bound, loaded: &mut ex_store::Loaded<T>, properties: &[(&str, String)]) {
+    for (param, pointer) in properties {
+        if is_replaced(b, param) {
+            loaded.replaced(pointer);
+        }
+    }
 }
 
 /// The new value of a multi-valued property after `-P a,b`, `-P $null` or `-P @{Add=..;Remove=..}`.
@@ -165,6 +192,19 @@ pub(crate) fn apply_targets(
 
 pub(crate) fn trustees_of(ts: &[Target]) -> Vec<Trustee> {
     ts.iter().filter_map(|t| lookup::trustee_of(*t)).collect()
+}
+
+/// [`trustees_of`] for the owner list.
+pub(crate) fn owner_trustees_of(ts: &[Target]) -> Vec<Trustee> {
+    ts.iter().filter_map(|t| lookup::owner_trustee_of(*t)).collect()
+}
+
+/// [`target_of`] for the owner list.
+pub(crate) fn owner_target_of(t: Trustee) -> Option<Target> {
+    match t {
+        Trustee::Contact(id) => Some(Target::Contact(id)),
+        t => target_of(t),
+    }
 }
 
 pub(crate) fn target_of(t: Trustee) -> Option<Target> {
@@ -275,8 +315,49 @@ pub(crate) fn recipient_obj(ctx: &Ctx<'_>, snap: &Snapshot, t: Target) -> Option
             .unwrap_or_default();
         o = o.with(name, Cell::multi(vals));
     }
+    for (name, cell) in super::moderation::cells(ctx, snap, t) {
+        o = o.with(name, cell);
+    }
+    o = o
+        .with("Guid", Cell::text(snap.object_guid(t).to_string()))
+        .with("DistinguishedName", Cell::opt(snap.distinguished_name(t).as_deref()))
+        .with("OrganizationalUnit", Cell::text(snap.organizational_unit(t)))
+        .with(
+            "EmailAddressPolicyEnabled",
+            Cell::Bool(Snapshot::email_address_policy_enabled(&f)),
+        );
+    let version = match f.details {
+        "MailUser" | "MailUniversalDistributionGroup" | "MailUniversalSecurityGroup" | "MailNonUniversalGroup" => Some("0.10 (14.0.100.0)"),
+        "DynamicDistributionGroup" => None,
+        _ => Some("0.20 (15.0.0.0)"),
+    };
+    if let Some(v) = version {
+        o = o.with("ExchangeVersion", Cell::text(v));
+    }
+    if f.details.ends_with("Mailbox") {
+        o = o.with("SharingPolicy", Cell::text("Default Sharing Policy"));
+    }
     o = o.with("Identity", Cell::text(ctx.env.identity(&f.name)));
     Some(o)
+}
+
+/// The mailbox-storage properties `Get-Recipient` (a `ReducedRecipient`) and `Get-Mailbox` show: `ExchangeGuid`,
+/// `Database`, `UMEnabled`. Every recipient has them; the ones without a mailbox hold the schema default.
+pub(crate) fn storage_props(o: Obj, snap: &Snapshot, t: Target) -> Obj {
+    o.with("ExchangeGuid", Cell::text(snap.exchange_guid(t).to_string()))
+        .with("Database", Cell::opt(snap.database(t)))
+        .with("UMEnabled", Cell::Bool(false))
+}
+
+/// The archive properties `Get-Recipient` shows (`Get-Mailbox` has its own, with the quotas, in `archive::mailbox_props`).
+pub(crate) fn archive_props(o: Obj, snap: &Snapshot, t: Target) -> Obj {
+    let g = snap.archive_guid(t);
+    let has = !g.is_nil();
+    o.with("ArchiveGuid", Cell::text(g.to_string()))
+        .with("ArchiveDatabase", if has { Cell::opt(snap.database(t)) } else { Cell::Empty })
+        .with("ArchiveState", Cell::text(if has { "Local" } else { "None" }))
+        .with("ArchiveStatus", Cell::text("None"))
+        .with("ArchiveRelease", Cell::Empty)
 }
 
 fn manager_cell(ctx: &Ctx<'_>, snap: &Snapshot, f: &Facts) -> Cell {

@@ -779,3 +779,6 @@ async fn reconnect_with_old_cookies_replaces_the_session() {
     let r = mapi(&e, "alice@example.test", EMSMDB, "Execute", &[("MapiContext", &old_ctx), ("MapiSequence", &old_seq)], execute_body(vec![], vec![], 0, Encoding::PLAIN)).await;
     assert_eq!(r.code(), 10);
 }
+
+#[path = "tests_disconnected.rs"]
+mod disconnected;

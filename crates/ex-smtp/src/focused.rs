@@ -80,7 +80,7 @@ async fn try_classify(state: &AppState, account_id: i64, raw: &[u8]) -> ex_store
     let over = store.classification_overrides(account_id).await?.get(&sender).copied();
     let mut known = Known::default();
     if over.is_none() {
-        known.same_org = sender.rsplit_once('@').is_some_and(|(_, d)| state.config.domains.iter().any(|x| x.eq_ignore_ascii_case(d)));
+        known.same_org = sender.rsplit_once('@').is_some_and(|(_, d)| state.accepted_domains().is_internal(d));
         if !known.same_org {
             if let Ok(f) = store.folder_by_role(account_id, FolderRole::SentItems).await {
                 known.sent_to = store.folder_has_recipient(account_id, f.id, &sender).await?;

@@ -29,7 +29,7 @@ use chrono::Utc;
 use ex_rules::ids::{MailboxIdentity, fid_for_folder_row, mid_for_item_row};
 use ex_rules::props::{PropValue, Style};
 use ex_rules::wire::Writer;
-use sqlx::{Sqlite, Transaction};
+
 use uuid::Uuid;
 
 const CALENDAR_ASSISTANT: Uuid = Uuid::from_u128(0x11000E07_B51B_40D6_AF21_CAA85EDAB1D0);
@@ -286,7 +286,8 @@ impl Store {
             .bind(item.id)
             .fetch_one(self.pool())
             .await?;
-        let hold = attr(crate::quota::attrs::SINGLE_ITEM_RECOVERY) == Some("true");
+        // `COWSession.HoldEnabled`: a litigation hold as much as Single Item Recovery.
+        let hold = self.hold(account_id).await?.any();
         Ok(Some(Plan {
             log_folder: log.id,
             ids,
@@ -366,14 +367,14 @@ impl Store {
 
     /// The trigger, `ItemVersion` and `ClientIntent` the item's last logged save left on it; `None` when never stamped.
     async fn calendar_log_old_stamp(
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut sqlx::SqliteConnection,
         item_id: i64,
         plan: &Plan,
     ) -> Result<Option<Stamp>> {
         let rows: Vec<(i64, Vec<u8>)> =
             sqlx::query_as("SELECT tag, value FROM item_prop WHERE item_id = ?")
                 .bind(item_id)
-                .fetch_all(&mut **tx)
+                .fetch_all(&mut *tx)
                 .await?;
         let read = |lid: u32, ptype: u16| {
             let id = plan.id(lid)?;
@@ -478,7 +479,7 @@ impl Store {
     /// Before the write: copies the stored version of the item into Calendar Logging (`CoreCalendarItemVersion.CreateVersion`)
     /// and stamps the live item for the save that follows. Same modseq as the write, no event of its own.
     async fn calendar_log_before_inner(
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut sqlx::SqliteConnection,
         item: &Item,
         plan: &Plan,
         modseq: i64,
@@ -508,7 +509,7 @@ impl Store {
     /// After a hard delete from the mailbox: the item, now in Recoverable Items and stamped, is copied once more unless a
     /// hold applies (`PerformFolderCopyOnWrite(copyAfterSave: !HoldEnabled)`).
     async fn calendar_log_after_inner(
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut sqlx::SqliteConnection,
         item: &Item,
         plan: &Plan,
         modseq: i64,
@@ -522,7 +523,7 @@ impl Store {
     /// The copy: every property but the bodies and the attachments, marked read, in Calendar Logging. `stamp` replaces the
     /// stamp properties of the source (an item that never had one).
     async fn calendar_log_copy_tx(
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut sqlx::SqliteConnection,
         item: &Item,
         plan: &Plan,
         modseq: i64,
@@ -530,7 +531,7 @@ impl Store {
     ) -> Result<()> {
         let props: String = sqlx::query_scalar("SELECT props FROM item WHERE id = ?")
             .bind(item.id)
-            .fetch_one(&mut **tx)
+            .fetch_one(&mut *tx)
             .await?;
         let mut v: serde_json::Value =
             serde_json::from_str(&props).unwrap_or(serde_json::Value::Null);
@@ -555,12 +556,12 @@ impl Store {
         .bind(props.len() as i64)
         .bind(&props)
         .bind(msg_size)
-        .fetch_one(&mut **tx)
+        .fetch_one(&mut *tx)
         .await?;
         let rows: Vec<(i64, Vec<u8>)> =
             sqlx::query_as("SELECT tag, value FROM item_prop WHERE item_id = ?")
                 .bind(item.id)
-                .fetch_all(&mut **tx)
+                .fetch_all(&mut *tx)
                 .await?;
         let replaced: Vec<u16> = if stamp.is_some() {
             LIDS.iter().filter_map(|l| plan.id(*l)).collect()
@@ -576,7 +577,7 @@ impl Store {
                 .bind(id)
                 .bind(tag)
                 .bind(value)
-                .execute(&mut **tx)
+                .execute(&mut *tx)
                 .await?;
         }
         for b in stamp.unwrap_or_default() {
@@ -584,7 +585,7 @@ impl Store {
                 .bind(id)
                 .bind(b.tag as i64)
                 .bind(&b.value)
-                .execute(&mut **tx)
+                .execute(&mut *tx)
                 .await?;
         }
         Ok(())
@@ -648,7 +649,7 @@ impl Store {
         Box::pin(self.calendar_log_plan_inner(item, trigger, new_props)).await
     }
     pub(crate) async fn calendar_log_before_tx(
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut sqlx::SqliteConnection,
         item: &Item,
         plan: &Plan,
         modseq: i64,
@@ -656,7 +657,7 @@ impl Store {
         Box::pin(Self::calendar_log_before_inner(tx, item, plan, modseq)).await
     }
     pub(crate) async fn calendar_log_after_tx(
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut sqlx::SqliteConnection,
         item: &Item,
         plan: &Plan,
         modseq: i64,

@@ -15,3 +15,26 @@ findtime = 10m
 bantime  = 24h
 # Loopback, private networks, then known-good public addresses (site and user IPs; one per entry, with a note).
 ignoreip = 127.0.0.1/8 ::1 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16
+
+# Scanners and exploit probes in the HTTP access log (filter exmail-probe). Real clients never send these, so the
+# threshold is low; a slow scanner (one request every few hours) is reported within a day.
+[exmail-probe]
+enabled  = true
+backend  = systemd
+filter   = exmail-probe
+action   = ipdb-edl
+maxretry = 3
+findtime = 1d
+bantime  = 7d
+ignoreip = 127.0.0.1/8 ::1 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16
+
+# Path enumeration in the HTTP access log (filter exmail-scan): 404s outside Exchange's virtual directories.
+[exmail-scan]
+enabled  = true
+backend  = systemd
+filter   = exmail-scan
+action   = ipdb-edl
+maxretry = 10
+findtime = 10m
+bantime  = 7d
+ignoreip = 127.0.0.1/8 ::1 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16

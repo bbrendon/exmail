@@ -11,6 +11,8 @@ mod ntlm_tests;
 mod oauth_tests;
 #[cfg(test)]
 mod app_password_tests;
+#[cfg(test)]
+mod eas_clientcert_tests;
 
 use anyhow::{Context, bail};
 use axum::{
@@ -168,6 +170,13 @@ async fn run() -> anyhow::Result<()> {
     {
         filter = filter.add_directive(d);
     }
+    // The access log is not diagnostic output: it stays on at INFO whatever level RUST_LOG sets for the rest
+    // ([logging] http_access turns it off), unless RUST_LOG names it.
+    if !std::env::var("RUST_LOG").is_ok_and(|v| v.contains("exmail::access"))
+        && let Ok(d) = "exmail::access=info".parse()
+    {
+        filter = filter.add_directive(d);
+    }
     tracing_subscriber::fmt()
         .with_env_filter(filter)
         // Colour codes only on a terminal: under systemd the log goes to journald as plain text.
@@ -187,6 +196,9 @@ async fn run() -> anyhow::Result<()> {
     let store = Store::open_with(&config.data_dir, ex_store::StoreOptions { compression, durability: durability(&config), no_recoverable_items_purge: config.storage.disable_recoverable_items_purge, ..Default::default() })
         .await
         .with_context(|| format!("opening store in {}", config.data_dir.display()))?;
+    // The accepted domains are the single source of mail flow: a store without a list is seeded from `domains` of the
+    // config file (`InstallDefaultAcceptedDomain`), domains added to the file later are merged.
+    ex_directory::transport::accepteddomain::prime(&store, &config.domains).await.context("seeding the accepted domains")?;
 
     match args.command.unwrap_or(Command::Serve) {
         Command::Serve => serve(config, store).await,
@@ -224,6 +236,7 @@ fn durability(config: &Config) -> ex_store::Durability {
 
 /// Runs an Exchange Management Shell command (`exmail <Cmdlet> -Param value ...`).
 async fn shell(store: &Store, config: &Config, args: &[String]) -> anyhow::Result<()> {
+    ex_auth::install_password_changer();
     let env = ex_directory::shell::Env {
         hostname: config.hostname.clone(),
         domains: config.domains.clone(),
@@ -234,7 +247,10 @@ async fn shell(store: &Store, config: &Config, args: &[String]) -> anyhow::Resul
         // The Inbox rules are converted by the EWS and OWA code, which works on the shared application state (no listeners are started here).
         inbox_rules: Some(std::sync::Arc::new(ex_owa::ShellInboxRules::new(AppState { config: std::sync::Arc::new(config.clone()), store: store.clone(), tls: None }))),
     };
-    let (mut out, mut err) = (std::io::stdout().lock(), std::io::stderr().lock());
+    // The handles stay unlocked (each write locks by itself). The log goes to stdout from whatever thread has something to
+    // say, SQLite's connection threads among them (a statement slower than a second), so a lock held over this await
+    // left that thread and the cmdlet waiting for each other for ever.
+    let (mut out, mut err) = (std::io::stdout(), std::io::stderr());
     if let Err(e) = ex_directory::shell::run(store, &env, args, &mut out, &mut err).await {
         use std::io::Write;
         let _ = out.flush();
@@ -432,6 +448,13 @@ fn read_password() -> anyhow::Result<String> {
 
 async fn serve(config: Config, store: Store) -> anyhow::Result<()> {
     info!(hostname = %config.hostname, data_dir = %config.data_dir.display(), "starting");
+    if let Some(dir) = config.ecp.client_dir.as_deref() {
+        let missing = ex_core::managed_resources::missing_libraries(dir);
+        if !missing.is_empty() {
+            let files: Vec<String> = missing.iter().map(|(lib, dir)| dir.join(format!("{}.dll", lib.assembly())).display().to_string()).collect();
+            warn!(missing = %files.join(", "), "[ecp] client_dir: libraries are missing; pages that need them will be refused until they are copied and exmail is restarted");
+        }
+    }
     ex_auth::configure(config.ldap.as_ref()).map_err(anyhow::Error::msg).context("[ldap] configuration")?;
     if let Some(l) = ex_auth::ldap() {
         let l = l.clone();
@@ -440,11 +463,13 @@ async fn serve(config: Config, store: Store) -> anyhow::Result<()> {
     let ad_sync = ex_auth::ldap().filter(|_| config.ldap.as_ref().and_then(|l| l.sync.as_ref()).is_some_and(|s| s.enabled)).cloned();
     // Full-text candidate index for FindItem QueryString searches (the existing indexing of old mail runs in the background).
     ex_eas::enable_search_index(&store).await.context("full-text index")?;
+    ex_eas::forget_removed_mailboxes(&config.data_dir, &store).await.context("ActiveSync state of removed mailboxes")?;
     // The web mail list's sort and filter values (mail from before they were kept is read in the background).
     if config.webmail.enabled {
         ex_webmail::spawn_list_index(&store);
     }
     let (acceptor, certs) = tls::acceptor(&config).await?;
+    let cert_auth = tls::cert_auth(&config, &certs)?;
     let state = AppState { config: Arc::new(config), store, tls: Some(acceptor.clone()) };
     // One-time move of exmail's older OWA option copies to OWA.UserOptions / the WorkHours message (logs its counts; a
     // mailbox that fails is retried at the next start and does not stop the server).
@@ -459,7 +484,7 @@ async fn serve(config: Config, store: Store) -> anyhow::Result<()> {
     };
 
     if let Some(addr) = state.config.listen.https {
-        tasks.spawn(tls::serve_http(bind(addr, "HTTPS").await?, Some(acceptor), app.clone(), Some(stop_rx.clone())));
+        tasks.spawn(tls::serve_http_with(bind(addr, "HTTPS").await?, Some(acceptor), cert_auth.clone(), app.clone(), Some(stop_rx.clone())));
     }
     let l = &state.config.listen;
     for (addr, mode) in [
@@ -529,6 +554,14 @@ async fn serve(config: Config, store: Store) -> anyhow::Result<()> {
         Ok(())
     });
     tasks.spawn(collect_garbage(state.store.clone()));
+    tasks.spawn(refresh_accepted_domains(state.store.clone()));
+    {
+        let state = state.clone();
+        tasks.spawn(async move {
+            ex_mapi::junk_rule::watch(state).await;
+            Ok(())
+        });
+    }
     // The AD directory sync (`[ldap.sync] enabled`): groups, members and user attributes read from AD.
     if let Some(ldap) = ad_sync {
         let (store, domains) = (state.store.clone(), state.config.domains.clone());
@@ -637,7 +670,7 @@ async fn dispatch(State(state): State<AppState>, mut req: Request) -> Response {
     let conn_auth = req.extensions().get::<ex_http::ntlm::ConnAuth>().cloned().unwrap_or_default();
     // The URL base OAuth tokens are checked against, from the Host header when it is ours.
     let host = req.headers().get(axum::http::header::HOST).and_then(|v| v.to_str().ok()).map(str::to_owned).or_else(|| req.uri().authority().map(|a| a.to_string()));
-    let base = ex_http::oauth::trusted_base(&state.config, host.as_deref());
+    let base = ex_http::oauth::trusted_base(&state.config, &state.accepted_domains().names(), host.as_deref());
     let path = req.uri().path().to_owned();
     CLIENT.scope(client, ex_http::ntlm::scope_for(conn_auth, proto, base, path, route(state, req))).await
 }
@@ -656,9 +689,11 @@ async fn route(state: AppState, req: Request) -> Response {
     let method = req.method().clone();
     let request_type = req.headers().get("x-requesttype").and_then(|v| v.to_str().ok()).map(str::to_owned);
     let hostname = state.config.hostname.clone();
+    let access_log = state.config.logging.http_access;
     // Diagnostic labels only (no tokens, users or passwords): see ex_http::authlog.
     let log_host = ex_http::authlog::clip(req.headers().get(axum::http::header::HOST).and_then(|v| v.to_str().ok()).or(req.uri().authority().map(|a| a.as_str())), 100);
     let log_ua = ex_http::authlog::clip(req.headers().get(axum::http::header::USER_AGENT).and_then(|v| v.to_str().ok()), 120);
+    let log_query = ex_http::authlog::query(req.uri().query(), 200);
     let log_auth = ex_http::authlog::classify_authorization(req.headers().get(axum::http::header::AUTHORIZATION).and_then(|v| v.to_str().ok()));
     let cookies: Vec<String> = req.headers().get_all(axum::http::header::COOKIE).iter().filter_map(|v| v.to_str().ok()).map(str::to_owned).collect();
     let secure = client.is_some_and(|(_, https)| https);
@@ -671,11 +706,13 @@ async fn route(state: AppState, req: Request) -> Response {
         }
         None => resp,
     };
-    if let Some((ip, https)) = client {
+    if let Some((ip, https)) = client.filter(|_| access_log) {
         // X-ResponseCode is MAPI over HTTP's own error code (0 = success), sent with HTTP 200.
         let mapi_code = resp.headers().get("x-responsecode").and_then(|v| v.to_str().ok()).unwrap_or("-");
         let resp_auth = if resp.status() == StatusCode::UNAUTHORIZED { ex_http::authlog::challenge_schemes(resp.headers()) } else { "-".to_owned() };
-        debug!(client = %ip, https, %method, %path, host = %log_host, ua = %log_ua, auth = %log_auth, resp_auth = %resp_auth, request_type = request_type.as_deref().unwrap_or("-"), status = resp.status().as_u16(), x_response_code = mapi_code, ms = t0.elapsed().as_millis() as u64, "request");
+        // The access log (IIS W3C log): every request, at INFO whatever the diagnostic level ([logging] http_access).
+        // client= comes first, before any client-supplied field, so fail2ban can anchor on it.
+        info!(target: "exmail::access", client = %ip, https, %method, %path, query = %log_query, host = %log_host, ua = %log_ua, auth = %log_auth, resp_auth = %resp_auth, request_type = request_type.as_deref().unwrap_or("-"), status = resp.status().as_u16(), x_response_code = mapi_code, ms = t0.elapsed().as_millis() as u64, "request");
     }
     resp
 }
@@ -712,6 +749,7 @@ async fn route_protocol_inner(state: AppState, req: Request, path: &str) -> Resp
         Some(Protocol::ActiveSync) => ex_eas::handle(state, req).await,
         Some(Protocol::Ews) => ex_ews::handle(state, req).await,
         Some(Protocol::Owa) => ex_owa::handle(state, req).await,
+        Some(Protocol::Ecp) => ex_ecp::handle(state, req).await,
         Some(Protocol::MapiEmsmdb | Protocol::MapiNspi) => ex_mapi::handle(state, req).await,
         Some(Protocol::Oab) => ex_mapi::oab::handle(state, req).await,
         Some(p) => {
@@ -741,6 +779,18 @@ async fn calendar_repair(state: ex_http::AppState, policy: ex_assist::repair::Re
             Err(e) => warn!(error = %e, "CalendarRepairAssistant could not read the directory"),
         }
         tokio::time::sleep(policy.work_cycle).await;
+    }
+}
+
+/// Picks up changes to the accepted domains that another process made (`exmail New-AcceptedDomain` on the command line):
+/// the in-process cmdlets update the cache themselves.
+async fn refresh_accepted_domains(store: Store) -> anyhow::Result<()> {
+    let mut tick = tokio::time::interval(std::time::Duration::from_secs(3));
+    loop {
+        tick.tick().await;
+        if let Err(e) = ex_directory::transport::accepteddomain::refresh(&store).await {
+            warn!(error = %e, "accepted domains refresh failed");
+        }
     }
 }
 
@@ -829,6 +879,50 @@ mod tests {
         }
         // The same stranger on the TLS listener is fine (it authenticates there).
         assert_eq!(send(&mut app, "203.0.113.7:5000", true, "/nothing", &[]).await.0, StatusCode::NOT_FOUND);
+    }
+
+    /// Captures the lines of the `exmail::access` target while a test runs (thread-local subscriber; the test
+    /// runtime is single-threaded).
+    #[derive(Clone, Default)]
+    struct Captured(Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Captured {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    fn capture_access() -> (Captured, tracing::subscriber::DefaultGuard) {
+        let out = Captured::default();
+        let w = out.clone();
+        let sub = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_env_filter(tracing_subscriber::EnvFilter::new("warn,exmail::access=info"))
+            .with_writer(move || w.clone())
+            .finish();
+        (out, tracing::subscriber::set_default(sub))
+    }
+
+    #[tokio::test]
+    async fn access_log_at_info_by_default_and_off_by_config() {
+        let (out, _g) = capture_access();
+        let (mut on, _d) = app("").await;
+        let ua = [("user-agent", "probe/1.0 x"), ("host", "192.0.2.10")];
+        let mut r = req("GET", &ua);
+        *r.uri_mut() = "/(X(A))/x.aspx?a=1&X-OWA-CANARY=secret".parse().unwrap();
+        r.extensions_mut().insert(ConnInfo { peer: "203.0.113.7:4000".parse().unwrap(), tls: true });
+        assert_eq!(on.call(r).await.unwrap().status(), StatusCode::NOT_FOUND);
+        let text = String::from_utf8(out.0.lock().unwrap().clone()).unwrap();
+        assert_eq!(text.lines().count(), 1, "{text}");
+        assert!(text.contains(" INFO exmail::access: request client=203.0.113.7 https=true method=GET path=/(X(A))/x.aspx query=a=1&X-OWA-CANARY=*** host=192.0.2.10 ua=probe/1.0 x "), "{text}");
+        assert!(text.contains(" status=404 "), "{text}");
+
+        out.0.lock().unwrap().clear();
+        let (mut off, _d2) = app("[logging]\nhttp_access = false\n").await;
+        assert_eq!(send(&mut off, "203.0.113.7:4000", true, "/nothing", &[]).await.0, StatusCode::NOT_FOUND);
+        assert!(out.0.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

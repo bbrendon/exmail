@@ -2,7 +2,7 @@
 
 use crate::shell::selfservice::FORWARDING_ADDRESS;
 use crate::snapshot::{AccountInfo, Snapshot, Target, key};
-use ex_store::{AccountKind, Group, Member, Trustee};
+use ex_store::{AccountKind, Group, Member, Trustee, attrs};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// What an SMTP address belongs to.
@@ -58,6 +58,23 @@ pub struct SenderContext {
     /// The mailbox the sender address belongs to, if it belongs to one.
     pub account: Option<i64>,
     pub authenticated: bool,
+    /// What delivery restrictions compare with their lists.
+    pub check: RestrictionSender,
+}
+
+/// The sender of a delivery restriction check. Exchange compares the directory object of the P2 sender (the `Sender`
+/// header, else `From`), found by any of its proxy addresses, whether or not the submission was authenticated
+/// (`Categorizer.Sender.P2Address` / `SenderSchema`, `DeliveryRestriction.CheckRestriction`: `sender.ObjectId`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RestrictionSender {
+    /// The mailbox of [`SenderContext::account`].
+    #[default]
+    Account,
+    /// The recipient the P2 sender address resolved to, if it is one.
+    Resolved(Option<Target>),
+    /// No check: a journal report or a privileged sender (`DeliveryRestriction.CheckRestriction`,
+    /// `AcceptedJournalReport`, `AcceptedPrivilegedSender`).
+    Exempt,
 }
 
 /// Why one recipient (a group or a public folder) was refused.
@@ -71,6 +88,9 @@ pub enum FailureReason {
     PublicFolderDenied,
     /// The sender is on the group's `RejectMessagesFrom` list (5.7.121).
     GroupRejectedSender,
+    MailboxRequiresAuthentication,
+    MailboxRestricted,
+    MailboxRejectedSender,
     /// The sender is in a group on the group's `RejectMessagesFromDLMembers` list (5.7.122).
     GroupRejectedSenderGroup,
     /// The mailbox's `ForwardingAddress` leads back to it (5.4.6).
@@ -127,6 +147,10 @@ pub struct MessageState {
     pub history: Vec<HistoryRecord>,
     /// The forwarding of mailboxes was handled already (`ResolverMessage.RedirectHandled`).
     pub redirect_handled: bool,
+    /// Recipients a moderator approved for this message: moderation does not hold them again.
+    /// Header `X-MS-Exchange-Organization-Approval-Approved` (`RestrictedItem.ShouldSkipModerationBasedOnMessage`),
+    /// kept in process here so that no header from the network can claim an approval.
+    pub approved: Vec<String>,
 }
 
 /// A mailbox the categorizer forwarded through its `ForwardingAddress`.
@@ -196,6 +220,11 @@ pub struct Categorized {
     pub redirect_handled: Vec<i64>,
     /// The address each mailbox in `delivery.accounts` was reached under (the RCPT address or the primary address).
     pub emails: BTreeMap<i64, String>,
+    /// Recipients held for a moderator's approval: not delivered (a group is not expanded), the transport starts the
+    /// approval for each.
+    pub moderated: Vec<crate::moderation::Moderated>,
+    /// The groups expanded and the members each gave (the address each was reached under), in the order met.
+    pub expansions: Vec<(String, Vec<String>)>,
 }
 
 /// How a user may use a mailbox's address as the From of a message submitted through the store.
@@ -432,8 +461,8 @@ impl Snapshot {
         }
     }
 
-    /// The delivery restriction check of one group for one sender, in Exchange's order: authentication, the
-    /// rejected individuals, the accepted individuals, the rejected groups, the accepted groups, and finally the
+    /// The delivery restriction check of one group for one sender, in Exchange's order: the exemptions, authentication,
+    /// the rejected individuals, the accepted individuals, the rejected groups, the accepted groups, and finally the
     /// default (accepted when no accept list exists). An unresolved sender is on no list.
     pub fn check_group_delivery(
         &self,
@@ -443,56 +472,92 @@ impl Snapshot {
         let Some(g) = self.groups.get(&group_id) else {
             return Ok(());
         };
-        self.restriction(g, sender.account, !sender.authenticated)
+        let listed = |l: &[Trustee]| l.iter().filter_map(|t| target_of_trustee(*t)).collect::<Vec<_>>();
+        self.restriction(g.group.internal_only, &listed(&g.senders), &listed(&g.rejects), sender)
+    }
+
+    /// The same check for a mailbox (`RestrictedItem.CheckDeliveryRestrictions` runs `ADRecipientRestriction.Check`
+    /// for every recipient).
+    pub fn check_mailbox_delivery(&self, id: i64, sender: SenderContext) -> Result<(), Refusal> {
+        let Some(a) = self.accounts.get(&id) else {
+            return Ok(());
+        };
+        self.restriction(
+            a.attr(attrs::REQUIRE_SENDER_AUTH) == Some("true"),
+            &self.sender_list(id, attrs::ACCEPT_SENDERS),
+            &self.sender_list(id, attrs::REJECT_SENDERS),
+            sender,
+        )
+    }
+
+    /// The recipient an address belongs to, by any of its addresses.
+    pub fn recipient_of(&self, address: &str) -> Option<Target> {
+        self.index.get(&key(normalize_address(address))).copied()
+    }
+
+    /// A mailbox's accept or reject list (`attrs::ACCEPT_SENDERS` / `REJECT_SENDERS`); removed recipients are gone from it, as
+    /// AD drops links to them.
+    pub fn sender_list(&self, id: i64, name: &str) -> Vec<Target> {
+        self.accounts
+            .get(&id)
+            .and_then(|a| a.attr(name))
+            .into_iter()
+            .flat_map(str::split_whitespace)
+            .filter_map(TargetRef::parse)
+            .map(|r| r.0)
+            .filter(|t| self.exists(*t))
+            .collect()
     }
 
     fn restriction(
         &self,
-        g: &crate::snapshot::GroupData,
-        sender: Option<i64>,
-        unauthenticated: bool,
+        internal_only: bool,
+        senders: &[Target],
+        rejects: &[Target],
+        sender: SenderContext,
     ) -> Result<(), Refusal> {
-        if g.group.internal_only && unauthenticated {
+        let identity = match sender.check {
+            RestrictionSender::Exempt => return Ok(()),
+            RestrictionSender::Account => sender.account.map(Target::Account),
+            RestrictionSender::Resolved(t) => t,
+        };
+        if internal_only && !sender.authenticated {
             return Err(Refusal::InternalOnly);
         }
-        let individuals = |list: &[Trustee]| {
-            list.iter()
-                .any(|t| matches!(t, Trustee::Account(a) if Some(*a) == sender))
+        if rejects.is_empty() && senders.is_empty() {
+            return Ok(());
+        }
+        let default = || if senders.is_empty() { Ok(()) } else { Err(Refusal::SenderNotAllowed) };
+        let Some(who) = identity else {
+            return default();
         };
-        let via_groups = |list: &[Trustee]| {
-            sender.is_some_and(|s| {
-                list.iter()
-                    .any(|t| matches!(t, Trustee::Group(_)) && self.covers(*t, s))
+        // `AcceptMessagesOnlyFrom` and `RejectMessagesFrom` hold individuals, the `...DLMembers` lists hold groups.
+        let individuals = |list: &[Target]| list.iter().any(|t| !matches!(t, Target::Group(_)) && *t == who);
+        let via_groups = |list: &[Target]| {
+            list.iter().any(|t| {
+                let Target::Group(g) = t else { return false };
+                let e = self.expand_group(*g);
+                match who {
+                    Target::Account(a) => e.accounts.contains(&a),
+                    Target::Contact(c) => e.contacts.contains(&c),
+                    Target::Group(n) => n != *g && e.groups.contains(&n),
+                    Target::PublicFolder(_) => false,
+                }
             })
         };
-        let accept_empty = g.senders.is_empty();
-        if g.rejects.is_empty() && accept_empty {
-            return Ok(());
-        }
-        if sender.is_none() {
-            return if accept_empty {
-                Ok(())
-            } else {
-                Err(Refusal::SenderNotAllowed)
-            };
-        }
-        if individuals(&g.rejects) {
+        if individuals(rejects) {
             return Err(Refusal::SenderRejected);
         }
-        if individuals(&g.senders) {
+        if individuals(senders) {
             return Ok(());
         }
-        if via_groups(&g.rejects) {
+        if via_groups(rejects) {
             return Err(Refusal::SenderGroupRejected);
         }
-        if via_groups(&g.senders) {
+        if via_groups(senders) {
             return Ok(());
         }
-        if accept_empty {
-            Ok(())
-        } else {
-            Err(Refusal::SenderNotAllowed)
-        }
+        default()
     }
 
     /// Resolves recipient addresses like the categorizer: unknown addresses are reported, a group is checked
@@ -535,6 +600,8 @@ impl Snapshot {
         let mut histories: BTreeMap<i64, Vec<HistoryRecord>> = BTreeMap::new();
         let mut redirect_handled = BTreeSet::new();
         let mut emails: BTreeMap<i64, String> = BTreeMap::new();
+        let mut moderated: Vec<crate::moderation::Moderated> = Vec::new();
+        let mut expansions: Vec<(String, Vec<String>)> = Vec::new();
         fn push_unique(list: &mut Vec<String>, a: &str) {
             if !list.iter().any(|e| e.eq_ignore_ascii_case(a)) {
                 list.push(a.to_owned());
@@ -564,6 +631,25 @@ impl Snapshot {
             match p.target {
                 Target::Account(id) => {
                     let Some(a) = self.accounts.get(&id) else { continue };
+                    if let Err(r) = self.check_mailbox_delivery(id, sender) {
+                        let reason = match r {
+                            Refusal::InternalOnly => FailureReason::MailboxRequiresAuthentication,
+                            Refusal::SenderNotAllowed => FailureReason::MailboxRestricted,
+                            Refusal::SenderRejected => FailureReason::MailboxRejectedSender,
+                            Refusal::SenderGroupRejected => FailureReason::GroupRejectedSenderGroup,
+                        };
+                        fail(&mut failures, &p.email, reason);
+                        continue;
+                    }
+                    // A moderated recipient gets no copy.
+                    if !message.approved.iter().any(|x| x.eq_ignore_ascii_case(&p.email))
+                        && let Some(m) = self.moderation_check(Target::Account(id), &p.email, sender.account)
+                    {
+                        if !moderated.iter().any(|x| x.target == m.target) {
+                            moderated.push(m);
+                        }
+                        continue;
+                    }
                     // A reference to a removed recipient is no forwarding (the store drops it with the recipient,
                     // as AD drops the linked altRecipient).
                     let fwd = a.attr(FORWARDING_ADDRESS).and_then(TargetRef::parse).filter(|r| self.exists(r.0));
@@ -652,6 +738,15 @@ impl Snapshot {
                         failures.push(RecipientFailure { address: p.email.clone(), reason });
                         continue;
                     }
+                    // A moderated group is not expanded; the approved message comes back for it.
+                    if !message.approved.iter().any(|x| x.eq_ignore_ascii_case(&p.email))
+                        && let Some(m) = self.moderation_check(Target::Group(gid), &p.email, sender.account)
+                    {
+                        if !moderated.iter().any(|x| x.target == m.target) {
+                            moderated.push(m);
+                        }
+                        continue;
+                    }
                     let mut history = p.history.clone();
                     history.push(HistoryRecord { kind: HistoryType::Expanded, address: p.email.clone() });
                     let label = |t: Target| -> Option<String> {
@@ -678,6 +773,7 @@ impl Snapshot {
                     members.extend(dyn_accounts.into_iter().map(Target::Account));
                     members.extend(dyn_contacts.into_iter().map(Target::Contact));
                     members.extend(dyn_groups.into_iter().filter(|n| *n != gid).map(Target::Group));
+                    expansions.push((p.email.clone(), members.iter().filter_map(|t| label(*t)).collect()));
                     for t in members {
                         if let Some(email) = label(t) {
                             work.push_back(Pending { target: t, email, history: history.clone() });
@@ -699,6 +795,8 @@ impl Snapshot {
             histories,
             redirect_handled: redirect_handled.into_iter().collect(),
             emails,
+            moderated,
+            expansions,
         }
     }
 
@@ -714,12 +812,9 @@ impl Snapshot {
 
     /// May `sender` mail this group? Applies `internal_only` and the group's accept and reject lists.
     pub fn check_group_sender(&self, group_id: i64, sender: Sender) -> Result<(), Refusal> {
-        let Some(g) = self.groups.get(&group_id) else {
-            return Ok(());
-        };
         match sender {
-            Sender::Account(id) => self.restriction(g, Some(id), false),
-            Sender::External => self.restriction(g, None, true),
+            Sender::Account(id) => self.check_group_delivery(group_id, SenderContext { account: Some(id), authenticated: true, ..Default::default() }),
+            Sender::External => self.check_group_delivery(group_id, SenderContext::default()),
         }
     }
 
@@ -803,8 +898,21 @@ impl Snapshot {
                 || format!("group#{id}"),
                 |g| format!("group:{}", g.group.name),
             ),
+            Trustee::Contact(id) => self
+                .contacts
+                .get(&id)
+                .map_or_else(|| format!("contact#{id}"), |c| c.address.clone()),
             Trustee::Default => "default".into(),
             Trustee::Anonymous => "anonymous".into(),
         }
+    }
+}
+
+fn target_of_trustee(t: Trustee) -> Option<Target> {
+    match t {
+        Trustee::Account(id) => Some(Target::Account(id)),
+        Trustee::Group(id) => Some(Target::Group(id)),
+        Trustee::Contact(id) => Some(Target::Contact(id)),
+        Trustee::Default | Trustee::Anonymous => None,
     }
 }

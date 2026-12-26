@@ -27,6 +27,11 @@ enum Kind {
     Forward,
 }
 
+/// The subject of the forward of a calendar item: what the client wrote, else "FW: " and the item's.
+pub(super) fn forward_subject(subject: &str, given: Option<&str>, custom: Option<&str>) -> String {
+    given.filter(|s| !subject_is_only_prefix(s)).map(str::to_owned).unwrap_or_else(|| prefixed(subject, Kind::Forward, custom))
+}
+
 /// The subject of the answer: the prefix and the normalized subject of the original. `custom` is OWA's `SubjectPrefix`
 /// (`CreateItem`: `ReplyForwardConfiguration.SubjectPrefix = Request.SubjectPrefix`), used in place of the default.
 // Lab: "Re: RE: x" is answered as "RE: RE: x".
@@ -98,7 +103,7 @@ fn dotnet_time(t: chrono::NaiveDateTime, format: &str) -> String {
 /// The block between the new text and the original, as HTML and as text.
 // Not ported: the
 // `When:` and `Where:` lines of a meeting message.
-fn quote_header(o: &MimeDoc, snap: &ex_directory::Snapshot, zone: &ex_cal::Zone, time_format: Option<&str>) -> (String, String) {
+pub(super) fn quote_header(o: &MimeDoc, extra: &[(&str, String)], snap: &ex_directory::Snapshot, zone: &ex_cal::Zone, time_format: Option<&str>) -> (String, String) {
     let directory = |a: &str| {
         Some(match snap.resolve(a)? {
             ex_directory::Recipient::Mailbox(m) => m.display_name,
@@ -138,6 +143,7 @@ fn quote_header(o: &MimeDoc, snap: &ex_directory::Snapshot, zone: &ex_cal::Zone,
         fields.push(("Cc:", list(&o.cc)));
     }
     fields.push(("Subject:", o.subject.clone()));
+    fields.extend(extra.iter().map(|(k, v)| (*k, v.clone())));
     let html = fields.iter().map(|(k, v)| format!("<b>{k}</b> {}", content::escape(v))).collect::<Vec<_>>().join("<br>\r\n");
     let text = fields.iter().map(|(k, v)| format!("{k} {}\r\n", v.replace(['\r', '\n'], " "))).collect();
     (
@@ -163,6 +169,9 @@ pub async fn create(ctx: &Ctx, n: &Node, disposition: Option<&str>, saved: Optio
     }
     let r = n.t("ReferenceItemId").ok_or_else(|| EwsError::new("ErrorInvalidIdMalformed"))?;
     let (tctx, orig, _) = resolve_item_id(ctx, r.attr("Id").unwrap_or_default(), r.attr("ChangeKey"), need::READ).await?;
+    if kind == Kind::Forward && ex_assist::calendar::is_calendar_class(&orig.item_class) {
+        return super::forward_meeting::create(ctx, n, &orig, disp, saved).await;
+    }
     if render::kind_of(&orig.item_class) != render::ItemKind::Message {
         return Err(EwsError::new("ErrorInvalidReferenceItem"));
     }
@@ -224,7 +233,7 @@ pub async fn create(ctx: &Ctx, n: &Node, disposition: Option<&str>, saved: Optio
             let to_html = new.as_ref().map_or(old.is_html(), content::Body::is_html);
             let (mut html, mut text) = new.map_or_else(Default::default, |b| (b.fragment().unwrap_or_default(), b.text().trim_end().to_owned()));
             if n.attr("ShouldSkipForwardReplyHeader") != Some("true") {
-                let (h, t) = quote_header(&o, &*ctx.snapshot().await?, &ctx.tz.zone(), n.attr("TimeFormat"));
+                let (h, t) = quote_header(&o, &[], &*ctx.snapshot().await?, &ctx.tz.zone(), n.attr("TimeFormat"));
                 html.push_str(&h);
                 text.push_str(&format!("\r\n{}\r\n{t}", "_".repeat(if to_html { 32 } else { 40 })));
             }
@@ -281,6 +290,9 @@ pub async fn create(ctx: &Ctx, n: &Node, disposition: Option<&str>, saved: Optio
             };
             send::save_copy(&cctx, &sent, folder).await?;
         }
+        if disp != "SendAndSaveCopy" && draft.is_none() {
+            send::keep_unsaved(ctx, &sent).await;
+        }
         if let Some((dctx, d, _)) = &draft {
             dctx.store().purge_item(dctx.aid(), d.id).await?;
         }
@@ -302,8 +314,12 @@ fn verb_of(kind: Kind) -> i32 {
 const REPLY_FORWARD_STATUS: u32 = 0x7C0B_001F;
 
 async fn record_status(dctx: &Ctx, draft: &Item, octx: &Ctx, orig: &Item, kind: Kind) {
-    let icon = if kind == Kind::Forward { 262 } else { 261 };
-    let text = format!("{},{},{}", verb_of(kind), icon, crate::ids::item_id(&octx.ids, orig));
+    record_verb(dctx, draft, octx, orig, verb_of(kind), if kind == Kind::Forward { 262 } else { 261 }).await;
+}
+
+/// [`record_status`] for any verb: a voting response records its option number (1 or 2) as `LastAction`.
+pub(super) async fn record_verb(dctx: &Ctx, draft: &Item, octx: &Ctx, orig: &Item, verb: i32, icon: i32) {
+    let text = format!("{},{},{}", verb, icon, crate::ids::item_id(&octx.ids, orig));
     let mut value: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
     value.extend_from_slice(&[0, 0]);
     let _ = dctx.store().set_item_overlay(dctx.aid(), draft.id, &[ex_store::PropBlob { tag: REPLY_FORWARD_STATUS, value }], &[]).await;

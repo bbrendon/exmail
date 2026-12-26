@@ -376,10 +376,12 @@ async fn sender_id_actions() {
     assert_eq!(go("u@pass.test").await.0, 250);
     assert_eq!(go("u@soft.test").await.0, 250, "SoftFail is not a failure");
     assert_eq!(go("u@none.test").await.0, 250);
-    // No PRA at all (no From header): MissingPRAResponse.
-    let (code, text) = send(addr, "u@pass.test", "bob@example.test", &message("", "bob@example.test", "s", "hi")).await;
+    // Without a From header the receive adds the envelope sender's, and that is the PRA; with the null sender there is
+    // none: MissingPRAResponse.
+    assert_eq!(send(addr, "u@pass.test", "bob@example.test", &message("", "bob@example.test", "s", "hi")).await.0, 250);
+    let (code, text) = send(addr, "", "bob@example.test", &message("", "bob@example.test", "s", "hi")).await;
     assert_eq!((code, text.as_str()), (550, "5.7.108 SenderIdAgent; Missing purported responsible address"));
-    assert_eq!(in_inbox(&e, "bob@example.test").await.len(), 3);
+    assert_eq!(in_inbox(&e, "bob@example.test").await.len(), 4);
     // Delete: queued answer, nothing delivered.
     let e = env_with(&sid_cfg(&dns, "spoofed_domain_action = \"Delete\"")).await;
     let addr = start(&e, Mode::Relay, Limits::default()).await;

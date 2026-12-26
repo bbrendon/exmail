@@ -41,6 +41,9 @@ pub struct Config {
     /// Outlook on the web (`/owa`).
     #[serde(default)]
     pub owa: Owa,
+    /// Exchange admin center and the user's options pages (`/ecp`).
+    #[serde(default)]
+    pub ecp: Ecp,
     /// Address book data from the administrator's own Exchange (`[address_book]`).
     #[serde(default)]
     pub address_book: AddressBook,
@@ -56,6 +59,46 @@ pub struct Config {
     /// addition next to `/owa/`. Absent or disabled: `/mail/` answers exactly as without it.
     #[serde(default)]
     pub webmail: Webmail,
+    /// `[logging]`: the HTTP access log, separate from the diagnostic log level (`RUST_LOG`).
+    #[serde(default)]
+    pub logging: Logging,
+    /// ActiveSync client-certificate sign-in (`[eas_client_cert]`); see `analysis/98-eas-clientcert-trace.md`. Absent:
+    /// no connection is asked for a certificate.
+    #[serde(default)]
+    pub eas_client_cert: EasClientCert,
+}
+
+/// `[eas_client_cert]`: the TLS names for which the HTTPS listener asks the client for a certificate, and the CA it
+/// must chain to. `Set-ActiveSyncVirtualDirectory -ClientCertAuth` decides what is done with the answer.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EasClientCert {
+    /// TLS server names (SNI) that get a certificate request; every other connection is as without this section.
+    #[serde(default)]
+    pub sni: Vec<String>,
+    /// PEM file with the CA certificate(s) client certificates must chain to (never the system roots).
+    #[serde(default)]
+    pub ca: Option<PathBuf>,
+    /// Optional PEM or DER CRL files; with any, a certificate whose revocation status is unknown is refused.
+    #[serde(default)]
+    pub crl: Vec<PathBuf>,
+}
+
+/// `[logging]`. `http_access` (default true) writes one line per HTTPS request at INFO, target `exmail::access`,
+/// whatever `RUST_LOG` says about other targets: IIS logs every request of the Exchange sites by default
+/// (applicationHost.config `<httpLogging dontLog="false" />`, `<logFile logFormat="W3C" />`), independently of
+/// Exchange's diagnostic tracing. It is what fail2ban's `exmail-probe` filter reads (deploy/fail2ban).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Logging {
+    #[serde(default = "default_true")]
+    pub http_access: bool,
+}
+
+impl Default for Logging {
+    fn default() -> Self {
+        Self { http_access: true }
+    }
 }
 
 /// `[webmail]`: the additional web mail client (`crates/ex-webmail`), not an Exchange feature.
@@ -205,6 +248,16 @@ pub struct AddressBook {
     /// Without it the templates are absent, as in a directory without display templates.
     #[serde(default)]
     pub template_dir: Option<PathBuf>,
+}
+
+/// `[ecp]`: the Exchange admin center (`/ecp`). Like `[owa] client_dir`, exmail ships none of Microsoft's files.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Ecp {
+    /// A copy of the administrator's own `<Exchange install>/V15/ClientAccess/ecp` folder (the one holding `Current/`
+    /// and `15.2.2562.57/`). Without it the static files answer 404; error pages and the JSON faults still work.
+    #[serde(default)]
+    pub client_dir: Option<PathBuf>,
 }
 
 /// `[owa]`: Outlook on the web. Exchange's forms-based logon timeouts are the registry values
@@ -481,6 +534,11 @@ pub struct Ldap {
     /// Domain controllers, tried in order (failover). `ldaps://host[:636]` is TLS from the first byte;
     /// `ldap://host[:389]` uses StartTLS (required) unless `allow_plaintext` is set.
     pub urls: Vec<String>,
+    /// Global catalog servers, for `[ldap.sync]` to search the whole forest for a user it does not find in the
+    /// user's domain. Default: the hosts of `urls` on port 3268 (`ldap://`) or 3269 (`ldaps://`). Same TLS and trust
+    /// settings.
+    #[serde(default)]
+    pub gc_urls: Vec<String>,
     /// PEM file with the CA certificate(s) that signed the domain controllers' certificates (the domain's
     /// enterprise CA). Without it the operating system's trust store is used.
     #[serde(default)]
@@ -659,7 +717,7 @@ impl Ldap {
         if self.urls.is_empty() {
             return Err("[ldap] urls must list at least one ldaps:// or ldap:// URL".into());
         }
-        for u in &self.urls {
+        for u in self.urls.iter().chain(&self.gc_urls) {
             let rest = u
                 .strip_prefix("ldaps://")
                 .or_else(|| u.strip_prefix("ldap://"))

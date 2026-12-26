@@ -8,6 +8,7 @@
 use crate::opath::{self, Expr};
 use crate::props::RecipientSchema;
 use crate::snapshot::{RecipientView, Snapshot, Target, dn_under};
+use ex_store::{Loaded, Shape};
 use ex_store::{Member, Store};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -93,25 +94,36 @@ async fn load<T: for<'de> Deserialize<'de>>(store: &Store, key: &str) -> ex_stor
     }
 }
 
-async fn save<T: Serialize>(store: &Store, key: &str, all: &[T]) -> ex_store::Result<()> {
-    let json = serde_json::to_string(all).map_err(|e| ex_store::Error::Invalid(e.to_string()))?;
-    store.set_dir_meta(key, Some(&json)).await
+async fn save<T: Serialize + for<'de> Deserialize<'de>>(store: &Store, key: &str, all: &Loaded<Vec<T>>, most: usize, refusal: &str) -> ex_store::Result<()> {
+    let shape = Shape::Objects { id: "guid", name: Some("name"), item: &Shape::Record(&[]) };
+    let check = |current: Option<&Vec<T>>, merged: &mut Vec<T>| crate::within(current.map_or(0, Vec::len), merged.len(), most, || refusal.to_owned());
+    store.save_dir_meta_checked(key, all, shape, None, check).await.map(drop)
 }
 
 pub async fn load_assignments(store: &Store) -> ex_store::Result<Vec<RoleAssignment>> {
     load(store, ASSIGNMENTS_KEY).await
 }
 
-pub async fn save_assignments(store: &Store, all: &[RoleAssignment]) -> ex_store::Result<()> {
-    save(store, ASSIGNMENTS_KEY, all).await
+/// The assignments, to be changed and given to [`save_assignments`].
+pub async fn edit_assignments(store: &Store) -> ex_store::Result<Loaded<Vec<RoleAssignment>>> {
+    Ok(Loaded::read(load_assignments(store).await?))
+}
+
+pub async fn save_assignments(store: &Store, all: &Loaded<Vec<RoleAssignment>>) -> ex_store::Result<()> {
+    save(store, ASSIGNMENTS_KEY, all, MAX_ASSIGNMENTS, "The maximum number of management role assignments already exists.").await
 }
 
 pub async fn load_scopes(store: &Store) -> ex_store::Result<Vec<ManagementScope>> {
     load(store, SCOPES_KEY).await
 }
 
-pub async fn save_scopes(store: &Store, all: &[ManagementScope]) -> ex_store::Result<()> {
-    save(store, SCOPES_KEY, all).await
+/// The scopes, to be changed and given to [`save_scopes`].
+pub async fn edit_scopes(store: &Store) -> ex_store::Result<Loaded<Vec<ManagementScope>>> {
+    Ok(Loaded::read(load_scopes(store).await?))
+}
+
+pub async fn save_scopes(store: &Store, all: &Loaded<Vec<ManagementScope>>) -> ex_store::Result<()> {
+    save(store, SCOPES_KEY, all, MAX_SCOPES, "The maximum number of management scopes already exists.").await
 }
 
 /// Is the account a member of the security group `group`, through static members and nested security groups? The token of

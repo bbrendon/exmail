@@ -5,6 +5,8 @@ mod agent_loop;
 pub mod assist;
 mod autoreply;
 mod inbox_rules;
+mod journal;
+pub mod moderation;
 mod focused;
 pub mod forward;
 pub mod rtf_html;
@@ -17,9 +19,10 @@ mod dsn;
 mod eight_to_seven;
 pub mod receipts;
 mod mime;
+mod tnef;
 mod rule_message;
 mod outbound;
-pub use outbound::accept_language;
+pub use outbound::{accept_language, sender_as_from};
 mod protolog;
 mod queue;
 mod listeners;
@@ -249,6 +252,8 @@ pub(crate) async fn accept_loop(
 
 /// Runs the outbound delivery queue (mail to non-local recipients) until an unrecoverable error.
 pub async fn run_queue(state: AppState) -> anyhow::Result<()> {
+    // The retention of the approval items of moderated recipients (the ELC move the Approval Assistant sees).
+    tokio::spawn(moderation::run_expiry(state.clone()));
     queue::run(state).await
 }
 
@@ -257,7 +262,20 @@ pub async fn run_queue_with(state: AppState, opts: QueueOptions) -> anyhow::Resu
     queue::run_with(state, opts).await
 }
 
-pub use delivery::SubmitError;
+pub use delivery::{SubmitError, Vote};
+pub use tnef::{encode_vote as encode_tnef_vote, vote_of_mime};
+pub use moderation::{item_decision, Decision, item_option_data, item_options, item_vote, verb_option_data, verb_options};
+
+/// [`submit`] for a reply a MAPI client sent with `PidLidVerbResponse` and `PidTagReportTag` (a moderator's vote).
+pub async fn submit_vote(
+    state: &AppState,
+    account: &ex_store::Account,
+    raw: &[u8],
+    recipients: &[String],
+    vote: Option<Vote>,
+) -> Result<Vec<u8>, SubmitError> {
+    delivery::submit_with_history(state, account, raw, recipients, Vec::new(), delivery::Forwarding { vote, ..Default::default() }).await
+}
 
 /// Sends a message for an authenticated account the way SMTP submission on 587 would: send-as check on
 /// the From header, local recipients get it in their Inbox, remote ones go to the outbound queue.

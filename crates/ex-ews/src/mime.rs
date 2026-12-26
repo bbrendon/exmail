@@ -1,6 +1,7 @@
 //! MIME helpers: parse a stored message into an editable [`MimeDoc`], rebuild MIME from it (EWS `CreateItem`,
 //! `UpdateItem`, attachments), and small header utilities.
 
+use std::collections::HashMap;
 use mail_builder::{MessageBuilder, headers::address::Address};
 use mail_parser::MessageParser;
 
@@ -407,9 +408,52 @@ pub fn header_value(raw: &[u8], name: &str) -> Option<String> {
     header_fields(raw).into_iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v)
 }
 
-/// All headers except the structural ones, for `InternetMessageHeaders`.
+/// All headers as stored, for `InternetMessageHeaders` ([`shown_headers`]).
 pub fn all_headers(raw: &[u8]) -> Vec<(String, String)> {
     header_fields(raw)
+}
+
+/// The headers as `InternetMessageHeaders` shows them (lab: tests/live/internet_headers_probe.py): address headers have no
+/// text value and are left out, as is an empty header; encoded words are decoded, except in the headers of plain ASCII
+/// text; `Content-Type` and `Content-Disposition` lose their parameters; headers of one name stand together.
+pub fn shown_headers(hs: Vec<(String, String)>) -> Vec<(String, String)> {
+    const ADDRESS: &[&str] = &[
+        "Resent-From", "Resent-Cc", "Resent-Bcc", "Resent-Sender", "From", "Return-Receipt-To", "Cc", "Bcc", "X-MS-Exchange-Organization-BCC",
+        "X-MS-Exchange-CrossPremises-BCC", "Sender", "Resent-To", "Resent-Reply-To", "Disposition-Notification-To", "To", "Reply-To",
+    ];
+    // Without Thread-Topic, which the lab decodes.
+    const ASCII: &[&str] = &[
+        "Message-ID", "X-Mailer", "Summary", "X-Priority", "Precedence", "List-Unsubscribe", "Rr", "Content-Location", "Content-Language",
+        "Content-MD5", "Newsgroups", "Importance", "Content-Class", "List-Help", "AdHoc", "Content-Base", "NNTP-Posting-Host", "Lines", "Bytes",
+        "Content-ID", "Followup-To", "Resent-Message-ID", "X-OriginalArrivalTime", "X-MSMail-Priority", "Thread-Index", "Organization",
+        "Content-Transfer-Encoding", "Encoding", "Apparently-To", "Approved", "X-Notes-Item", "Path", "References", "X-MS-TNEF-Correlator",
+        "Supersedes", "Keywords", "Control", "In-Reply-To", "List-Subscribe", "Encrypted", "X-MS-Has-Attach", "MIME-Version", "Article",
+        "Distribution", "Xref", "X-MimeOLE", "Sensitivity", "Priority",
+    ];
+    let is = |list: &[&str], k: &str| list.iter().any(|n| n.eq_ignore_ascii_case(k));
+    let mut place: HashMap<String, usize> = HashMap::new();
+    let mut groups: Vec<Vec<(String, String)>> = Vec::new();
+    for (k, v) in hs {
+        if is(ADDRESS, &k) {
+            continue;
+        }
+        let v = if is(&["Content-Type", "Content-Disposition"], &k) {
+            v.split(';').next().unwrap_or_default().trim().to_owned()
+        } else if v.contains("=?") && !is(ASCII, &k) {
+            mail_parser::HeaderForm::Text.parse(v.as_bytes()).value().as_text().map(str::to_owned).unwrap_or(v)
+        } else {
+            v
+        };
+        if v.is_empty() {
+            continue;
+        }
+        let at = *place.entry(k.clone()).or_insert(groups.len());
+        if at == groups.len() {
+            groups.push(Vec::new());
+        }
+        groups[at].push((k, v));
+    }
+    groups.concat()
 }
 
 /// Removes every occurrence of a header field (including folded continuation lines).

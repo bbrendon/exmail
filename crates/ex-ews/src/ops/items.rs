@@ -56,10 +56,8 @@ fn item_id_nodes(req: &Node) -> R<Vec<&Node>> {
 pub(super) async fn resolve_any(ctx: &Ctx, n: &Node, need: u32) -> R<(Ctx, Item, Folder)> {
     match n.name.as_str() {
         "ItemId" => resolve_item_id(ctx, n.attr("Id").unwrap_or_default(), n.attr("ChangeKey"), need).await,
-        "OccurrenceItemId" | "RecurringMasterItemId" => {
-            let id = n.attr("RecurringMasterId").or_else(|| n.attr("Id")).unwrap_or_default();
-            resolve_item_id(ctx, id, n.attr("ChangeKey"), need).await
-        }
+        "OccurrenceItemId" => resolve_item_id(ctx, n.attr("RecurringMasterId").unwrap_or_default(), n.attr("ChangeKey"), need).await,
+        "RecurringMasterItemId" => resolve_item_id(ctx, n.attr("OccurrenceId").unwrap_or_default(), n.attr("ChangeKey"), need).await,
         _ => Err(EwsError::new("ErrorInvalidIdMalformed")),
     }
 }
@@ -209,7 +207,7 @@ fn new_message(ctx: &Ctx, m: &Node, sending: bool) -> R<NewMessage> {
     let keywords = m.t("Categories").map(categories_of).unwrap_or_default();
     let is_read = m.t_text("IsRead").and_then(crate::xml::parse_bool);
     let ext = ext_flags(m);
-    let follow_up = m.t("Flag").and_then(parse_flag).filter(|f| *f != FollowUp::Clear);
+    let follow_up = m.t("Flag").and_then(|f| parse_flag(f, &ctx.tz.zone())).filter(|f| *f != FollowUp::Clear);
     let flag_subject = matches!(follow_up, Some(FollowUp::Flagged { .. })).then(|| m.t_text("Subject").unwrap_or_default().to_owned());
     let (raw, delivery_receipt) = if let Some(mc) = m.t("MimeContent") {
         let raw = b64_decode(mc.trimmed()).ok_or_else(|| EwsError::new("ErrorMimeContentInvalidBase64String"))?;
@@ -304,8 +302,8 @@ fn flags_for_new(_folder: &Folder, nm: &NewMessage) -> Flags {
 }
 
 /// `Flag` (`FlagType`): `FlagStatus` with `StartDate`, `DueDate` and `CompleteDate`.
-pub(super) fn parse_flag(f: &Node) -> Option<FollowUp> {
-    let date = |name: &str| f.t_text(name).and_then(parse_flag_date);
+pub(super) fn parse_flag(f: &Node, zone: &ex_cal::Zone) -> Option<FollowUp> {
+    let date = |name: &str| f.t_text(name).and_then(|t| parse_flag_date(t, zone));
     match f.t_text("FlagStatus")?.trim() {
         "Flagged" => Some(FollowUp::Flagged { start: date("StartDate"), due: date("DueDate") }),
         "Complete" => Some(FollowUp::Complete { time: date("CompleteDate") }),
@@ -314,12 +312,13 @@ pub(super) fn parse_flag(f: &Node) -> Option<FollowUp> {
     }
 }
 
-fn parse_flag_date(t: &str) -> Option<DateTime<Utc>> {
+/// A flag date without an offset is a wall-clock time of the request's zone (lab).
+fn parse_flag_date(t: &str, zone: &ex_cal::Zone) -> Option<DateTime<Utc>> {
     let t = t.trim();
     DateTime::parse_from_rfc3339(t)
         .map(|d| d.with_timezone(&Utc))
         .ok()
-        .or_else(|| chrono::NaiveDateTime::parse_from_str(t, "%Y-%m-%dT%H:%M:%S%.f").ok().map(|n| n.and_utc()))
+        .or_else(|| chrono::NaiveDateTime::parse_from_str(t, "%Y-%m-%dT%H:%M:%S%.f").ok().map(|n| zone.local_to_utc(n)))
 }
 
 pub async fn create_item(ctx: &Ctx, req: &Node) -> R<String> {
@@ -343,6 +342,13 @@ pub async fn create_item(ctx: &Ctx, req: &Node) -> R<String> {
                     // The ExtendedProperty children of the item are set on the saved object
                     // (`ExtendedPropertyProperty.Set`, `CreateItem` property update list).
                     let ext_changes = crate::extprops::changes_of_container(n)?;
+                    // `item:PolicyTag` of a new item (`ItemPolicyTagProperty.Set`). Exchange stores no period for a tag that
+                    // deletes nothing here (`SetPolicyTagForDeleteOnNewItem`), and the folder's or default tag would then take
+                    // the item over; exmail stamps it like an existing item, so that "never delete" holds.
+                    let policy_tag = match n.t("PolicyTag") {
+                        Some(t) => super::retention_tag::explicit_tag(t)?,
+                        None => None,
+                    };
                     match disp {
                         "SaveOnly" => {
                             let (tctx, folder) = match saved {
@@ -354,6 +360,9 @@ pub async fn create_item(ctx: &Ctx, req: &Node) -> R<String> {
                                 }
                             };
                             send::check_write_quota(&tctx).await?;
+                            if let Some(tag) = policy_tag {
+                                super::retention_tag::check(tctx.store(), tctx.aid(), tag).await?;
+                            }
                             let mut item = tctx.store().append_message(tctx.aid(), folder.id, &nm.raw, flags_for_new(&folder, &nm), &nm.keywords, nm.ext.delivery_time).await?;
                             // Lab: a message imported from MIME carries no delivery-report property, one written as item XML does.
                             if n.t("MimeContent").is_none() {
@@ -374,6 +383,10 @@ pub async fn create_item(ctx: &Ctx, req: &Node) -> R<String> {
                             // The flag's dates and the properties Exchange writes for it (`Item.SetFlag` / `CompleteFlag`).
                             if let Some(f) = &nm.follow_up {
                                 item = tctx.store().set_follow_up(tctx.aid(), item.id, f.clone()).await?;
+                            }
+                            if let Some(tag) = policy_tag {
+                                ex_directory::mrm::assign_item_tag(tctx.store(), tctx.aid(), item.id, Some(tag)).await?;
+                                item = tctx.store().item(tctx.aid(), item.id).await?;
                             }
                             Ok(item_ref_xml(&tctx, &item))
                         }
@@ -396,7 +409,18 @@ pub async fn create_item(ctx: &Ctx, req: &Node) -> R<String> {
                                 ex_smtp::deferred::hold(&own.state, own.aid(), item.id, t, &envelope).await?;
                                 return Ok("<m:Items/>".to_owned());
                             }
-                            let sent = send::submit(ctx, &nm.raw).await?;
+                            if disp == "SendAndSaveCopy"
+                                && let Some(tag) = policy_tag
+                            {
+                                let cctx = dest.as_ref().map_or_else(|| ctx.own(), |(c, _)| c.clone());
+                                super::retention_tag::check(cctx.store(), cctx.aid(), tag).await?;
+                            }
+                            // The properties set on the item go with it (TNEF): a reply carrying `PidLidVerbResponse`
+                            // and `PidTagReportTag` is a vote.
+                            let sent = send::submit_with_vote(ctx, &nm.raw, send::vote_of_changes(&ext_changes)).await?;
+                            if disp == "SendOnly" {
+                                send::keep_unsaved(ctx, &sent).await;
+                            }
                             if disp == "SendAndSaveCopy" {
                                 // The copy goes to the saved-items folder (any mailbox the caller may write to), else
                                 // to the caller's own Sent Items.
@@ -408,6 +432,9 @@ pub async fn create_item(ctx: &Ctx, req: &Node) -> R<String> {
                                 if !nm.keywords.is_empty() {
                                     cctx.store().set_flags(cctx.aid(), copy.id, copy.flags, Some(&nm.keywords)).await?;
                                 }
+                                if let Some(tag) = policy_tag {
+                                    ex_directory::mrm::assign_item_tag(cctx.store(), cctx.aid(), copy.id, Some(tag)).await?;
+                                }
                             }
                             Ok("<m:Items/>".to_owned())
                         }
@@ -416,6 +443,7 @@ pub async fn create_item(ctx: &Ctx, req: &Node) -> R<String> {
                 }
                 "AcceptItem" | "TentativelyAcceptItem" | "DeclineItem" => super::meeting::response_object(ctx, n, disposition).await,
                 "ReplyToItem" | "ReplyAllToItem" | "ForwardItem" => super::respond::create(ctx, n, disposition, saved).await,
+                "ApproveRequestItem" | "RejectRequestItem" | "VotingResponseItem" => super::approval::create(ctx, n, disposition, saved).await,
                 "RemoveItem" => super::meeting::remove_item(ctx, n).await,
                 "AcceptSharingInvitation" => super::sharing::accept_sharing_invitation(ctx, n).await,
                 "CancelCalendarItem" => super::meeting::cancel_calendar_item(ctx, n, disposition).await,
@@ -466,7 +494,11 @@ pub async fn create_item(ctx: &Ctx, req: &Node) -> R<String> {
                     };
                     send::check_write_quota(&ctx).await?;
                     let mut view = if cal { json!({"ReminderIsSet": true, "ReminderMinutesBeforeStart": 15}) } else { json!({}) };
-                    props::apply_element(&[if cal { props::CAL } else if task { props::TASK } else { props::CONTACT }, props::COMMON], n, &mut view);
+                    let zone = ctx.tz.zone();
+                    props::apply_element(&[if cal { props::CAL } else if task { props::TASK } else { props::CONTACT }, props::COMMON], n, &mut view, &zone);
+                    if cal {
+                        props::name_request_zone(n, &mut view, &zone);
+                    }
                     if task {
                         check_percent_complete(&view)?;
                     }
@@ -607,6 +639,34 @@ pub async fn update_item(ctx: &Ctx, req: &Node) -> R<String> {
             let mut props_dirty = false;
             // `PidTagOriginatorDeliveryReportRequested` written by the update: `Some(Some(v))` sets, `Some(None)` deletes.
             let mut origin_change: Option<Option<bool>> = None;
+            let mut ext_changes = Vec::new();
+            // `item:PolicyTag`: `Some(Some(tag))` sets, `Some(None)` clears ("use folder policy").
+            let mut policy_tag = None;
+            for u in typed_children(ch.t("Updates")) {
+                crate::propcheck::check_item_update(&item.item_class, u)?;
+                if field_name(u).is_some_and(|(n, ext)| !ext && n == "PolicyTag") {
+                    if u.name == "DeleteItemField" {
+                        policy_tag = Some(None);
+                    } else if let Some(t) = container_of(u).and_then(|c| c.t("PolicyTag"))
+                        && let Some(tag) = super::retention_tag::explicit_tag(t)?
+                    {
+                        super::retention_tag::check(ctx.store(), ctx.aid(), tag).await?;
+                        policy_tag = Some(Some(tag));
+                    }
+                }
+                // ExtendedFieldURI updates go to the property overlay (`ExtendedPropertyProperty.SetUpdate` /
+                // `DeleteUpdate`). Built-in tags (flags, size) are handled with the item's own fields below.
+                if let Some(c) = crate::extprops::change_of_update(u)? {
+                    ext_changes.push(c);
+                }
+            }
+            // `ItemPolicyTagProperty` opens the item on its own and saves it.
+            if let Some(tag) = policy_tag {
+                ex_directory::mrm::assign_item_tag(ctx.store(), ctx.aid(), item.id, tag).await?;
+                if series.is_none() {
+                    item = ctx.store().item(ctx.aid(), item.id).await?;
+                }
+            }
             let load = async |doc: &mut Option<MimeDoc>| -> R<()> {
                 if doc.is_none() {
                     let raw = ctx.store().item_content(&item).await.map_err(|_| EwsError::new("ErrorItemCorrupt"))?;
@@ -614,15 +674,6 @@ pub async fn update_item(ctx: &Ctx, req: &Node) -> R<String> {
                 }
                 Ok(())
             };
-            let mut ext_changes = Vec::new();
-            for u in typed_children(ch.t("Updates")) {
-                crate::propcheck::check_item_update(&item.item_class, u)?;
-                // ExtendedFieldURI updates go to the property overlay (`ExtendedPropertyProperty.SetUpdate` /
-                // `DeleteUpdate`). Built-in tags (flags, size) are handled with the item's own fields below.
-                if let Some(c) = crate::extprops::change_of_update(u)? {
-                    ext_changes.push(c);
-                }
-            }
             for u in typed_children(ch.t("Updates")) {
                 let Some((name, ext)) = field_name(u) else { continue };
                 let container = container_of(u);
@@ -642,12 +693,13 @@ pub async fn update_item(ctx: &Ctx, req: &Node) -> R<String> {
                 }
                 let el = container.and_then(|c| c.children.iter().find(|x| x.name == name));
                 match name.as_str() {
+                    "PolicyTag" => continue,
                     "IsRead" if kind == ItemKind::Message => {
                         let v = el.map(|e| e.trimmed() == "true").unwrap_or(false) && !is_delete;
                         flags = if v { flags.with(Flags::SEEN) } else { flags.without(Flags::SEEN) };
                     }
                     "Flag" => {
-                        let f = if is_delete { FollowUp::Clear } else { el.and_then(parse_flag).unwrap_or(FollowUp::Clear) };
+                        let f = if is_delete { FollowUp::Clear } else { el.and_then(|f| parse_flag(f, &ctx.tz.zone())).unwrap_or(FollowUp::Clear) };
                         flags = flags.with_follow_up(match f {
                             FollowUp::Flagged { .. } => FLAGGED,
                             FollowUp::Complete { .. } => COMPLETE,
@@ -762,7 +814,7 @@ pub async fn update_item(ctx: &Ctx, req: &Node) -> R<String> {
                         if is_delete {
                             props::delete_field(&mut p, n);
                         } else if let Some(c) = container {
-                            props::apply_element(&[props::CAL, props::CONTACT, props::TASK, props::COMMON], c, &mut p);
+                            props::apply_element(&[props::CAL, props::CONTACT, props::TASK, props::COMMON], c, &mut p, &ctx.tz.zone());
                             check_percent_complete(&p)?;
                         }
                         props_dirty = true;
@@ -870,8 +922,11 @@ pub async fn update_item(ctx: &Ctx, req: &Node) -> R<String> {
                 if send::hold_if_deferred(ctx, &item, disposition == Some("SendAndSaveCopy"), target).await? {
                     return Ok("<m:Items/><m:ConflictResults><t:Count>0</t:Count></m:ConflictResults>".into());
                 }
+                if super::forward_meeting::send(ctx, &item, disposition == Some("SendOnly")).await? {
+                    return Ok("<m:Items/><m:ConflictResults><t:Count>0</t:Count></m:ConflictResults>".into());
+                }
                 let raw = ctx.store().item_content(&item).await?;
-                send::submit(ctx, &raw).await?;
+                send::submit_item(ctx, item.id, &raw).await?;
                 Box::pin(super::respond::apply_status(ctx, &item)).await;
                 if disposition == Some("SendAndSaveCopy") {
                     let sent = match target {
@@ -880,6 +935,12 @@ pub async fn update_item(ctx: &Ctx, req: &Node) -> R<String> {
                     };
                     let moved = ctx.store().move_item(ctx.aid(), item.id, sent).await?;
                     item = ctx.store().set_flags(ctx.aid(), moved.id, moved.flags.with(Flags::SEEN).without(Flags::DRAFT), None).await?;
+                    // A sent message is answered without an
+                    // item (`SendMessage`), unless the JSON request has an `ItemShape` (`SendMessageAndReturnProperties`).
+                    // Lab: `<m:Items/>` over EWS, `"Items": null` to OWA.
+                    if req.attr("OwaItemShape").is_none() {
+                        return Ok("<m:Items/><m:ConflictResults><t:Count>0</t:Count></m:ConflictResults>".into());
+                    }
                 } else {
                     // SendOnly: the submitted message is not kept (no Recoverable Items entry).
                     ctx.store().purge_item(ctx.aid(), item.id).await?;
@@ -988,10 +1049,10 @@ pub async fn delete_item(ctx: &Ctx, req: &Node) -> R<String> {
                 return Err(EwsError::msg("ErrorInvalidOperation", "The DisposalType must be set to HardDelete when deleting associated items."));
             }
             match dt.as_str() {
-                "HardDelete" => ctx.store().purge_item(ctx.aid(), it.id).await?,
+                "HardDelete" => ctx.store().purge_item(ctx.aid(), it.id).await.map_err(super::folders::delete_error)?,
                 // DeleteItemFlags.SoftDelete: the item goes to Recoverable Items\Deletions; inside Recoverable Items it is destroyed
-                // (`Store::delete_item`; lab). A full Recoverable Items quota fails with ErrorQuotaExceeded.
-                "SoftDelete" => ctx.store().delete_item(ctx.aid(), it.id).await?,
+                // (`Store::delete_item`; lab). A full Recoverable Items quota fails with ErrorCannotDeleteObject (lab).
+                "SoftDelete" => ctx.store().delete_item(ctx.aid(), it.id).await.map_err(super::folders::delete_error)?,
                 // MoveToDeletedItems: `Folder.MoveObjects` into Deleted Items (an item already there stays; lab). From Recoverable
                 // Items the item is recovered into Deleted Items (lab).
                 _ => {
@@ -1074,7 +1135,10 @@ pub async fn send_item(ctx: &Ctx, req: &Node) -> R<String> {
             if send::hold_if_deferred(&ctx, &it, save, target).await? {
                 return Ok(String::new());
             }
-            send::submit(&ctx, &raw).await?;
+            if super::forward_meeting::send(&ctx, &it, !save).await? {
+                return Ok(String::new());
+            }
+            send::submit_item(&ctx, it.id, &raw).await?;
             Box::pin(super::respond::apply_status(&ctx, &it)).await;
             if save {
                 let dest = match saved {
@@ -1107,7 +1171,13 @@ async fn copy_across(src: &Ctx, it: &Item, dst: &Ctx, dest: &Folder, remove_sour
             .await?
     };
     if remove_source {
-        src.store().purge_item(src.aid(), it.id).await?;
+        // Moved between the user's own mailbox and archive, the message lives on; to anybody else's it leaves this one.
+        let archive = |id: i64| async move { src.store().archive_of(id).await.map(|l| l.map(|l| l.archive_id)) };
+        if archive(src.aid()).await? == Some(dst.aid()) || archive(dst.aid()).await? == Some(src.aid()) {
+            src.store().destroy_item(src.aid(), it.id).await?;
+        } else {
+            src.store().purge_item(src.aid(), it.id).await?;
+        }
     }
     Ok(new)
 }
@@ -1122,7 +1192,7 @@ fn check_percent_complete(v: &serde_json::Value) -> Result<(), EwsError> {
 
 /// The members of a `t:Members` element (`DistributionList` of CreateItem, `Members` of UpdateItem).
 fn dl_members(ctx: &Ctx, n: &Node) -> R<Vec<crate::distlist::Member>> {
-    crate::distlist::parse_members(n, &|d| ctx.state.config.domains.iter().any(|x| x.eq_ignore_ascii_case(d)), &|id| ids::decode_item(id).ok().filter(|d| d.guid == ctx.ids.guid).map(|d| d.id))
+    crate::distlist::parse_members(n, &|d| ctx.state.accepted_domains().is_internal(d), &|id| ids::decode_item(id).ok().filter(|d| d.guid == ctx.ids.guid).map(|d| d.id))
 }
 
 /// `Members` of an update: the element itself, or the `Members` child of a `DistributionList` container.

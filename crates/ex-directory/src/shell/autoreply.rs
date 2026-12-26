@@ -86,7 +86,8 @@ fn parse_time(param: &str, v: &str) -> Result<DateTime<Utc>, Error> {
         }
     }
     Err(Error::new(format!(
-        "Cannot process argument transformation on parameter '{param}'. Cannot convert value \"{v}\" to type \"System.DateTime\". Error: \"String was not recognized as a valid DateTime.\""
+        "Cannot process argument transformation on parameter '{param}'. Cannot convert value \"{v}\" to type \"System.DateTime\". Error: \"{}\"",
+        super::args::date_reason(v)
     )))
 }
 
@@ -239,17 +240,20 @@ pub(crate) async fn set_mailbox_auto_reply_configuration(
         if start >= end {
             return Err(Error::new(
                 "The end time that you entered occurs before the start time. The start time must occur before the end time.",
-            ));
+            )
+            .with_param("EndTime"));
         }
         if end <= Utc::now() {
             return Err(Error::new(
                 "The end time that you entered occurs before the current time.",
-            ));
+            )
+            .with_param("EndTime"));
         }
         if events(&o).len() >= MAX_EVENTS_TO_DELETE {
             return Err(Error::new(format!(
                 "The number of events to decline is more than {MAX_EVENTS_TO_DELETE}, please decline fewer events."
-            )));
+            ))
+            .with_param("EventsToDeleteIDs"));
         }
     } else {
         if extra_bool(&o, "create_oof_event") {

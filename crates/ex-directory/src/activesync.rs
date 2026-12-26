@@ -7,6 +7,7 @@
 //! Storage: the organization object and the rules are JSON documents in the directory settings (`dir_meta`); the
 //! mailbox lists are the account setting `casmailbox.activesync` (`account_config`).
 
+use ex_store::{Loaded, Shape};
 use ex_store::Store;
 use serde::{Deserialize, Serialize};
 
@@ -174,6 +175,8 @@ pub struct UserSettings {
     pub blocked_device_ids: Vec<String>,
     /// `ActiveSyncDebugLogging`: the device's requests are logged in the mailbox log.
     pub debug_logging: bool,
+    /// `ActiveSyncMailboxPolicy`: the GUID of the assigned mobile device mailbox policy (none: the default policy).
+    pub mobile_policy: Option<String>,
 }
 
 pub async fn load_org(store: &Store) -> Result<OrgSettings, ex_store::Error> {
@@ -184,10 +187,13 @@ pub async fn load_org(store: &Store) -> Result<OrgSettings, ex_store::Error> {
         .unwrap_or_default())
 }
 
-pub async fn save_org(store: &Store, o: &OrgSettings) -> Result<(), ex_store::Error> {
-    store
-        .set_dir_meta(ORG_KEY, Some(&serde_json::to_string(o).unwrap_or_default()))
-        .await
+/// The organization settings, to be changed and given to [`save_org`].
+pub async fn edit_org(store: &Store) -> Result<Loaded<OrgSettings>, ex_store::Error> {
+    Ok(Loaded::read(load_org(store).await?))
+}
+
+pub async fn save_org(store: &Store, o: &Loaded<OrgSettings>) -> Result<(), ex_store::Error> {
+    store.save_dir_meta(ORG_KEY, o, Shape::Record(&[]), None).await.map(drop)
 }
 
 /// The rules, oldest first.
@@ -199,17 +205,14 @@ pub async fn load_rules(store: &Store) -> Result<Vec<Rule>, ex_store::Error> {
         .unwrap_or_default())
 }
 
-pub async fn save_rules(store: &Store, rules: &[Rule]) -> Result<(), ex_store::Error> {
-    if rules.is_empty() {
-        store.set_dir_meta(RULES_KEY, None).await
-    } else {
-        store
-            .set_dir_meta(
-                RULES_KEY,
-                Some(&serde_json::to_string(rules).unwrap_or_default()),
-            )
-            .await
-    }
+/// The rules, to be changed and given to [`save_rules`].
+pub async fn edit_rules(store: &Store) -> Result<Loaded<Vec<Rule>>, ex_store::Error> {
+    Ok(Loaded::read(load_rules(store).await?))
+}
+
+pub async fn save_rules(store: &Store, rules: &Loaded<Vec<Rule>>) -> Result<(), ex_store::Error> {
+    let shape = Shape::Objects { id: "guid", name: Some("name"), item: &Shape::Record(&[]) };
+    store.save_dir_meta(RULES_KEY, rules, shape, Some(&Vec::new())).await.map(drop)
 }
 
 pub async fn load_user(store: &Store, account_id: i64) -> Result<UserSettings, ex_store::Error> {
@@ -220,22 +223,17 @@ pub async fn load_user(store: &Store, account_id: i64) -> Result<UserSettings, e
         .unwrap_or_default())
 }
 
+/// A mailbox's settings, to be changed and given to [`save_user`].
+pub async fn edit_user(store: &Store, account_id: i64) -> Result<Loaded<UserSettings>, ex_store::Error> {
+    Ok(Loaded::read(load_user(store, account_id).await?))
+}
+
 pub async fn save_user(
     store: &Store,
     account_id: i64,
-    u: &UserSettings,
+    u: &Loaded<UserSettings>,
 ) -> Result<(), ex_store::Error> {
-    if *u == UserSettings::default() {
-        store.set_config(account_id, USER_KEY, None).await
-    } else {
-        store
-            .set_config(
-                account_id,
-                USER_KEY,
-                Some(&serde_json::to_value(u).unwrap_or_default()),
-            )
-            .await
-    }
+    store.save_config(account_id, USER_KEY, u, Shape::Record(&[]), Some(&UserSettings::default())).await
 }
 
 /// What a device presents to the access rules.

@@ -50,6 +50,8 @@ pub struct MobileDeviceInfo {
     pub remote_wipe_supported: bool,
     /// `DevicePolicyApplicationStatus` by name (`NotApplied`, `AppliedInFull`, ...).
     pub policy_application_status: String,
+    /// `DevicePolicyApplied`: name of the mobile device mailbox policy the device was last handed (empty: none yet).
+    pub policy_applied: Option<String>,
     pub folders_synced: i64,
     /// `DeviceAccessState` / `DeviceAccessStateReason` / `DeviceAccessControlRule` as the last request stamped them
     /// (empty: none yet); [`resolve_access`] turns them into what the cmdlets show.
@@ -226,6 +228,12 @@ fn mailbox_by_name(ctx: &Ctx<'_>, snap: &Snapshot, m: &str) -> Result<i64, Error
             "'{m}' doesn't represent a unique recipient."
         ))),
     }
+}
+
+/// The mailbox account a device `-Identity` belongs to (`None`: no such device).
+/// The recipient scope of a mobile device is the scope of the mailbox it hangs under (`MobileDevice.Id.Parent`).
+pub(super) async fn device_owner(ctx: &Ctx<'_>, snap: &Snapshot, ident: &str) -> Option<i64> {
+    find_device(ctx, snap, ident).await.ok().map(|(id, _)| id)
 }
 
 /// The partnership an `-Identity` names, with its mailbox.
@@ -471,7 +479,7 @@ fn statistics_obj(
             Cell::text(d.access_state_reason.clone()),
         )
         .with("DeviceAccessControlRule", opt(&d.access_control_rule))
-        .with("DevicePolicyApplied", Cell::text("Default"))
+        .with("DevicePolicyApplied", opt(&d.policy_applied))
         .with(
             "DevicePolicyApplicationStatus",
             Cell::text(d.policy_application_status.clone()),
@@ -534,11 +542,15 @@ impl Access {
 /// Exchange knows it from the logged-on user (`TryGetExecutingUserId`); the command line has none, so the account is
 /// named in `EXMAIL_SHELL_USER` (an address or alias of a mailbox).
 fn executing_user(ctx: &Ctx<'_>, snap: &Snapshot) -> Option<String> {
+    snap.account(executing_user_id(ctx, snap)?).map(|m| m.address.clone())
+}
+
+pub(super) fn executing_user_id(ctx: &Ctx<'_>, snap: &Snapshot) -> Option<i64> {
     let who = std::env::var("EXMAIL_SHELL_USER")
         .ok()
         .filter(|v| !v.trim().is_empty())?;
     match lookup::find_all(ctx, snap, who.trim(), Scope::Mailbox).as_slice() {
-        [Target::Account(id)] => snap.account(*id).map(|m| m.address.clone()),
+        [Target::Account(id)] => Some(*id),
         _ => None,
     }
 }
@@ -601,6 +613,11 @@ fn device_filter(query: &str) -> Result<Option<Expr>, Error> {
             e.message
         ))
     })
+}
+
+/// Every partnership of the organization.
+pub(crate) async fn all_devices(ctx: &Ctx<'_>) -> Result<Vec<(i64, MobileDeviceInfo)>, Error> {
+    backend(ctx)?.list(None).await.map_err(store_err)
 }
 
 // ---------------------------------------------------------------------------------------------- cmdlets
@@ -700,6 +717,7 @@ pub async fn mobile_device_statistics(
         store,
         env,
         warnings: Vec::new(),
+        caller: None,
     };
     let snap = ctx.snapshot().await?;
     let mut found = backend(&ctx)?

@@ -8,13 +8,13 @@
 
 use crate::{Result, Store};
 
-const ISSUER: &str = "org.adfs.issuer";
-const AUDIENCES: &str = "org.adfs.audience_uris";
-const SIGN_THUMBPRINTS: &str = "org.adfs.sign_thumbprints";
-const ENCRYPT_THUMBPRINT: &str = "org.adfs.encrypt_thumbprint";
+pub(crate) const ISSUER: &str = "org.adfs.issuer";
+pub(crate) const AUDIENCES: &str = "org.adfs.audience_uris";
+pub(crate) const SIGN_THUMBPRINTS: &str = "org.adfs.sign_thumbprints";
+pub(crate) const ENCRYPT_THUMBPRINT: &str = "org.adfs.encrypt_thumbprint";
 const ACTIVITY_DISABLED: &str = "org.activity_timeout_disabled";
 const ACTIVITY_SECS: &str = "org.activity_timeout_secs";
-const VDIR: &str = "vdir.owa.";
+pub(crate) const VDIR: &str = "vdir.owa.";
 
 /// `OrganizationSchema.ActivityBasedAuthenticationTimeoutInterval` default: 6 hours (range 5 minutes to 8 hours).
 pub const DEFAULT_ACTIVITY_TIMEOUT_SECS: u64 = 6 * 3600;
@@ -295,6 +295,17 @@ impl Store {
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(DEFAULT_ACTIVITY_TIMEOUT_SECS),
         })
+    }
+}
+
+impl Store {
+    /// `Set-ActiveSyncVirtualDirectory -ClientCertAuth` (`Ignore`, `Accepted`, `Required`); `None`: never set (Ignore).
+    pub async fn vdir_client_cert_auth(&self, vdir: &str) -> Result<Option<String>> {
+        self.dir_meta(&format!("vdir.clientcert.{vdir}")).await
+    }
+
+    pub async fn set_vdir_client_cert_auth(&self, vdir: &str, mode: &str) -> Result<()> {
+        self.set_dir_meta(&format!("vdir.clientcert.{vdir}"), Some(mode)).await
     }
 }
 

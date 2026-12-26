@@ -60,11 +60,12 @@ pub async fn route(state: &AppState, account: &Account, segs: &[&str], method: &
         (["sweep", "rules", id], &Method::DELETE) => {
             let mut rules = rules_of(state, account).await;
             let before = rules.len();
+            let read = rules.clone();
             rules.retain(|r| r["id"].as_str() != Some(*id));
             if rules.len() == before {
                 return error(StatusCode::NOT_FOUND, "ErrorItemNotFound", "The sweep rule does not exist.");
             }
-            tri!(save(state, account, &rules).await);
+            tri!(save(state, account, read, &rules).await);
             StatusCode::NO_CONTENT.into_response()
         }
         (["sweep", "run"], &Method::POST) => {
@@ -89,10 +90,12 @@ async fn rules_of(state: &AppState, account: &Account) -> Vec<Value> {
     }
 }
 
-async fn save(state: &AppState, account: &Account, rules: &[Value]) -> Result<(), Response> {
-    let mut m = Map::new();
-    m.insert("rules".into(), Value::Array(rules.to_vec()));
-    state.store.set_config(account.id, KEY, Some(&Value::Object(m))).await.map_err(store_error)
+/// Stores the rules that were read as `read` and are `rules` now, keeping what another request changed meanwhile.
+async fn save(state: &AppState, account: &Account, read: Vec<Value>, rules: &[Value]) -> Result<(), Response> {
+    const RULES: ex_store::Shape = ex_store::Shape::Record(&[("rules", ex_store::Shape::Objects { id: "id", name: None, item: &ex_store::Shape::Record(&[]) })]);
+    let object = |rules: Vec<Value>| Map::from_iter([("rules".to_owned(), Value::Array(rules))]);
+    let limit = [("rules", MAX_RULES, "There are too many sweep rules.")];
+    state.store.save_config_object_limited(account.id, KEY, object(read), object(rules.to_vec()), RULES, &[], &limit).await.map_err(store_error)
 }
 
 fn bad(text: &str) -> Response {
@@ -147,12 +150,13 @@ async fn sweep(state: &AppState, account: &Account, body: Body) -> Response {
     let always = o.get("always").and_then(Value::as_bool).unwrap_or(false);
     if always {
         let mut rules = rules_of(state, account).await;
+        let read = rules.clone();
         rules.retain(|r| r["id"] != rule["id"]);
         if rules.len() >= MAX_RULES {
             return bad("There are too many sweep rules.");
         }
         rules.push(rule.clone());
-        tri!(save(state, account, &rules).await);
+        tri!(save(state, account, read, &rules).await);
     }
     ok_json(json!({ "moved": moved, "rule": if always { rule } else { Value::Null } }))
 }

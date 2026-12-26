@@ -158,7 +158,9 @@ impl Shape {
     }
 }
 
-const ALL_EXCLUDED: &[&str] = &["item:uniquebody", "item:normalizedbody", "item:preview", "calendar:enhancedlocation", "item:storeentryid"];
+const ALL_EXCLUDED: &[&str] = &[
+    "item:uniquebody", "item:normalizedbody", "item:preview", "calendar:enhancedlocation", "item:storeentryid", "calendar:starttimezone", "calendar:endtimezone",
+];
 
 const BAG_UNSUPPORTED: &[&str] = &[
     "item:body", "item:uniquebody", "item:normalizedbody", "item:attachments", "item:responseobjects",
@@ -177,6 +179,41 @@ pub fn dumpster_of_name(name: &str) -> Option<ex_store::DumpsterFolder> {
         "recoverableitemsversions" => Some(D::Versions),
         _ => None,
     }
+}
+
+/// The archive mailbox folders the `archive*` distinguished names stand for.
+async fn archive_folder(actx: &Ctx, name: &str) -> Option<Folder> {
+    use ex_store::DumpsterFolder as D;
+    let st = actx.store();
+    let a = actx.aid();
+    match name {
+        "archiveroot" => st.folder_by_role(a, FolderRole::Root).await.ok(),
+        "archivemsgfolderroot" => st.folder_by_role(a, FolderRole::MsgFolderRoot).await.ok(),
+        "archiveinbox" => st.folder_by_role(a, FolderRole::Inbox).await.ok(),
+        "archivedeleteditems" => st.folder_by_role(a, FolderRole::DeletedItems).await.ok(),
+        "archiverecoverableitemsroot" => st.dumpster_folder(a, D::Root).await.ok(),
+        "archiverecoverableitemsdeletions" => st.dumpster_folder(a, D::Deletions).await.ok(),
+        "archiverecoverableitemsversions" => st.dumpster_folder(a, D::Versions).await.ok(),
+        "archiverecoverableitemspurges" => st.dumpster_folder(a, D::Purges).await.ok(),
+        "archiverecoverableitemsdiscoveryholds" => st.special_folder(a, "rdiscoveryholds").await.ok(),
+        _ => None,
+    }
+}
+
+/// Is this one of the nine `archive*` distinguished folder names (`IdConverter.IsArchiveDistinguishedFolderId`)?
+fn is_archive_name(name: &str) -> bool {
+    matches!(
+        name,
+        "archiveroot"
+            | "archivemsgfolderroot"
+            | "archiveinbox"
+            | "archivedeleteditems"
+            | "archiverecoverableitemsroot"
+            | "archiverecoverableitemsdeletions"
+            | "archiverecoverableitemsversions"
+            | "archiverecoverableitemspurges"
+            | "archiverecoverableitemsdiscoveryholds"
+    )
 }
 
 /// Is this folder part of the Recoverable Items tree?
@@ -343,6 +380,21 @@ pub async fn resolve_folder(ctx: &Ctx, n: &Node, need: u32) -> R<(Ctx, Folder)> 
                 None => ctx.clone(),
             };
             let name = n.attr("Id").unwrap_or_default();
+            // The archive names go to the archive mailbox of the
+            // user, the owner's session only; without an ArchiveGuid the folder is not found.
+            if is_archive_name(name) {
+                let owner = crate::access::owner_session(ctx).await?;
+                let base_id = if tctx.caller_is_archive() { owner.acct.id } else { tctx.acct.id };
+                if base_id != owner.acct.id {
+                    return Err(EwsError::new("ErrorAccessDenied"));
+                }
+                let link = tctx.store().archive_of(owner.acct.id).await.ok().flatten().ok_or_else(|| EwsError::new("ErrorFolderNotFound"))?;
+                let acct = tctx.store().account(link.archive_id).await.map_err(|_| EwsError::new("ErrorFolderNotFound"))?;
+                let actx = owner.at_archive(acct);
+                let f = archive_folder(&actx, name).await.ok_or_else(|| EwsError::new("ErrorFolderNotFound"))?;
+                access::require(&actx, &f, need).await?;
+                return Ok((actx, f));
+            }
             // The `recoverableitems*` distinguished folders are the Recoverable Items tree (the dumpster).
             let f = if let Some(which) = dumpster_of_name(name) {
                 tctx.store().dumpster_folder(tctx.aid(), which).await.map_err(|_| EwsError::new("ErrorFolderNotFound"))?
@@ -567,6 +619,9 @@ pub async fn write_folder(ctx: &Ctx, o: &mut Out, f: &Folder, all: &[Folder], sh
     if shape.explicit("folder:permissionset") || (perm_in_all && shape.has("folder:permissionset", false)) {
         write_permission_set(ctx, o, f).await?;
     }
+    if shape.has("folder:policytag", false) {
+        crate::ops::retention_tag::write_folder(ctx.store(), ctx.aid(), f.id, o).await?;
+    }
     if want_unread {
         o.el("t:UnreadCount", &unread.to_string());
     }
@@ -578,7 +633,7 @@ pub async fn write_folder(ctx: &Ctx, o: &mut Out, f: &Folder, all: &[Folder], sh
         let v = match uri.tag_id() {
             Some(0x0E08) => ctx.store().folder_counts(ctx.aid(), f.id).await.map(|c| c.size).unwrap_or(0).to_string(),
             Some(0x10F4) => f.hidden.to_string(),
-            Some(0x301D) if !is_root => "128".to_owned(),
+            Some(0x301D) if !is_root => (0x80 | ctx.store().folder_retention(ctx.aid(), f.id).await.ok().and_then(|r| r.flags).unwrap_or(0)).to_string(),
             _ => {
                 if overlay.is_none() {
                     overlay = Some(crate::extprops::Overlay::of_folder(ctx, f.id).await);
@@ -628,6 +683,8 @@ async fn write_permission_set(ctx: &Ctx, o: &mut Out, f: &Folder) -> R<()> {
                     o.el("t:DisplayName", &g.display_name);
                 }
             }
+            // a folder ACL never holds a contact (it owns groups only)
+            Trustee::Contact(_) => {}
         }
         o.end("t:UserId");
         let has = |b: u32| r & b != 0;
@@ -702,7 +759,7 @@ pub fn iso(d: chrono::DateTime<chrono::Utc>) -> String {
 
 fn mbox_type(ctx: &Ctx, email: &str) -> &'static str {
     match email.rsplit_once('@') {
-        Some((_, d)) if ctx.state.config.domains.iter().any(|x| x.eq_ignore_ascii_case(d)) => "Mailbox",
+        Some((_, d)) if ctx.state.accepted_domains().is_internal(d) => "Mailbox",
         _ => "OneOff",
     }
 }
@@ -1477,6 +1534,7 @@ async fn write_message(ctx: &Ctx, o: &mut Out, item: &Item, shape: &Shape, eff: 
             let languages: Vec<String> = ctx.store().get_config(ctx.aid(), "owa.culture").await.ok().flatten().and_then(|v| v.as_str().map(str::to_owned)).into_iter().collect();
             hs = tnef_headers(hs, cal, &languages);
         }
+        hs = mime::shown_headers(hs);
         // `IndexedFieldURI item:InternetMessageHeader`: only the headers named by the index.
         if !shape.explicit("item:internetmessageheaders") && !header_names.is_empty() {
             hs.retain(|(k, _)| header_names.iter().any(|n| n.eq_ignore_ascii_case(k)));
@@ -1609,6 +1667,7 @@ async fn write_message(ctx: &Ctx, o: &mut Out, item: &Item, shape: &Shape, eff: 
     if !shape.bag && shape.has("item:entityextractionresult", false) {
         o.empty("t:EntityExtractionResult", &[]);
     }
+    crate::ops::retention_tag::write_item(ctx, item.id, o, shape).await?;
     if has_doc && shape.has("item:preview", false) {
         o.el("t:Preview", &preview_of(doc.outer.as_deref().unwrap_or(&doc)));
     }
@@ -1767,6 +1826,40 @@ async fn write_message(ctx: &Ctx, o: &mut Out, item: &Item, shape: &Shape, eff: 
                 write_mailbox(ctx, o, &me);
             }
             o.end("t:ReceivedRepresenting");
+        }
+    }
+    if item.item_class.get(..35).is_some_and(|c| c.eq_ignore_ascii_case("IPM.Note.Microsoft.Approval.Request"))
+        && (shape.has("message:approvalrequestdata", false) || shape.has("message:votinginformation", false))
+        && let Some(options) = ex_smtp::item_option_data(&ctx.state, ctx.aid(), item.id).await
+    {
+        if options.len() == 2 && shape.has("message:approvalrequestdata", false) {
+            let stamped = ex_smtp::item_decision(&ctx.state, ctx.aid(), item.id).await;
+            let decided = matches!(ctx.store().last_verb(ctx.aid(), item.id).await, Ok(Some((v, _))) if (1..100).contains(&v))
+                || stamped.as_ref().is_some_and(|d| (1..100).contains(&d.decision));
+            o.start("t:ApprovalRequestData", &[]);
+            o.bool_el("t:IsUndecidedApprovalRequest", !decided);
+            o.el("t:ApprovalDecision", &stamped.as_ref().map_or(0, |d| d.decision).to_string());
+            if let Some(d) = &stamped {
+                if let Some(m) = d.maker.as_deref().filter(|m| !m.is_empty()) {
+                    o.el("t:ApprovalDecisionMaker", m);
+                }
+                if let Some(t) = d.time.and_then(|t| chrono::DateTime::from_timestamp(t, 0)) {
+                    o.el("t:ApprovalDecisionTime", &iso(t));
+                }
+            }
+            o.end("t:ApprovalRequestData");
+        }
+        if shape.has("message:votinginformation", false) {
+            o.start("t:VotingInformation", &[]);
+            o.start("t:UserOptions", &[]);
+            for (name, prompt) in &options {
+                o.start("t:VotingOptionData", &[]);
+                o.el("t:DisplayName", name);
+                o.el("t:SendPrompt", match prompt { 0 => "None", 1 => "Send", _ => "VotingOption" });
+                o.end("t:VotingOptionData");
+            }
+            o.end("t:UserOptions");
+            o.end("t:VotingInformation");
         }
     }
     if let Some(info) = ex_assist::info_of(item) {
@@ -2005,7 +2098,11 @@ async fn write_meeting(ctx: &Ctx, o: &mut Out, item: &Item, info: &ex_assist::Me
             o.el("t:Duration", &xs_duration(e - s));
         }
         if shape.has("calendar:timezone", false) {
-            o.el("t:TimeZone", &zone);
+            if zone.eq_ignore_ascii_case("UTC") {
+                o.el("t:TimeZone", &zone);
+            } else {
+                o.el("t:TimeZone", &crate::tzdef::id_and_name(&zone).1);
+            }
         }
         if shape.has("calendar:appointmentsequencenumber", false) {
             o.el("t:AppointmentSequenceNumber", &info.appointment_sequence.to_string());
@@ -2041,11 +2138,12 @@ async fn write_meeting(ctx: &Ctx, o: &mut Out, item: &Item, info: &ex_assist::Me
         {
             o.el("t:EndWallClock", &wall(e));
         }
-        if utc && shape.has("calendar:starttimezoneid", false) {
-            o.el("t:StartTimeZoneId", "tzone://Microsoft/Utc");
+        let zone_id = if utc { "tzone://Microsoft/Utc".to_owned() } else { crate::tzdef::id_and_name(&zone).0 };
+        if shape.has("calendar:starttimezoneid", false) {
+            o.el("t:StartTimeZoneId", &zone_id);
         }
-        if utc && shape.has("calendar:endtimezoneid", false) {
-            o.el("t:EndTimeZoneId", "tzone://Microsoft/Utc");
+        if shape.has("calendar:endtimezoneid", false) {
+            o.el("t:EndTimeZoneId", &zone_id);
         }
     }
     if response && info.counter_proposal {
@@ -2409,6 +2507,7 @@ async fn write_other(ctx: &Ctx, o: &mut Out, item: &Item, shape: &Shape, kind: I
     if !shape.bag && shape.has("item:entityextractionresult", false) {
         o.empty("t:EntityExtractionResult", &[]);
     }
+    crate::ops::retention_tag::write_item(ctx, item.id, o, shape).await?;
     // Preview (the start of the body text) is a member only a request names (AllProperties leaves it out).
     if shape.has("item:preview", false) {
         let body = ex_pim::Body { kind: if p.get("BodyType").and_then(Value::as_str) == Some("HTML") { ex_pim::BodyKind::Html } else { ex_pim::BodyKind::Text }, text: p.get("Body").and_then(Value::as_str).unwrap_or("").to_owned() };
@@ -2624,7 +2723,15 @@ async fn calendar_members(ctx: &Ctx, item: &Item, shape: &Shape, m: &mut serde_j
         m.insert("Duration".into(), json!(xs_duration(e - s)));
     }
     let zone_id = view.get("StartTimeZone").and_then(Value::as_str).unwrap_or("UTC").to_owned();
-    m.insert("TimeZone".into(), json!(zone_id));
+    if zone_id.eq_ignore_ascii_case("UTC") {
+        m.insert("TimeZone".into(), json!(zone_id));
+    } else {
+        let (start, name) = crate::tzdef::id_and_name(&zone_id);
+        let end = view.get("EndTimeZone").and_then(Value::as_str).map_or_else(|| start.clone(), |z| crate::tzdef::id_and_name(z).0);
+        m.insert("TimeZone".into(), json!(name));
+        m.insert("StartTimeZoneId".into(), json!(start));
+        m.insert("EndTimeZoneId".into(), json!(end));
+    }
     m.insert("AppointmentState".into(), json!(
         i64::from(view.get("IsMeeting").and_then(Value::as_bool).unwrap_or(false))
             | if view.get("is_received").and_then(Value::as_bool) == Some(true) { 2 } else { 0 }

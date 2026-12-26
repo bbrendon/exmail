@@ -21,9 +21,11 @@ mod render;
 mod send;
 mod taskrec;
 pub use taskrec::complete as complete_task;
+pub use props::signal_time as reminder_signal_time;
 mod xml;
 
 pub use ops::userconfig::{folder_config_entries, inbox_dictionary_bool, mailbox_option, mailbox_option_entries, remove_mailbox_options, set_folder_config_entries, set_inbox_dictionary_bool, set_mailbox_options};
+pub use ops::misc::{PolicyTagRow, retention_policy_tags};
 pub use ops::rules::{delete_outlook_blob, outlook_blob_exists, set_rule_enabled};
 
 /// The id of the recurring master that the occurrence id `id` names (`None` when `id` is no occurrence id): what OWA's
@@ -70,6 +72,8 @@ pub struct Ctx {
     pub owa: bool,
     /// The time zone the date-time properties of the answer are written in.
     pub tz: RequestZone,
+    /// The culture of the request: the `MailboxCulture` header (`CallContext.ClientCulture`).
+    pub culture: Option<String>,
 }
 
 tokio::task_local! {
@@ -180,6 +184,9 @@ pub async fn handle(state: AppState, req: Request) -> Response {
             r
         }
         (&Method::POST, "/ews/exchange.asmx") => {
+            // A SOAP request opens a mailbox session (ClientType WebServices, a user client type), whose logon
+            // runs `MapiLogon.UpdateLastLogonTime` and whose release runs `UpdateLastLogoffTime`.
+            state.store.record_session(acct.id, ex_store::activity::SessionKind::Ews).await;
             let bytes = match axum::body::to_bytes(body, MAX_BODY).await {
                 Ok(b) => b,
                 Err(_) => {
@@ -205,7 +212,10 @@ pub async fn handle(state: AppState, req: Request) -> Response {
         // Lab: the REST-style photo endpoint (`UriTemplate` `s/GetUserPhoto`); any authenticated user may ask for any mailbox.
         (&Method::GET, "/ews/exchange.asmx/s/getuserphoto") => {
             let inm = parts.headers.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok());
-            ops::photo::rest(&state.store, parts.uri.query().unwrap_or_default(), inm).await
+            match refuse_caller(&state, acct.id, &parts.headers).await {
+                Some(r) => r,
+                None => ops::photo::rest(&state.store, parts.uri.query().unwrap_or_default(), inm).await,
+            }
         }
         (_, "/ews/exchange.asmx") => {
             let mut r = StatusCode::METHOD_NOT_ALLOWED.into_response();
@@ -260,6 +270,28 @@ fn common_headers(_state: &AppState, mut r: Response) -> Response {
         r.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("private"));
     }
     r
+}
+
+/// The refusal of a caller whose mailbox may not use Exchange Web Services (`EwsEnabled`, `EwsAllow*`,
+/// `EwsApplicationAccessPolicy`); `None` lets the request through. A failed read of the settings is a 500.
+async fn refuse_caller(state: &AppState, account: i64, headers: &axum::http::HeaderMap) -> Option<Response> {
+    let status = match ex_directory::casmailbox::load(&state.store, account).await {
+        Ok(s) => {
+            let agent = headers.get(header::USER_AGENT).map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned());
+            if s.ews_allowed(agent.as_deref().unwrap_or_default()) {
+                return None;
+            }
+            StatusCode::FORBIDDEN
+        }
+        Err(e) => {
+            tracing::error!(error = %e, "protocol switches");
+            StatusCode::INTERNAL_SERVER_ERROR
+        }
+    };
+    let mut r = Response::new(Body::empty());
+    *r.status_mut() = status;
+    r.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("private"));
+    Some(r)
 }
 
 fn server_version_header(ver: Ver) -> String {
@@ -332,6 +364,8 @@ struct SoapHeaders {
     impersonate: Option<impersonation::ConnectingSid>,
     /// The zone of the `TimeZoneContext` header.
     tz: RequestZone,
+    /// The culture of the `MailboxCulture` header.
+    culture: Option<String>,
 }
 
 /// The SOAP headers EWS understands (`Types.xsd` `SOAPHeaders`); another header with `mustUnderstand` is a
@@ -384,7 +418,8 @@ fn read_headers(env: &Node) -> Result<SoapHeaders, HeaderFault> {
     let mut ver = Ver::EXCHANGE2007;
     let mut impersonate = None;
     let mut tz = RequestZone::utc();
-    let Some(h) = env.child(NS_SOAP, "Header") else { return Ok(SoapHeaders { ver, impersonate, tz }) };
+    let mut culture = None;
+    let Some(h) = env.child(NS_SOAP, "Header") else { return Ok(SoapHeaders { ver, impersonate, tz, culture }) };
     let mut seen = false;
     for c in h.children.iter() {
         if c.ns != NS_T {
@@ -457,11 +492,15 @@ fn read_headers(env: &Node) -> Result<SoapHeaders, HeaderFault> {
             "SerializedSecurityContext" => {
                 return Err(EwsError::msg("ErrorInvalidSerializedAccessToken", "Invalid serialized access token.").into());
             }
-            // MailboxCulture, DateTimePrecision, ...: accepted and ignored.
+            "MailboxCulture" => {
+                let t = c.text.trim();
+                culture = (!t.is_empty()).then(|| t.to_owned());
+            }
+            // DateTimePrecision, ...: accepted and ignored.
             _ => {}
         }
     }
-    Ok(SoapHeaders { ver, impersonate, tz })
+    Ok(SoapHeaders { ver, impersonate, tz, culture })
 }
 
 /// Names of the server's `DistinguishedFolderIdName` enumeration (`Services.Core.Types`; case-sensitive). Both the SOAP
@@ -495,6 +534,13 @@ fn has_unknown_field_uri(n: &Node) -> bool {
         return true;
     }
     n.children.iter().any(has_unknown_field_uri)
+}
+
+/// Does a `CreateItem` carry one of the response objects that exist only in OWA's JSON contracts?
+fn has_json_only_create_item(op: &Node) -> bool {
+    op.name == "CreateItem"
+        && op.ns == NS_M
+        && op.children.iter().filter(|c| c.name == "Items").any(|items| items.children.iter().any(|i| matches!(i.name.as_str(), "ApproveRequestItem" | "RejectRequestItem" | "VotingResponseItem")))
 }
 
 fn has_unknown_distinguished_id(n: &Node, names: &str) -> bool {
@@ -645,6 +691,7 @@ async fn soap_inner(state: AppState, acct: Account, headers: &axum::http::Header
         ver: hdr.ver,
         owa: false,
         tz: hdr.tz.clone().for_version(hdr.ver),
+        culture: hdr.culture.clone(),
     };
     if let Some(c) = hdr.impersonate.as_ref() {
         // The request runs as the impersonated mailbox.
@@ -652,6 +699,13 @@ async fn soap_inner(state: AppState, acct: Account, headers: &axum::http::Header
             Ok(t) => ctx = t,
             Err(e) => return tr.fault(hdr.ver, &e),
         }
+    }
+    // True for an impersonating request, else the caller's EWS access settings.
+    if !ctx.owa
+        && hdr.impersonate.is_none()
+        && let Some(r) = refuse_caller(&ctx.state, ctx.caller.id, headers).await
+    {
+        return r;
     }
     // A web method that is not public (`WebMethodMetadata`, `isPublic: false`) is
     // for callers with the call-as-system right; every other caller gets the fault before the request is read (lab: a mailbox
@@ -669,6 +723,10 @@ async fn soap_inner(state: AppState, acct: Account, headers: &axum::http::Header
     if has_unknown_field_uri(op) {
         tr.note("unknown FieldURI, IndexedFieldURI or dictionary entry key");
         return tr.fault(hdr.ver, &EwsError::new("ErrorInvalidRequest"));
+    }
+    if !ctx.owa && has_json_only_create_item(op) {
+        tr.note("CreateItem names a type that only OWA's JSON service has");
+        return tr.fault(hdr.ver, &EwsError::msg("ErrorInvalidRequest", "Id must be non-empty."));
     }
     if op.ns != NS_M {
         tr.note("operation element is not in the EWS messages namespace");
@@ -739,6 +797,7 @@ pub async fn run_operation_in(state: AppState, acct: Account, version: &str, tz:
         ver,
         owa: true,
         tz: tz.for_version(ver),
+        culture: None,
     };
     if doc.ns != NS_M || has_unknown_distinguished_id(&doc, DISTINGUISHED_SERVER) {
         return Err(fault(&EwsError::new("ErrorInvalidRequest")));
@@ -757,6 +816,7 @@ pub async fn convert_attachment_to_inline(state: AppState, acct: Account, attach
         ver: Ver::EXCHANGE2016,
         owa: true,
         tz: RequestZone::utc(),
+        culture: None,
     };
     ops::attach_inline::convert(&ctx, attachment_id).await
 }
@@ -774,6 +834,7 @@ pub async fn all_inbox_rules(state: AppState, acct: Account) -> Result<String, O
         ver: Ver::EXCHANGE2016,
         owa: true,
         tz: RequestZone::utc(),
+        culture: None,
     };
     ops::rules::all_inbox_rules(&ctx, &doc).await.map_err(|e| fault(&e))
 }
@@ -852,6 +913,8 @@ mod tests_search_index;
 #[cfg(test)]
 mod tests_conv_index;
 #[cfg(test)]
+mod tests_archive;
+#[cfg(test)]
 mod tests_photo;
 #[cfg(test)]
 mod tests_bench;
@@ -875,6 +938,8 @@ mod tests_meeting;
 mod tests_meeting_times;
 #[cfg(test)]
 mod tests_ops;
+#[cfg(test)]
+mod tests_mailtips;
 #[cfg(test)]
 mod tests_rules;
 #[cfg(test)]
@@ -907,3 +972,9 @@ mod tests_request_zone;
 mod tests_respond;
 #[cfg(test)]
 mod tests_public_folders;
+#[cfg(test)]
+mod tests_moderation_votes;
+#[cfg(test)]
+mod tests_hold;
+#[cfg(test)]
+mod tests_retention_tag;

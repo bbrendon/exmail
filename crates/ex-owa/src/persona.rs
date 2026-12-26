@@ -254,6 +254,7 @@ enum Slot<'a> {
 
 fn slot<'a>(c: &'a mut Contact, name: &str) -> Slot<'a> {
     match name {
+        "DisplayNames" => Slot::Text(&mut c.display_name),
         "GivenNames" => Slot::Text(&mut c.given_name),
         "MiddleNames" => Slot::Text(&mut c.middle_name),
         "Surnames" => Slot::Text(&mut c.surname),
@@ -352,7 +353,11 @@ fn apply(item: &Item, c: &mut Contact, updates: &[(Update, bool)]) -> R<(usize, 
 /// `DisplayName`, `FileAs` (`LastCommaFirst`) and the subject of a contact from its name parts.
 fn set_names(c: &mut Contact, with_file_as: bool) {
     let join = |p: &[&str]| p.iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join(" ");
-    c.display_name = join(&[&c.prefix, &c.given_name, &c.middle_name, &c.surname, &c.suffix]);
+    let full = join(&[&c.prefix, &c.given_name, &c.middle_name, &c.surname, &c.suffix]);
+    // Without name parts the display name that was given stays.
+    if !full.is_empty() {
+        c.display_name = full;
+    }
     if with_file_as {
         c.extra.insert("FileAsId".into(), json!("LastCommaFirst"));
         let first = join(&[&c.given_name, &c.middle_name]);
@@ -973,7 +978,10 @@ async fn create(state: &AppState, acct: &Account, req: &Value) -> R<Value> {
     let folder = match scope_of(state, acct, &ids, parent).await {
         Some(Scope::One(f)) => f,
         Some(Scope::All) => state.store.folder_by_role(acct.id, FolderRole::Contacts).await.map_err(|_| fault("ErrorItemNotFoundException", NOT_FOUND))?,
-        None => return Err(Fault { code: "ErrorInvalidIdMalformed", exception: "ErrorInvalidIdMalformedException", message: "Id is malformed.".into(), transient: false }),
+        None => match browse_folder(state, acct, &ids, parent).await.filter(is_contact_class) {
+            Some(f) => f,
+            None => return Err(Fault { code: "ErrorInvalidIdMalformed", exception: "ErrorInvalidIdMalformedException", message: "Id is malformed.".into(), transient: false }),
+        },
     };
     let mut c = Contact::default();
     // A new contact has no item yet; the conflict check compares with empty values.

@@ -177,7 +177,8 @@ async fn respond(host: &dyn Host, me: &MailboxInfo, item: &CalendarItem, status:
         }
         let raw = meeting::compose(&msg, &me.display_name, now, host.hostname(), Some(plain), Some(html))?;
         let raw = meeting::with_item_child_index(host.store(), me.id, &msg, raw, now).await;
-        host.send(me.id, raw, msg.to.clone()).await.map_err(crate::Error::Send)?;
+        host.send(me.id, raw.clone(), msg.to.clone()).await.map_err(crate::Error::Send)?;
+        meeting::save_sent_copy(host.store(), me.id, &raw, &msg).await?;
     }
     Ok(r.item)
 }
@@ -203,7 +204,8 @@ async fn forward_to_delegates(host: &dyn Host, me: &MailboxInfo, cal: &Calendar,
         let raw = meeting::compose(&msg, &me.display_name, now, host.hostname(), plain, html)?;
         let mut tagged = format!("{DELEGATION_HEADER}: {}\r\n", me.address).into_bytes();
         tagged.extend_from_slice(&raw);
-        host.send(me.id, tagged, vec![d.address]).await.map_err(crate::Error::Send)?;
+        host.send(me.id, tagged.clone(), vec![d.address]).await.map_err(crate::Error::Send)?;
+        meeting::save_sent_copy(host.store(), me.id, &tagged, &msg).await?;
     }
     Ok(())
 }
@@ -331,7 +333,8 @@ pub(crate) async fn process(host: &dyn Host, me: &MailboxInfo, cfg: &CalendarCon
                         let html = one.body();
                         let raw = meeting::compose(&msg, &me.display_name, now, host.hostname(), Some(strip_tags(&html)), Some(html))?;
                         let raw = meeting::with_item_child_index(host.store(), me.id, &msg, raw, now).await;
-                        host.send(me.id, raw, msg.to.clone()).await.map_err(crate::Error::Send)?;
+                        host.send(me.id, raw.clone(), msg.to.clone()).await.map_err(crate::Error::Send)?;
+                        meeting::save_sent_copy(host.store(), me.id, &raw, &msg).await?;
                     }
                     c = r.item;
                     if !c.deleted_occurrences.contains(&x.occurrence.original_start) {

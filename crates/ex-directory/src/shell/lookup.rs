@@ -82,6 +82,18 @@ fn key_matches(ctx: &Ctx<'_>, f: &Facts, ident: &str) -> bool {
                 .is_some_and(|p| eq(&ex_core::ids::mailbox_guid(p).to_string())))
 }
 
+/// The identity is the object's `Guid` or its distinguished name.
+fn id_matches(snap: &Snapshot, t: Target, ident: &str) -> bool {
+    let id = ident.trim();
+    if let Ok(g) = uuid::Uuid::parse_str(id) {
+        return snap.object_guid(t) == g;
+    }
+    id.contains('=')
+        && snap
+            .distinguished_name(t)
+            .is_some_and(|d| crate::normalize_dn(&d) == crate::normalize_dn(id))
+}
+
 pub(crate) fn in_scope(snap: &Snapshot, t: Target, f: &Facts, scope: Scope) -> bool {
     let d = f.details;
     let mailbox = matches!(
@@ -116,7 +128,7 @@ pub(crate) fn find_all(ctx: &Ctx<'_>, snap: &Snapshot, ident: &str, scope: Scope
         .into_iter()
         .filter(|t| {
             snap.facts(*t)
-                .is_some_and(|f| in_scope(snap, *t, &f, scope) && key_matches(ctx, &f, ident))
+                .is_some_and(|f| in_scope(snap, *t, &f, scope) && (key_matches(ctx, &f, ident) || id_matches(snap, *t, ident)))
         })
         .collect();
     v.sort_by_key(|t| match t {
@@ -198,6 +210,14 @@ pub(crate) fn trustee_of(t: Target) -> Option<Trustee> {
         Target::Account(id) => Some(Trustee::Account(id)),
         Target::Group(id) => Some(Trustee::Group(id)),
         _ => None,
+    }
+}
+
+/// [`trustee_of`] for the owner list (`ManagedBy`): a mail contact or mail user owns a group too.
+pub(crate) fn owner_trustee_of(t: Target) -> Option<Trustee> {
+    match t {
+        Target::Contact(id) => Some(Trustee::Contact(id)),
+        t => trustee_of(t),
     }
 }
 

@@ -188,18 +188,22 @@ pub fn value_of(kind: K, n: &Node) -> Option<Value> {
     })
 }
 
-/// Applies every child element of `el` found in `tables` to `props`.
-pub fn apply_element(tables: &[&[(&str, K)]], el: &Node, props: &mut Value) {
+/// The date-time members whose value without an offset is a wall-clock time of a zone.
+const WALL_CLOCK: &[&str] = &["Start", "End", "ReminderDueBy", "StartDate", "DueDate", "CompleteDate"];
+
+/// Applies every child element of `el` found in `tables` to `props`. `request` is `CallContext.RequestTimeZone`
+/// (the request's `TimeZoneContext`).
+pub fn apply_element(tables: &[&[(&str, K)]], el: &Node, props: &mut Value, request: &ex_cal::Zone) {
     if !props.is_object() {
         *props = json!({});
     }
-    // Date-times without an offset (`Start`, `End`) belong to the item's own time zone when it names one.
+    // Date-times without an offset belong to the item's own time zone when it names one, else to the request's.
     let mut naive: Vec<&str> = Vec::new();
     for c in &el.children {
         if c.ns != NS_T {
             continue;
         }
-        if matches!(c.name.as_str(), "Start" | "End") && DateTime::parse_from_rfc3339(c.trimmed()).is_err() {
+        if WALL_CLOCK.contains(&c.name.as_str()) && DateTime::parse_from_rfc3339(c.trimmed()).is_err() {
             naive.push(c.name.as_str());
         }
         // An enhanced location without a source (exmail stores no other kind) is
@@ -231,21 +235,64 @@ pub fn apply_element(tables: &[&[(&str, K)]], el: &Node, props: &mut Value) {
             }
         }
     }
-    localize(props, &naive);
+    localize(props, &naive, request);
+    date_only(el, props, request);
 }
 
-/// A calendar item's `Start`/`End` without an offset is read in `StartTimeZone`/`EndTimeZone` of the item
-/// (lab: a series created with `W. Europe Standard Time` and 09:00 starts at 08:00Z).
-fn localize(props: &mut Value, naive: &[&str]) {
-    for (name, tz) in [("Start", "StartTimeZone"), ("End", "EndTimeZone")] {
+/// A birthday or anniversary is a date, kept at 11:59 UTC: the date the given time has in its own zone, which without an
+/// offset is the request's (lab).
+fn date_only(el: &Node, props: &mut Value, request: &ex_cal::Zone) {
+    for c in el.children.iter().filter(|c| c.ns == NS_T && matches!(c.name.as_str(), "Birthday" | "WeddingAnniversary")) {
+        let text = c.trimmed();
+        let Some(t) = parse_dt(text) else { continue };
+        let local = if DateTime::parse_from_rfc3339(text).is_ok() { request.to_local(t) } else { t.naive_utc() };
+        if let Some(noon) = local.date().and_hms_opt(11, 59, 0) {
+            props[c.name.as_str()] = json!(fmt_dt(noon.and_utc()));
+        }
+    }
+}
+
+/// A new calendar item that names no zone takes the request's, whether its times came with an offset or without (lab): a
+/// series then keeps its local time when the offset changes.
+pub fn name_request_zone(el: &Node, props: &mut Value, request: &ex_cal::Zone) {
+    let timed = el.children.iter().any(|c| c.ns == NS_T && matches!(c.name.as_str(), "Start" | "End"));
+    if !timed || request.is_utc() || props.get("StartTimeZone").is_some() {
+        return;
+    }
+    let id = request.windows_name().unwrap_or_else(|| request.name());
+    if props.get("EndTimeZone").is_none() {
+        props["EndTimeZone"] = json!(id);
+    }
+    props["StartTimeZone"] = json!(id);
+    if let Some(r) = request.rules() {
+        props["StartTimeZoneRules"] = serde_json::to_value(r).unwrap_or_default();
+    }
+}
+
+/// A date-time without an offset is a wall-clock time: of the item's `StartTimeZone` (`EndTimeZone` for `End`) for a
+/// calendar item's start and end, else of the request's zone (lab: a series created with `W. Europe Standard Time` and 09:00
+/// starts at 08:00Z; an update in another context is still read in the item's zone; a task's `T00:00:00` is midnight of the
+/// request's zone).
+fn localize(props: &mut Value, naive: &[&str], request: &ex_cal::Zone) {
+    for &name in WALL_CLOCK {
         if !naive.contains(&name) {
             continue;
         }
-        let zone_id = props.get(tz).or_else(|| props.get("StartTimeZone")).and_then(Value::as_str).map(str::to_owned);
-        let rules = props.get(format!("{tz}Rules")).or_else(|| props.get("StartTimeZoneRules")).and_then(|r| serde_json::from_value::<ex_pim::ZoneRules>(r.clone()).ok());
-        let zone = zone_id.as_deref().and_then(ex_cal::Zone::resolve).or_else(|| rules.filter(|r| !r.rules.is_empty()).map(|r| ex_cal::Zone::from_rules_matched(&r)));
-        let (Some(zone), Some(t)) = (zone, props.get(name).and_then(Value::as_str).and_then(parse_dt)) else { continue };
-        props[name] = json!(fmt_dt(zone.local_to_utc(t.naive_utc())));
+        let own = match name {
+            "Start" => Some("StartTimeZone"),
+            "End" => Some("EndTimeZone"),
+            _ => None,
+        };
+        let item_zone = own.and_then(|tz| {
+            let zone_id = props.get(tz).or_else(|| props.get("StartTimeZone")).and_then(Value::as_str);
+            let rules = props.get(format!("{tz}Rules")).or_else(|| props.get("StartTimeZoneRules")).and_then(|r| serde_json::from_value::<ex_pim::ZoneRules>(r.clone()).ok());
+            zone_id.and_then(ex_cal::Zone::resolve).or_else(|| rules.filter(|r| !r.rules.is_empty()).map(|r| ex_cal::Zone::from_rules_matched(&r)))
+        });
+        let Some(t) = props.get(name).and_then(Value::as_str).and_then(parse_dt) else { continue };
+        if matches!(name, "StartDate" | "DueDate") {
+            props[format!("Local{name}")] = json!(fmt_dt(t));
+        }
+        props[name] = json!(fmt_dt(item_zone.as_ref().unwrap_or(request).local_to_utc(t.naive_utc())));
     }
 }
 
@@ -776,13 +823,20 @@ fn calendar_view(c: &CalendarItem) -> Value {
     m.insert("ReminderIsSet".into(), json!(c.reminder_minutes.is_some() && !dismissed));
     if let Some(r) = c.reminder_minutes {
         m.insert("ReminderMinutesBeforeStart".into(), json!(r));
-        if let Some(n) = nominal {
-            let due = extra_time("ReminderSnoozedTo").map_or(n, |t| n.max(t));
-            m.insert("ReminderDueBy".into(), json!(fmt_dt(due)));
+        if let Some(s) = c.start.filter(|_| nominal.is_some()) {
+            m.insert("ReminderDueBy".into(), json!(fmt_dt(s)));
         }
     }
     put_body(&mut m, &c.body);
     Value::Object(m)
+}
+
+/// When the reminder of an appointment (or of one of its occurrences, which starts at `start`) shows: `minutes` before the
+/// start, or the later time it was snoozed to.
+pub fn signal_time(item: &Value, start: DateTime<Utc>, minutes: i64) -> DateTime<Utc> {
+    let due = start - chrono::Duration::minutes(minutes.clamp(0, i64::from(u32::MAX)));
+    let snoozed = CalendarItem::from_props(item).extra.get("ReminderSnoozedTo").and_then(Value::as_str).and_then(parse_dt);
+    snoozed.map_or(due, |t| due.max(t))
 }
 
 fn calendar_from_view(view: &Value, mut c: CalendarItem) -> CalendarItem {
@@ -1048,6 +1102,15 @@ fn task_from_view(view: &Value, mut t: Task, owa: bool) -> Task {
         && s > d
     {
         due = Some(s + chrono::Duration::days(whole_days(base_start, base_due)));
+    }
+    // The local form of a date that changed (`task_local_date` of ActiveSync); without one the date of the instant counts.
+    for (key, local, old, new) in [("local_start_date", "LocalStartDate", base_start, start), ("local_due_date", "LocalDueDate", base_due, due)] {
+        if old != new {
+            t.extra.remove(key);
+            if let Some(v) = view.get(local).and_then(Value::as_str).filter(|_| new.is_some()) {
+                t.extra.insert(key.into(), json!(v));
+            }
+        }
     }
     t.start = start;
     t.due = due;

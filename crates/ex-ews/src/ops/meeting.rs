@@ -70,9 +70,9 @@ pub fn require_cancellations(req: &Node) -> R<Send> {
     Ok(if matches!(s, Send::OnlyToChanged | Send::ChangedAndSaveCopy) { Send::None } else { s })
 }
 
-fn parse_time(s: &str) -> Option<DateTime<Utc>> {
+fn parse_time(zone: &ex_cal::Zone, s: &str) -> Option<DateTime<Utc>> {
     let s = s.trim();
-    DateTime::parse_from_rfc3339(s).map(|d| d.with_timezone(&Utc)).ok().or_else(|| NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S").ok().map(|n| n.and_utc()))
+    DateTime::parse_from_rfc3339(s).map(|d| d.with_timezone(&Utc)).ok().or_else(|| NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.f").ok().map(|n| zone.local_to_utc(n)))
 }
 
 /// `AcceptItem`, `TentativelyAcceptItem` and `DeclineItem`.
@@ -82,7 +82,9 @@ pub async fn response_object(ctx: &Ctx, n: &Node, disposition: Option<&str>) -> 
         "TentativelyAcceptItem" => ResponseStatus::Tentative,
         _ => ResponseStatus::Declined,
     };
-    let (ps, pe) = (n.t_text("ProposedStart").and_then(parse_time), n.t_text("ProposedEnd").and_then(parse_time));
+    let zone = ctx.tz.zone();
+    let time = |name| n.t_text(name).and_then(|s| parse_time(&zone, s));
+    let (ps, pe) = (time("ProposedStart"), time("ProposedEnd"));
     if ps.is_some() != pe.is_some() {
         return Err(EwsError::msg("ErrorInvalidOperation", "The proposed new time is missing its start or end."));
     }
@@ -95,7 +97,8 @@ pub async fn response_object(ctx: &Ctx, n: &Node, disposition: Option<&str>) -> 
     };
     let r = n.t("ReferenceItemId").ok_or_else(|| EwsError::new("ErrorInvalidIdMalformed"))?;
     let (tctx, item, _) = resolve_item_id(ctx, r.attr("Id").unwrap_or_default(), r.attr("ChangeKey"), need::EDIT).await?;
-    let answer = Answer { comment: n.t("Body").map(|b| b.trimmed().to_owned()).filter(|b| !b.is_empty()), proposed: ps.zip(pe), ..Answer::new(status) };
+    let comment_html = n.t("Body").is_some_and(|b| b.attr("BodyType") == Some("HTML"));
+    let answer = Answer { comment: n.t("Body").map(|b| b.trimmed().to_owned()).filter(|b| !b.is_empty()), comment_html, proposed: ps.zip(pe), ..Answer::new(status) };
     let h = host(ctx).await?;
     let done = ex_assist::respond::respond(&h, ctx.caller.id, tctx.aid(), &item, &answer, disposition).await.map_err(assist_error)?;
     Ok(match done.draft {

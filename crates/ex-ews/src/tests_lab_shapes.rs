@@ -43,6 +43,16 @@ async fn user_configuration_not_found_names_the_object() {
     assert!(text.contains("The configuration object was not found. Name = ZZNope."), "{text}");
 }
 
+/// The client updates a configuration it has not made yet at every start; the answer is the lab's.
+#[tokio::test]
+async fn updating_a_missing_user_configuration_names_the_object() {
+    let e = env().await;
+    let req = r#"<m:UpdateUserConfiguration><m:UserConfiguration><t:UserConfigurationName Name="ZZNope"><t:DistinguishedFolderId Id="inbox"/></t:UserConfigurationName><t:XmlData>PHg+PC94Pg==</t:XmlData></m:UserConfiguration></m:UpdateUserConfiguration>"#;
+    let text = call(&e, req).await.1;
+    assert!(text.contains("<m:ResponseCode>ErrorItemNotFound</m:ResponseCode>"), "{text}");
+    assert!(text.contains("The specified object was not found in the store., The configuration object was not found. Name = ZZNope."), "{text}");
+}
+
 fn get_folder(folder: &str, all: bool) -> String {
     let (shape, extra) = if all { ("AllProperties", "") } else { ("IdOnly", r#"<t:AdditionalProperties><t:FieldURI FieldURI="folder:PermissionSet"/></t:AdditionalProperties>"#) };
     format!(r#"<m:GetFolder><m:FolderShape><t:BaseShape>{shape}</t:BaseShape>{extra}</m:FolderShape><m:FolderIds><t:DistinguishedFolderId Id="{folder}"/></m:FolderIds></m:GetFolder>"#)

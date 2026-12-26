@@ -134,12 +134,21 @@ pub struct EmsmdbSession {
     pub(crate) session_id: u16,
     /// Spooler rights, spooler locks and per-user transfers of the logons.
     pub(crate) misc: crate::rop_logon_misc::LogonMisc,
+    /// The mailbox each private logon recorded a `LastLogonTime` for; the logoff time is written when it ends.
+    activity: HashMap<u8, (ex_store::Store, i64)>,
 }
 
 impl Drop for EmsmdbSession {
     fn drop(&mut self) {
         // An abandoned `MapiLogon` releases its spooler locks.
         self.misc.drop_all();
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            for (_, (store, account)) in std::mem::take(&mut self.activity) {
+                rt.spawn(async move {
+                    let _ = store.record_logoff(account).await;
+                });
+            }
+        }
     }
 }
 
@@ -291,6 +300,7 @@ impl EmsmdbSession {
             logged_on: false,
             session_id: next_session_id(),
             misc: Default::default(),
+            activity: HashMap::new(),
         }
     }
 
@@ -601,6 +611,9 @@ impl EmsmdbSession {
             self.commit_stream_handle(h);
         }
         if let Some(Obj::Logon { logon_id }) = self.objects.remove(&h) {
+            if let Some((store, account)) = self.activity.remove(&logon_id) {
+                let _ = store.record_logoff(account).await;
+            }
             // A released (abandoned) `MapiLogon` loses its spooler rights and releases its spooler locks.
             self.misc.drop_logon(u16::from(logon_id));
             // Releasing the logon object ends the logon (the primary one stays as the fallback state).
@@ -725,6 +738,10 @@ impl EmsmdbSession {
         }
         if private && let Err(e) = new_env.store().send_quota_report(new_env.account()).await {
             tracing::warn!(error = %e, "quota report at logon failed");
+        }
+        if private {
+            let _ = new_env.store().record_logon(new_env.account()).await;
+            self.activity.insert(logon_id, (new_env.store().clone(), new_env.account()));
         }
         self.logged_on = true;
         w.u8(id::LOGON).u8(out_idx).u32(ec::SUCCESS).u8(logon_flags & LOGON_PRIVATE);
@@ -1030,10 +1047,11 @@ pub fn write_logon_time(w: &mut Writer, t: chrono::DateTime<chrono::Utc>) {
 /// Size, count and quota properties of the private store object, from what the store counts. The `Mailbox`
 /// properties `MessageSize`, `DeletedMessageSize`, `DeletedNormalMessageSize`, `DeletedMessageCount` and the quota values in
 /// KB (`ProhibitReceiveQuota`, `ProhibitSendQuota`, `StorageQuotaLimit` = the warning quota; an unlimited quota is not set),
-/// `StorageLimitInformation` (`Microsoft.Exchange.Data.Mapi.StorageLimitStatus`; lab: not set while below the limits).
+/// `StorageLimitInformation` (0x66A4) is not here: the store never sets it (nothing in `Microsoft.Exchange.Server.Storage.*`
+/// references it besides its definition; the lab prints `StorageLimitStatus` empty above and below the limits), so it is not found.
 pub async fn store_usage_property(env: &Env, tag: PropTag) -> Option<PropValue> {
     let id = tag.id();
-    if !matches!(id, 0x0E08 | 0x6640 | 0x669B | 0x669C | 0x3FF5 | 0x666A | 0x666E | 0x66A4 | 0x3430 | 0x3431) {
+    if !matches!(id, 0x0E08 | 0x6640 | 0x669B | 0x669C | 0x3FF5 | 0x666A | 0x666E | 0x3430 | 0x3431) {
         return None;
     }
     let store = env.store();
@@ -1058,15 +1076,6 @@ pub async fn store_usage_property(env: &Env, tag: PropTag) -> Option<PropValue> 
         0x3FF5 => kb(store.effective_quotas(env.account()).await.ok()?.issue_warning),
         0x666A => kb(store.effective_quotas(env.account()).await.ok()?.prohibit_send_receive),
         0x666E => kb(store.effective_quotas(env.account()).await.ok()?.prohibit_send),
-        0x66A4 => match store.storage_limit_status(env.account()).await.ok()? {
-            ex_store::StorageLimitStatus::BelowLimit => None,
-            s => Some(PropValue::I32(match s {
-                ex_store::StorageLimitStatus::IssueWarning => 2,
-                ex_store::StorageLimitStatus::ProhibitSend => 4,
-                ex_store::StorageLimitStatus::NoChecking => 8,
-                _ => 0x10,
-            })),
-        },
         _ => None,
     }
 }

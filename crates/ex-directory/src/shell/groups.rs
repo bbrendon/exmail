@@ -15,7 +15,7 @@ const NAME_TYPE: &[&str] = &["Name", "RecipientType"];
 fn names(ctx: &Ctx<'_>, snap: &Snapshot, ts: impl IntoIterator<Item = Trustee>) -> Cell {
     Cell::multi(
         ts.into_iter()
-            .filter_map(target_of)
+            .filter_map(owner_target_of)
             .map(|t| lookup::identity_of(ctx, snap, t)),
     )
 }
@@ -56,7 +56,7 @@ pub(crate) fn group_obj(ctx: &Ctx<'_>, snap: &Snapshot, id: i64) -> Option<Obj> 
         )
         .with(
             "ManagedBy",
-            names(ctx, snap, snap.group_owners(id).iter().copied()),
+            Cell::multi(snap.group_owners(id).iter().copied().filter_map(owner_target_of).map(|t| lookup::identity_of(ctx, snap, t))),
         )
         .with("MemberJoinRestriction", Cell::text(&g.member_join))
         .with("MemberDepartRestriction", Cell::text(&g.member_depart))
@@ -107,6 +107,10 @@ pub(crate) fn member_target(m: Member) -> Option<Target> {
     })
 }
 
+pub(crate) fn member_of_target(t: Target) -> Option<Member> {
+    member_of(t)
+}
+
 fn member_of(t: Target) -> Option<Member> {
     match t {
         Target::Account(i) => Some(Member::Account(i)),
@@ -141,6 +145,7 @@ fn check_restrictions(security: bool, join: &str, depart: &str) -> Result<(), Er
 }
 
 pub(crate) async fn new_group(ctx: &mut Ctx<'_>, b: Bound) -> Result<Out, Error> {
+    super::ou::check(ctx, &b)?;
     let snap = ctx.snapshot().await?;
     let name = b.str("Name").unwrap_or_default().to_owned();
     let security = b.str("Type") == Some("Security");
@@ -170,10 +175,11 @@ pub(crate) async fn new_group(ctx: &mut Ctx<'_>, b: Bound) -> Result<Out, Error>
         ctx,
         &snap,
         &b.list("ManagedBy"),
-        Scope::Principal,
+        Scope::Recipient,
         Miss::Recipient,
         Many::Recipients,
     )?;
+    check_owner_types(ctx, &snap, &name, &owners)?;
     let members = lookup::find_each(
         ctx,
         &snap,
@@ -209,10 +215,14 @@ pub(crate) async fn new_group(ctx: &mut Ctx<'_>, b: Bound) -> Result<Out, Error>
     let t = Target::Group(g.id);
     set_attr(ctx, t, attrs::NAME, Some(&name)).await?;
     set_attr(ctx, t, attrs::ALIAS, Some(&alias)).await?;
+    // A group without an explicit primary address follows the default address policy.
+    if b.str("PrimarySmtpAddress").is_none() {
+        set_attr(ctx, t, crate::objprops::POLICIES_INCLUDED, Some("{26491cfc-9e50-4857-861b-0cb8df22b5d7}")).await?;
+    }
     if let Some(n) = b.str("Notes") {
         set_attr(ctx, t, attrs::NOTES, Some(n)).await?;
     }
-    let owner_trustees = trustees_of(&owners);
+    let owner_trustees = owner_trustees_of(&owners);
     ctx.store
         .set_group_list(g.id, GroupList::Owner, &owner_trustees)
         .await?;
@@ -236,54 +246,23 @@ pub(crate) async fn new_group(ctx: &mut Ctx<'_>, b: Bound) -> Result<Out, Error>
         }
     }
     let snap = ctx.snapshot().await?;
+    if let Err(e) = super::moderation::apply(ctx, &snap, t, &b).await {
+        let _ = ctx.store.delete_group(g.id).await;
+        return Err(e);
+    }
+    let snap = ctx.snapshot().await?;
     Ok(Out::table(
-        group_obj(ctx, &snap, g.id).into_iter().collect(),
+        group_obj(ctx, &snap, g.id).map(|o| super::mailtip::with_cells(&snap, Target::Group(g.id), o)).into_iter().collect(),
         GROUP_VIEW,
     ))
 }
 
-/// Splits a `...SendersOrMembers` / `...From` / `...FromDLMembers` change into the new trustee list.
-fn sender_list(
-    ctx: &Ctx<'_>,
-    snap: &Snapshot,
-    current: Vec<Trustee>,
-    b: &Bound,
-    base: &str,
-) -> Result<Option<Vec<Trustee>>, Error> {
-    let from = format!("{base}From");
-    let dl = format!("{base}FromDLMembers");
-    let both = format!("{base}FromSendersOrMembers");
-    if !(b.has(&from) || b.has(&dl) || b.has(&both)) {
-        return Ok(None);
-    }
-    let mut list = current;
-    for (param, scope, keep) in [
-        (&from, Scope::Mailbox, true),
-        (&dl, Scope::Group, false),
-        (&both, Scope::Sender, true),
-    ] {
-        let Some(m) = b.multi(param) else { continue };
-        let is_kind = |t: &Trustee| {
-            if param == &both {
-                true
-            } else {
-                matches!(t, Trustee::Group(_)) != keep
-            }
-        };
-        let cur: Vec<Target> = list
-            .iter()
-            .filter(|t| is_kind(t))
-            .filter_map(|t| target_of(*t))
-            .collect();
-        let wanted = apply_targets(snap, ctx, cur, m, scope)?;
-        let mut next: Vec<Trustee> = list.iter().copied().filter(|t| !is_kind(t)).collect();
-        next.extend(trustees_of(&wanted));
-        list = next;
-    }
-    Ok(Some(list))
-}
-
 pub(crate) async fn set_group(ctx: &mut Ctx<'_>, b: Bound) -> Result<Out, Error> {
+    if let Some(m) = b.multi("ManagedBy")
+        && m.replace.as_ref().is_some_and(Vec::is_empty)
+    {
+        return Err(Error::new("The ManagedBy property can't be empty. A group must have at least one owner."));
+    }
     let snap = ctx.snapshot().await?;
     let id = one_group(ctx, &snap, b.str("Identity").unwrap_or_default())?;
     set_group_common(ctx, &snap, id, &b).await?;
@@ -297,11 +276,17 @@ pub(crate) async fn set_group_common(
     id: i64,
     b: &Bound,
 ) -> Result<(), Error> {
+    super::restrictions::check_conflicts(b)?;
+    // The delivery restriction lists, resolved and type-checked before anything is written.
+    let stored = |l: &[Trustee]| l.iter().copied().filter_map(owner_target_of).collect::<Vec<_>>();
+    let accept_list = super::restrictions::list(ctx, snap, stored(snap.group_senders(id)), b, super::restrictions::ACCEPT)?;
+    let reject_list = super::restrictions::list(ctx, snap, stored(snap.group_rejects(id)), b, super::restrictions::REJECT)?;
     let g = snap
         .group(id)
         .ok_or_else(|| Error::new("group vanished"))?
         .clone();
     let t = Target::Group(id);
+    super::mailtip::apply(ctx, snap, t, b).await?;
     let mut up = GroupUpdate::default();
     if let Some(name) = b.str("Name") {
         if lookup::name_taken(snap, name, Some(t)) {
@@ -343,6 +328,7 @@ pub(crate) async fn set_group_common(
         up.room_list = Some(b.switch("RoomList"));
     }
     ctx.store.update_group(id, up).await?;
+    super::moderation::apply(ctx, snap, t, b).await?;
     if let Some(alias) = b.str("Alias") {
         set_attr(ctx, t, attrs::ALIAS, Some(alias)).await?;
     }
@@ -376,6 +362,7 @@ pub(crate) async fn set_group_common(
             .or(addrs.first())
             .map(|(_, a)| a.clone());
         for existing in snap.group_aliases(id) {
+            // An address another administrator added after this command read the list is not in `snap`, so it stays.
             if !addrs.iter().any(|(_, a)| a.eq_ignore_ascii_case(existing)) {
                 ctx.store.remove_group_alias(id, existing).await?;
             }
@@ -437,34 +424,28 @@ pub(crate) async fn set_group_common(
         let cur: Vec<Target> = snap
             .group_owners(id)
             .iter()
-            .filter_map(|t| target_of(*t))
+            .filter_map(|t| owner_target_of(*t))
             .collect();
-        let wanted = apply_targets(snap, ctx, cur, m, Scope::Principal)?;
-        ctx.store
-            .set_group_list(id, GroupList::Owner, &trustees_of(&wanted))
-            .await?;
+        let wanted = apply_targets(snap, ctx, cur, m, Scope::Recipient)?;
+        let group_name = snap.facts(Target::Group(id)).map(|f| f.name).unwrap_or_default();
+        check_owner_types(ctx, snap, &group_name, &wanted)?;
+        if super::common::is_replaced(b, "ManagedBy") {
+            ctx.store.set_group_list(id, GroupList::Owner, &owner_trustees_of(&wanted)).await?;
+        } else {
+            let read: Vec<Target> = snap.group_owners(id).iter().filter_map(|t| owner_target_of(*t)).collect();
+            ctx.store.change_group_list(id, GroupList::Owner, &owner_trustees_of(&read), &owner_trustees_of(&wanted)).await?;
+        }
     }
-    if let Some(list) = sender_list(
-        ctx,
-        snap,
-        snap.group_senders(id).to_vec(),
-        b,
-        "AcceptMessagesOnly",
-    )? {
-        ctx.store
-            .set_group_list(id, GroupList::Accept, &list)
-            .await?;
-    }
-    if let Some(list) = sender_list(
-        ctx,
-        snap,
-        snap.group_rejects(id).to_vec(),
-        b,
-        "RejectMessages",
-    )? {
-        ctx.store
-            .set_group_list(id, GroupList::Reject, &list)
-            .await?;
+    for (kind, list, read, params) in [
+        (GroupList::Accept, accept_list, snap.group_senders(id), super::restrictions::ACCEPT),
+        (GroupList::Reject, reject_list, snap.group_rejects(id), super::restrictions::REJECT),
+    ] {
+        let Some(list) = list else { continue };
+        if params.iter().any(|p| super::common::is_replaced(b, p)) {
+            ctx.store.set_group_list(id, kind, &owner_trustees_of(&list)).await?;
+        } else {
+            ctx.store.change_group_list(id, kind, &owner_trustees_of(&stored(read)), &owner_trustees_of(&list)).await?;
+        }
     }
     if let Some(m) = b.multi("GrantSendOnBehalfTo") {
         let cur: Vec<Target> = snap
@@ -499,6 +480,7 @@ pub(crate) async fn get_group(ctx: &mut Ctx<'_>, b: Bound) -> Result<Out, Error>
     } else {
         select(ctx, &snap, &b, Scope::Group, "Filter")?
     };
+    super::mailbox::filter_found(&snap, &b, Scope::Group, &mut ts)?;
     let details = b.list("RecipientTypeDetails");
     if !details.is_empty() {
         ts.retain(|t| {
@@ -506,6 +488,7 @@ pub(crate) async fn get_group(ctx: &mut Ctx<'_>, b: Bound) -> Result<Out, Error>
                 .is_some_and(|f| details.iter().any(|d| d == f.details))
         });
     }
+    super::mailbox::identity_hit(ctx, &b, &ts)?;
     if let Some(m) = b.str("ManagedBy") {
         let owner = lookup::find_one(
             ctx,
@@ -523,7 +506,7 @@ pub(crate) async fn get_group(ctx: &mut Ctx<'_>, b: Bound) -> Result<Out, Error>
         ts.iter()
             .filter_map(|t| {
                 if let Target::Group(id) = t {
-                    group_obj(ctx, &snap, *id)
+                    group_obj(ctx, &snap, *id).map(|o| super::mailtip::with_cells(&snap, *t, o))
                 } else {
                     None
                 }
@@ -557,8 +540,10 @@ pub(crate) async fn add_member(ctx: &mut Ctx<'_>, b: Bound) -> Result<Out, Error
     };
     if snap.direct_members(id).contains(&member) {
         let g = snap.group(id).map(|g| g.name.clone()).unwrap_or_default();
+        // The recipient is named by its name, whatever identity was given (lab: a GUID names "ZZ8CMu").
+        let who = snap.facts(m).map_or_else(|| ident.to_owned(), |f| f.name);
         return Err(Error::new(format!(
-            "The recipient \"{ident}\" is already a member of the group \"{}\".",
+            "The recipient \"{who}\" is already a member of the group \"{}\".",
             ctx.env.identity(&g)
         )));
     }
@@ -586,9 +571,10 @@ pub(crate) async fn remove_member(ctx: &mut Ctx<'_>, b: Bound) -> Result<Out, Er
             ctx.store.remove_group_member(id, member).await?;
             Ok(Out::none())
         }
-        _ => Err(Error::new(format!(
-            "The recipient \"{ident}\" isn't a member of the group \"{gident}\"."
-        ))),
+        _ => {
+            let who = snap.facts(m).map_or_else(|| ident.to_owned(), |f| f.name);
+            Err(Error::new(format!("The recipient \"{who}\" isn't a member of the group \"{gident}\".")))
+        }
     }
 }
 
@@ -610,4 +596,25 @@ pub(crate) async fn get_members(ctx: &mut Ctx<'_>, b: Bound) -> Result<Out, Erro
             .collect(),
         NAME_TYPE,
     ))
+}
+
+/// `RecipientConstants.DistributionGroup_OwnerRecipientTypeDetails`, in the order of the array.
+const OWNER_TYPES: [&str; 13] = [
+    "UserMailbox", "LegacyMailbox", "SharedMailbox", "TeamMailbox", "MailUser", "LinkedMailbox", "RemoteUserMailbox", "RemoteSharedMailbox",
+    "RemoteTeamMailbox", "MailContact", "User", "UniversalSecurityGroup", "MailUniversalSecurityGroup",
+];
+
+fn check_owner_types(ctx: &Ctx<'_>, snap: &Snapshot, group: &str, owners: &[Target]) -> Result<(), Error> {
+    for t in owners {
+        let Some(f) = snap.facts(*t) else { continue };
+        if !OWNER_TYPES.contains(&f.details) {
+            return Err(Error::new(format!(
+                "The group \"{}\" can't be managed by recipient \"{}\". The owner of the group should have the following recipient type details: {}",
+                ctx.env.identity(group),
+                ctx.env.identity(&f.name),
+                OWNER_TYPES.join(",")
+            )));
+        }
+    }
+    Ok(())
 }

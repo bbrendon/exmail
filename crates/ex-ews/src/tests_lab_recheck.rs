@@ -74,3 +74,34 @@ async fn enhanced_location_store_entry_id_and_conversation_id_follow_the_lab() {
     // The location came from the enhanced location's display name.
     assert_eq!(text_of(first(&d, "CalendarItem"), "Location"), "Room Q", "{text}");
 }
+
+/// Lab (tests/live/internet_headers_probe.py): `InternetMessageHeaders` has no address headers, and encoded words are decoded. The
+/// quoted, encoded `From` is a bank's.
+#[tokio::test]
+async fn internet_message_headers_leave_out_addresses_and_decode_text() {
+    let e = world().await;
+    let who = "alice@example.test";
+    let a = e.state.store.account_by_address(who).await.unwrap().unwrap();
+    let inbox = e.state.store.folder_by_role(a.id, ex_store::FolderRole::Inbox).await.unwrap();
+    let q = "\"=?utf-8?B?Q2l0aUJ1c2luZXNzIFRoYW5rWW91wq4=?= =?utf-8?B?IENhcmQ=?=\"\r\n <c@remote.test>";
+    let raw = format!(
+        "Received: one\r\nFrom: {q}\r\nTo: {q}\r\nCC: {q}\r\nSender: {q}\r\nReply-To: {q}\r\nReturn-Receipt-To: {q}\r\nApproved: =?utf-8?Q?caf=C3=A9?=\r\nSubject: =?utf-8?Q?caf=C3=A9?=\r\nReceived: two\r\nX-Text: =?utf-8?Q?caf=C3=A9?= \"=?utf-8?Q?caf=C3=A9?=\"\r\nX-Empty:\r\nThread-Topic: =?utf-8?Q?caf=C3=A9?=\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nx\r\n"
+    );
+    e.state.store.append_message(a.id, inbox.id, raw.as_bytes(), ex_store::Flags(0), &[], None).await.unwrap();
+    let item = listing(&e, who, "inbox").await;
+    let get = |uris: &str| format!(r#"<m:GetItem><m:ItemShape><t:BaseShape>IdOnly</t:BaseShape><t:AdditionalProperties>{uris}</t:AdditionalProperties></m:ItemShape><m:ItemIds><t:ItemId Id="{}"/></m:ItemIds></m:GetItem>"#, item[0].0);
+    let shown = |d: &crate::xml::Node| all(d, "InternetMessageHeader").iter().map(|h| (h.attr("HeaderName").unwrap_or_default().to_owned(), h.trimmed().to_owned())).collect::<Vec<_>>();
+    let want = |l: &[(&str, &str)]| l.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect::<Vec<_>>();
+    let (_, text, d) = call_as(&e, who, &get(r#"<t:FieldURI FieldURI="item:InternetMessageHeaders"/>"#)).await;
+    assert_eq!(
+        shown(&d),
+        want(&[
+            ("Received", "one"), ("Received", "two"), ("Approved", "=?utf-8?Q?caf=C3=A9?="), ("Subject", "café"), ("X-Text", "café \"café\""),
+            ("Thread-Topic", "café"), ("MIME-Version", "1.0"), ("Content-Type", "text/plain"),
+        ]),
+        "{text}"
+    );
+    let one = |n: &str| format!(r#"<t:IndexedFieldURI FieldURI="item:InternetMessageHeader" FieldIndex="{n}"/>"#);
+    let (_, text, d) = call_as(&e, who, &get(&(one("From") + &one("X-Text")))).await;
+    assert_eq!(shown(&d), want(&[("X-Text", "café \"café\"")]), "{text}");
+}

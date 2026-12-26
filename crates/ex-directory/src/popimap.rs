@@ -6,6 +6,7 @@
 //! Storage: the server object is one JSON document in the directory settings (`dir_meta`), only the fields that differ
 //! from the defaults; the mailbox switches are the account setting `casmailbox.popimap` (`account_config`).
 
+use ex_store::{Loaded, Shape};
 use ex_store::Store;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -152,25 +153,29 @@ impl ServerSettings {
         serde_json::from_value(v).unwrap_or_else(|_| Self::defaults(p))
     }
 
-    /// Stores the settings (only what differs from the defaults).
-    pub async fn save(&self, store: &Store, p: Protocol) -> Result<(), ex_store::Error> {
-        let (Value::Object(now), Value::Object(base)) = (
-            serde_json::to_value(self).unwrap_or_default(),
-            serde_json::to_value(Self::defaults(p)).unwrap_or_default(),
-        ) else {
-            return Ok(());
-        };
-        let diff: Map<String, Value> = now
-            .into_iter()
-            .filter(|(k, v)| base.get(k) != Some(v))
-            .collect();
-        if diff.is_empty() {
-            store.set_dir_meta(p.key(), None).await
-        } else {
-            store
-                .set_dir_meta(p.key(), Some(&Value::Object(diff).to_string()))
-                .await
-        }
+    /// The settings, to be changed and given to [`ServerSettings::save`].
+    pub async fn edit(store: &Store, p: Protocol) -> Loaded<ServerSettings> {
+        Loaded::new(Self::load(store, p).await, &Self::defaults(p))
+    }
+
+    /// Stores the changes (of the settings only what differs from the defaults is kept).
+    pub async fn save(settings: &Loaded<ServerSettings>, store: &Store, p: Protocol) -> Result<(), ex_store::Error> {
+        let Value::Object(base) = serde_json::to_value(Self::defaults(p)).unwrap_or_default() else { return Ok(()) };
+        store
+            .update_dir_meta(p.key(), |current| {
+                let stored = current.and_then(|t| serde_json::from_str::<Value>(&t).ok());
+                let mut now = base.clone();
+                for (k, v) in stored.as_ref().and_then(Value::as_object).into_iter().flatten() {
+                    if now.contains_key(k) {
+                        now.insert(k.clone(), v.clone());
+                    }
+                }
+                let now = serde_json::from_value(Value::Object(now)).unwrap_or_else(|_| Self::defaults(p));
+                let Value::Object(merged) = serde_json::to_value(settings.merged_with(now, Shape::Record(&[]))?)? else { return Ok(None) };
+                let diff: Map<String, Value> = merged.into_iter().filter(|(k, v)| base.get(k) != Some(v)).collect();
+                Ok(Some((!diff.is_empty()).then(|| Value::Object(diff).to_string())))
+            })
+            .await
     }
 }
 
@@ -220,13 +225,18 @@ impl UserSettings {
             .unwrap_or_default())
     }
 
+    /// The switches of both services, to be changed and given to [`UserSettings::save_both`].
+    pub async fn edit_both(store: &Store, account_id: i64) -> Result<Loaded<Both>, ex_store::Error> {
+        Ok(Loaded::read(Self::load_both(store, account_id).await?))
+    }
+
     pub async fn save_both(
         store: &Store,
         account_id: i64,
-        both: &Both,
+        both: &Loaded<Both>,
     ) -> Result<(), ex_store::Error> {
-        let v = serde_json::to_value(both).unwrap_or_default();
-        store.set_config(account_id, USER_KEY, Some(&v)).await
+        const EACH: Shape = Shape::Record(&[]);
+        store.save_config(account_id, USER_KEY, both, Shape::Record(&[("pop", EACH), ("imap", EACH)]), None).await
     }
 }
 

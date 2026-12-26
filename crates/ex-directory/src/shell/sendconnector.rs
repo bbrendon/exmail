@@ -213,7 +213,17 @@ fn check(c: &mut SendConnector, m: &Modified) -> Result<(), Error> {
     Ok(())
 }
 
-fn object(c: &SendConnector) -> Obj {
+/// `ADObjectId.ObjectGuid` of a connector (stable from its name; the control panel identifies a connector by it).
+pub(crate) fn guid(name: &str) -> String {
+    crate::rbac_model::name_guid("SendConnector", name)
+}
+
+/// `SendConnectorIdParameter`: the connector's name or its object GUID.
+fn is_named(c: &SendConnector, ident: &str) -> bool {
+    c.name.eq_ignore_ascii_case(ident) || guid(&c.name).eq_ignore_ascii_case(ident)
+}
+
+fn object(ctx: &Ctx<'_>, c: &SendConnector) -> Obj {
     let cred = if c.user.is_some() {
         Cell::text("System.Management.Automation.PSCredential")
     } else {
@@ -221,12 +231,15 @@ fn object(c: &SendConnector) -> Obj {
     };
     Obj::new()
         .with("Identity", Cell::text(&c.name))
+        .with("Guid", Cell::text(guid(&c.name)))
+        .with("WhenChanged", super::remotedomain::time(c.changed, false))
         .with("Name", Cell::text(&c.name))
         .with(
             "AddressSpaces",
             Cell::multi(c.address_spaces.iter().map(AddressSpace::display)),
         )
         .with("DNSRoutingEnabled", Cell::Bool(c.dns_routing_enabled))
+        .with("SourceTransportServers", Cell::multi([crate::transport::receive::machine_name(&ctx.env.hostname)]))
         .with("SmartHosts", Cell::multi(c.smart_hosts.iter().cloned()))
         .with(
             "SmartHostAuthMechanism",
@@ -303,7 +316,7 @@ pub(crate) async fn new_send_connector(ctx: &mut Ctx<'_>, b: Bound) -> Result<Ou
         b.str("Usage").unwrap_or("")
     };
     let name = b.str("Name").unwrap_or_default().to_owned();
-    let mut all = connector::load(ctx.store).await?;
+    let mut all = connector::edit(ctx.store).await?;
     if all.iter().any(|c| c.name.eq_ignore_ascii_case(&name)) {
         return Err(Error::new(format!(
             "Active Directory operation failed on {}. The object '{}' already exists.",
@@ -327,18 +340,24 @@ pub(crate) async fn new_send_connector(ctx: &mut Ctx<'_>, b: Bound) -> Result<Ou
         }
     }
     check(&mut c, &m)?;
+    c.changed = chrono::Utc::now().timestamp();
     all.push(c.clone());
-    connector::save(ctx.store, &all).await?;
-    Ok(Out::table(vec![object(&c)], VIEW))
+    connector::save_changes(ctx.store, &all).await?;
+    Ok(Out::table(vec![object(ctx, &c)], VIEW))
 }
 
 pub(crate) async fn get_send_connector(ctx: &mut Ctx<'_>, b: Bound) -> Result<Out, Error> {
-    let all = connector::load(ctx.store).await?;
+    let mut all = connector::load(ctx.store).await?;
+    // a connector stored before `changed` was stamped
+    let installed = ctx.store.server_installed().await?;
+    for c in all.iter_mut().filter(|c| c.changed == 0) {
+        c.changed = installed;
+    }
     let mut out: Vec<&SendConnector> = match b.str("Identity") {
         Some(i) => {
             let found: Vec<&SendConnector> = all
                 .iter()
-                .filter(|c| c.name.eq_ignore_ascii_case(i))
+                .filter(|c| is_named(c, i))
                 .collect();
             if found.is_empty() {
                 return Err(not_found(ctx, i));
@@ -348,13 +367,13 @@ pub(crate) async fn get_send_connector(ctx: &mut Ctx<'_>, b: Bound) -> Result<Ou
         None => all.iter().collect(),
     };
     out.sort_by_key(|c| c.name.to_ascii_lowercase());
-    Ok(Out::table(out.into_iter().map(object).collect(), VIEW))
+    Ok(Out::table(out.into_iter().map(|c| object(ctx, c)).collect(), VIEW))
 }
 
 pub(crate) async fn set_send_connector(ctx: &mut Ctx<'_>, b: Bound) -> Result<Out, Error> {
     let ident = b.str("Identity").unwrap_or_default().to_owned();
-    let mut all = connector::load(ctx.store).await?;
-    let Some(pos) = all.iter().position(|c| c.name.eq_ignore_ascii_case(&ident)) else {
+    let mut all = connector::edit(ctx.store).await?;
+    let Some(pos) = all.iter().position(|c| is_named(c, &ident)) else {
         return Err(not_found(ctx, &ident));
     };
     let mut c = all[pos].clone();
@@ -362,18 +381,20 @@ pub(crate) async fn set_send_connector(ctx: &mut Ctx<'_>, b: Bound) -> Result<Ou
     c.dns_routing_enabled = c.smart_hosts.is_empty();
     let m = apply(&mut c, &b)?;
     check(&mut c, &m)?;
+    c.changed = chrono::Utc::now().timestamp();
     all[pos] = c;
-    connector::save(ctx.store, &all).await?;
+    super::common::mark_replaced(&b, &mut all, &[("AddressSpaces", format!("/{pos}/address_spaces")), ("SmartHosts", format!("/{pos}/smart_hosts"))]);
+    connector::save_changes(ctx.store, &all).await?;
     Ok(Out::none())
 }
 
 pub(crate) async fn remove_send_connector(ctx: &mut Ctx<'_>, b: Bound) -> Result<Out, Error> {
     let ident = b.str("Identity").unwrap_or_default().to_owned();
-    let mut all = connector::load(ctx.store).await?;
-    let Some(pos) = all.iter().position(|c| c.name.eq_ignore_ascii_case(&ident)) else {
+    let mut all = connector::edit(ctx.store).await?;
+    let Some(pos) = all.iter().position(|c| is_named(c, &ident)) else {
         return Err(not_found(ctx, &ident));
     };
     all.remove(pos);
-    connector::save(ctx.store, &all).await?;
+    connector::save_changes(ctx.store, &all).await?;
     Ok(Out::none())
 }

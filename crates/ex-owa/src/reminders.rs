@@ -50,7 +50,7 @@ fn folder_parent(id: &ex_ews::EwsIds, folder: i64) -> Value {
 }
 
 async fn items(state: &AppState, acct: &Account, parent: Value, view: Option<(DateTime<Utc>, DateTime<Utc>)>) -> Vec<Value> {
-    let props = ["Subject", "Location", "UID", "Start", "End", "ReminderIsSet", "ReminderDueBy", "TaskIsComplete", "TaskStartDate", "TaskDueDate"];
+    let props = ["Subject", "Location", "UID", "Start", "End", "ReminderIsSet", "ReminderDueBy", "ReminderMinutesBeforeStart", "TaskIsComplete", "TaskStartDate", "TaskDueDate"];
     let mut body = json!({
         "ItemShape": {"BaseShape": "IdOnly", "AdditionalProperties": props.iter().map(|p| json!({"__type": "PropertyUri:#Exchange", "FieldURI": p})).collect::<Vec<_>>()},
         "Traversal": "Shallow", "ParentFolderIds": [parent]});
@@ -125,7 +125,10 @@ pub async fn get_reminders(state: &AppState, acct: &Account, body: &Value) -> Va
             if it["ReminderIsSet"] != true {
                 continue;
             }
-            let (Some(due), Some(start), Some(stop)) = (time(&it["ReminderDueBy"]), time(&it["Start"]), time(&it["End"])) else { continue };
+            let (Some(start), Some(stop)) = (time(&it["Start"]), time(&it["End"])) else { continue };
+            let Some((store_id, _)) = it["ItemId"]["Id"].as_str().and_then(|s| ids.item_and_occurrence(s)) else { continue };
+            let Ok(stored) = state.store.item(acct.id, store_id).await else { continue };
+            let due = ex_ews::reminder_signal_time(&stored.props, start, it["ReminderMinutesBeforeStart"].as_str().and_then(|m| m.parse().ok()).or_else(|| it["ReminderMinutesBeforeStart"].as_i64()).unwrap_or(0));
             if due > end || stop < from {
                 continue;
             }

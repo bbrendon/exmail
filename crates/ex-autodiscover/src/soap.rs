@@ -10,7 +10,7 @@ use axum::{
 };
 use ex_core::ids;
 use ex_http::AppState;
-use ex_store::Account;
+use ex_store::{Account, VdirSide::{External, Internal}};
 use std::fmt::Write as _;
 
 const NS_SOAP: &str = "http://schemas.xmlsoap.org/soap/envelope/";
@@ -161,7 +161,7 @@ async fn dispatch(state: &AppState, headers: &HeaderMap, op: &Element, version: 
             if let Err(r) = state.authenticate(headers).await {
                 return r;
             }
-            let urls = Urls::new(state);
+            let urls = Urls::new(state).await;
             if op.name == "GetUserSettingsRequestMessage" {
                 envelope("GetUserSettingsResponse", &get_user_settings(state, headers, &urls, op, version.is_some()).await)
             } else {
@@ -268,6 +268,15 @@ async fn get_user_settings(state: &AppState, headers: &HeaderMap, urls: &Urls, o
             out.push_str("</UserResponse>");
             continue;
         };
+        // A failed read fails the user.
+        let access = match ex_directory::casmailbox::load(&state.store, acct.id).await {
+            Ok(s) => s.mapi,
+            Err(e) => {
+                tracing::error!(error = %e, "protocol switches");
+                out.push_str("<ErrorCode>InternalServerError</ErrorCode><ErrorMessage/><RedirectTarget i:nil=\"true\"/><UserSettingErrors/><UserSettings/></UserResponse>");
+                continue;
+            }
+        };
         out.push_str("<ErrorCode>NoError</ErrorCode><ErrorMessage>No error.</ErrorMessage><RedirectTarget i:nil=\"true\"/>");
         if invalid.is_empty() {
             out.push_str("<UserSettingErrors/>");
@@ -285,10 +294,12 @@ async fn get_user_settings(state: &AppState, headers: &HeaderMap, urls: &Urls, o
         let ctx = Ctx {
             mapi_http: state.store.org_mapi_http_enabled().await.unwrap_or(true),
             delegates: crate::dir::delegates(state, acct.id).await,
+            archive: crate::dir::archive(state, &acct).await,
             public_folder_smtp: crate::dir::public_folder_smtp(state).await,
-            oab_url: state.store.oab_guid().await.ok().map(|g| urls.oab(g)),
+            oab_guid: state.store.oab_guid().await.ok().map(|g| g.to_string()),
             owa: crate::owa::enabled(state).then(|| crate::owa::Caller::from_headers(headers)),
             auth: crate::auth::Capabilities::from_headers(headers),
+            access,
         };
         let mut found: Vec<(usize, String)> = valid
             .iter()
@@ -331,20 +342,35 @@ fn connections_setting(name: &str, conns: &[(String, u16, &str)]) -> String {
 /// omits it from `UserSettings`).
 /// What the directory contributes to a user's settings.
 struct Ctx {
+    /// The mailbox has client access (`MAPIEnabled`).
+    access: bool,
     /// The organization's `MapiHttpEnabled`.
     mapi_http: bool,
     delegates: Vec<crate::dir::Delegate>,
+    archive: Option<crate::dir::ArchiveAlt>,
     public_folder_smtp: Option<String>,
-    /// `https://<host>/OAB/<guid>/` of the default offline address book.
-    oab_url: Option<String>,
+    /// The default offline address book.
+    oab_guid: Option<String>,
     /// OWA is served (`[owa] client_dir`): the caller's capabilities decide which option links exist.
     owa: Option<crate::owa::Caller>,
     /// Decides the external authentication package (CallerRequestedCapabilities).
     auth: crate::auth::Capabilities,
 }
 
-fn alternate_mailboxes(d: &[crate::dir::Delegate]) -> String {
+fn alternate_mailboxes(d: &[crate::dir::Delegate], archive: Option<&crate::dir::ArchiveAlt>) -> String {
     let mut s = String::from("<UserSetting i:type=\"AlternateMailboxCollectionSetting\"><Name>AlternateMailboxes</Name><AlternateMailboxes>");
+    // The archive entry comes first; the SOAP DTO has all six members (Type, DisplayName, LegacyDN, Server,
+    // SmtpAddress, OwnerSmtpAddress), the unused SmtpAddress is nil.
+    if let Some(a) = archive {
+        let _ = write!(
+            s,
+            "<AlternateMailbox><Type>Archive</Type><DisplayName>{}</DisplayName><LegacyDN>{}</LegacyDN><Server>{}</Server><SmtpAddress i:nil=\"true\"/><OwnerSmtpAddress>{}</OwnerSmtpAddress></AlternateMailbox>",
+            esc(&a.display_name),
+            esc(&a.legacy_dn),
+            esc(&a.server),
+            esc(&a.owner_smtp)
+        );
+    }
     for m in d {
         let _ = write!(
             s,
@@ -377,6 +403,17 @@ fn user_setting(state: &AppState, urls: &Urls, acct: &Account, ctx: &Ctx, name: 
     let server_dn = || {
         format!("/o={}/ou={}/cn=Configuration/cn=Servers/cn={}", ids::ORG_NAME, ids::ADMIN_GROUP, ids::personalized_server(addr))
     };
+    // What only the internal or the external access mode adds (the SOAP
+    // service keeps `InternalEwsUrl` without them; lab: `InternalRpcHttpServer` goes, the web client and ECP URLs stay).
+    const BY_ACCESS: [&str; 15] = [
+        "InternalEmwsUrl", "InternalUMUrl", "InternalOABUrl", "InternalRpcHttpServer", "InternalRpcHttpConnectivityRequiresSsl",
+        "InternalRpcHttpAuthenticationMethod", "ExternalEwsUrl", "EwsPartnerUrl", "ExternalEmwsUrl", "ExternalEwsVersion",
+        "ExternalOABUrl", "ExternalMailboxServer", "ExternalMailboxServerRequiresSSL", "ExternalMailboxServerAuthenticationMethods",
+        "PublicFolderServer",
+    ];
+    if !ctx.access && (BY_ACCESS.contains(&name) || name == "InternalMailboxServerAuthenticationMethods") {
+        return None;
+    }
     Some(match name {
         "UserDisplayName" => string_setting(name, &acct.display_name),
         "UserDN" => string_setting(name, &ids::legacy_dn(addr)),
@@ -386,9 +423,10 @@ fn user_setting(state: &AppState, urls: &Urls, acct: &Account, ctx: &Ctx, name: 
         "InternalRpcClientServer" => string_setting(name, &ids::personalized_server(addr)),
         "InternalMailboxServerDN" => string_setting(name, &server_dn()),
         "MailboxDN" => string_setting(name, &format!("{}/cn=Microsoft Private MDB", server_dn())),
-        "InternalEwsUrl" | "ExternalEwsUrl" | "InternalEmwsUrl" | "ExternalEmwsUrl" | "EwsPartnerUrl" => {
-            string_setting(name, &urls.ews())
-        }
+        "InternalEwsUrl" | "InternalEmwsUrl" => string_setting(name, &urls.ews(Internal)?),
+        "ExternalEwsUrl" | "ExternalEmwsUrl" | "EwsPartnerUrl" => string_setting(name, &urls.ews(External)?),
+        // only with an external EWS service
+        "ExternalEwsVersion" if urls.ews(External).is_none() => return None,
         "ExternalEwsVersion" | "MailboxVersion" => string_setting(name, &version_string(0)),
         "CasVersion" => string_setting(name, &version_string(VERSION.3)),
         "EwsSupportedSchemas" => string_setting(
@@ -412,8 +450,8 @@ fn user_setting(state: &AppState, urls: &Urls, acct: &Account, ctx: &Ctx, name: 
         // The organization's MapiHttpEnabled; the per-user value is unset unless an admin sets it.
         "MapiHttpEnabled" => string_setting(name, if ctx.mapi_http { "True" } else { "False" }),
         // Exchange adds the collection only when the user has alternate mailboxes.
-        "AlternateMailboxes" if ctx.delegates.is_empty() => return None,
-        "AlternateMailboxes" => alternate_mailboxes(&ctx.delegates),
+        "AlternateMailboxes" if ctx.delegates.is_empty() && ctx.archive.is_none() => return None,
+        "AlternateMailboxes" => alternate_mailboxes(&ctx.delegates, ctx.archive.as_ref()),
         "PublicFolderInformation" => string_setting(name, ctx.public_folder_smtp.as_deref()?),
         "ShowGalAsDefaultView" => string_setting(name, "True"),
         "InternalImap4Connections" | "ExternalImap4Connections" => {
@@ -425,19 +463,26 @@ fn user_setting(state: &AppState, urls: &Urls, acct: &Account, ctx: &Ctx, name: 
         "InternalSmtpConnections" | "ExternalSmtpConnections" => {
             connections_setting(name, &conns(port(l.submission), port(l.submissions)))
         }
-        "InternalOABUrl" | "ExternalOABUrl" => string_setting(name, ctx.oab_url.as_deref()?),
+        "InternalOABUrl" => string_setting(name, &urls.oab(Internal, ctx.oab_guid.as_deref()?)?),
+        "ExternalOABUrl" => string_setting(name, &urls.oab(External, ctx.oab_guid.as_deref()?)?),
         // Served by OWA, so only present with `[owa] client_dir`.
         "InternalWebClientUrls" | "ExternalWebClientUrls" => {
             ctx.owa.as_ref()?;
+            let owa = urls.owa(if name.starts_with("Internal") { Internal } else { External })?;
             format!(
                 "<UserSetting i:type=\"WebClientUrlCollectionSetting\"><Name>{name}</Name><WebClientUrls><WebClientUrl><AuthenticationMethods>{}</AuthenticationMethods><Url>{}</Url></WebClientUrl></WebClientUrls></UserSetting>",
                 crate::owa::OWA_AUTH,
-                esc(&crate::owa::owa_url(host))
+                esc(&owa)
             )
         }
-        "InternalEcpUrl" | "ExternalEcpUrl" => {
+        // the ECP links are those of the OWA directory (`GetUserSettingsBaseUrls`)
+        "InternalEcpUrl" => {
             ctx.owa.as_ref()?;
-            string_setting(name, &crate::owa::owa_url(host))
+            string_setting(name, &urls.owa(Internal)?)
+        }
+        "ExternalEcpUrl" => {
+            ctx.owa.as_ref()?;
+            string_setting(name, &urls.owa(External)?)
         }
         // No unified messaging, no Active Directory, no XROP URL: omitted, as Exchange omits settings without a value.
         _ => {
@@ -448,7 +493,8 @@ fn user_setting(state: &AppState, urls: &Urls, acct: &Account, ctx: &Ctx, name: 
             if name == f.fragment {
                 string_setting(name, &value)
             } else {
-                string_setting(name, &format!("{}{value}", crate::owa::owa_url(host)))
+                let owa = urls.owa(if name == f.internal { Internal } else { External })?;
+                string_setting(name, &format!("{owa}{value}"))
             }
         }
     })
@@ -491,10 +537,19 @@ fn get_domain_settings(urls: &Urls, op: &Element, version_ok: bool) -> String {
     }
     let mut out = String::from("<ErrorCode>NoError</ErrorCode><ErrorMessage/><DomainResponses>");
     for _ in &domains {
-        out.push_str("<DomainResponse><ErrorCode>NoError</ErrorCode><ErrorMessage>No error.</ErrorMessage><DomainSettingErrors/><DomainSettings>");
+        out.push_str("<DomainResponse><ErrorCode>NoError</ErrorCode><ErrorMessage>No error.</ErrorMessage>");
+        if urls.ews(External).is_none() {
+            out.push_str("<DomainSettingErrors><DomainSettingError><ErrorCode>SettingIsNotAvailable</ErrorCode><ErrorMessage>User setting 'ExternalEwsUrl' is not available. </ErrorMessage><SettingName>ExternalEwsUrl</SettingName></DomainSettingError></DomainSettingErrors><DomainSettings>");
+        } else {
+            out.push_str("<DomainSettingErrors/><DomainSettings>");
+        }
         // The settings come in the code's order (EwsUrl, then EwsVersion), once each, whatever the request's.
         for s in ["ExternalEwsUrl", "ExternalEwsVersion"].into_iter().filter(|n| wanted.iter().any(|w| w.as_str() == *n)) {
-            let value = if s == "ExternalEwsUrl" { urls.ews() } else { version_string(0) };
+            let value = match (s, urls.ews(External)) {
+                ("ExternalEwsUrl", Some(u)) => u,
+                ("ExternalEwsUrl", None) => continue,
+                _ => version_string(0),
+            };
             let _ = write!(
                 out,
                 "<DomainSetting i:type=\"DomainStringSetting\"><Name>{s}</Name><Value>{}</Value></DomainSetting>",

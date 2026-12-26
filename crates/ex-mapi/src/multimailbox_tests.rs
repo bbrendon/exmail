@@ -841,3 +841,48 @@ async fn public_ltid(e: &Env, public: i64, folder_row: i64) -> crate::ids::LongT
     let identity = crate::ids::MailboxIdentity::new(acct.id, &acct.primary_address, &acct.display_name, &e.state.config.hostname);
     identity.long_term_id(fid_for_folder_row(folder_row)).unwrap()
 }
+
+/// The store's error codes for a public folder's limits (MapiMailboxShape.PerformMailboxShapeQuotaCheck,
+/// MapiMessage.EnforceMaxSaveSize on every save), and PublicFolderSession.IsValidOperation: a client cannot set them.
+#[tokio::test]
+async fn public_folder_limits_give_exchange_errors_and_a_client_cannot_set_them() {
+    use ex_store::pflimits::{MAX_ITEM, PROHIBIT_POST};
+    let e = env().await;
+    let s = &e.state.store;
+    let alice = account_id(&e, ALICE).await;
+    let root = s.public_root().await.unwrap();
+    let f = s.create_public_folder(root.id, "Posts", "IPF.Note").await.unwrap();
+    s.set_folder_ace(f.id, Trustee::Account(alice), fr::ROLE_OWNER).await.unwrap();
+    let public = s.public_account().await.unwrap().id;
+    let big = mail("Carol <carol@example.test>", "all@example.test", "Big", &"x".repeat(2 << 20));
+    let item = s.append_message(public, f.id, &big, ex_store::Flags::default(), &[], Some(delivery(2023, 1, 10))).await.unwrap();
+
+    let mut ol = Ol::start(&e, ALICE).await;
+    ol.exec(logon(1, 5, 0, 0x02, "")).await;
+    let fid = fid_for_folder_row(f.id);
+    assert_eq!(open_on(&mut ol, 1, 5, 6, fid).await, 0);
+
+    // The folder's limit properties are refused; nothing is stored.
+    let out = ol.exec(at(1, set_props(6, &[(PropTag::new(0x6699, pt::LONG), PropValue::I32(1))]))).await;
+    let mut r = Reader::new(&out);
+    let rsp = Rsp::next(&mut r, id::SET_PROPERTIES);
+    let mut b = rsp.r;
+    assert_eq!((b.u16().unwrap(), b.u16().unwrap()), (1, 0), "one problem, at index 0");
+    assert_eq!((b.u32().unwrap(), b.u32().unwrap()), (0x6699_0003, ACCESS_DENIED));
+    assert!(s.folder_overlay(public, f.id).await.unwrap().iter().all(|p| p.tag != 0x6699_0003));
+
+    // A later save of a message over MaxItemSize: ecMaxSubmissionExceeded.
+    s.set_pf_limits(f.id, &[(MAX_ITEM, 0)], &[]).await.unwrap();
+    let out = ol.exec(at(1, open_message_mode(5, 7, fid, mid_for_item_row(item.id), 1))).await;
+    assert_eq!(code_of(&out, id::OPEN_MESSAGE), 0);
+    ol.exec(at(1, set_props(7, &[(crate::ptags::SUBJECT, PropValue::Unicode("changed".into()))]))).await;
+    let out = ol.exec(at(1, save_changes(6, 7))).await;
+    assert_eq!(code_of(&out, id::SAVE_CHANGES_MESSAGE), 0x04DA);
+
+    // A new message in a folder over ProhibitPostQuota: ecQuotaExceeded.
+    s.set_pf_limits(f.id, &[(PROHIBIT_POST, 0)], &[MAX_ITEM]).await.unwrap();
+    let out = ol.exec(at(1, create_message(5, 8, fid))).await;
+    assert_eq!(code_of(&out, id::CREATE_MESSAGE), 0);
+    let out = ol.exec(at(1, save_changes(6, 8))).await;
+    assert_eq!(code_of(&out, id::SAVE_CHANGES_MESSAGE), 0x04D9);
+}

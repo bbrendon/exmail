@@ -47,3 +47,41 @@ pub(crate) async fn public_folder_smtp(state: &AppState) -> Option<String> {
     let id = state.store.public_account_id().await.ok().flatten()?;
     state.store.account(id).await.ok().map(|a| a.primary_address)
 }
+
+/// The In-Place Archive of a user as Autodiscover lists it (`AlternativeMailbox` Type Archive).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ArchiveAlt {
+    pub display_name: String,
+    pub guid: uuid::Uuid,
+    pub owner_smtp: String,
+    /// `<owner legacyDN>/guid=<ArchiveGuid>`.
+    pub legacy_dn: String,
+    /// `<ArchiveGuid>@<domain>`, also the SmtpAddress form.
+    pub server: String,
+    /// `ExchangeGuid+<ArchiveGuid>@<domain>`, the SmtpAddress form.
+    pub smtp: String,
+}
+
+/// The archive of `user`, when it has one.
+pub(crate) async fn archive(state: &AppState, user: &ex_store::Account) -> Option<ArchiveAlt> {
+    let link = state.store.archive_of(user.id).await.ok().flatten()?;
+    let names: Vec<String> = state
+        .store
+        .attrs(user.id)
+        .await
+        .ok()?
+        .into_iter()
+        .find(|a| a.name == ex_store::ARCHIVE_NAME_ATTR)
+        .map(|a| a.value.split('\n').filter(|s| !s.is_empty()).map(str::to_owned).collect())
+        .unwrap_or_default();
+    let display_name = if names.len() == 1 { names[0].clone() } else { "Online Archive".to_owned() };
+    let domain = user.primary_address.rsplit_once('@').map_or("", |(_, d)| d);
+    Some(ArchiveAlt {
+        display_name,
+        guid: link.guid,
+        owner_smtp: user.primary_address.clone(),
+        legacy_dn: ex_core::ids::archive_legacy_dn(&user.primary_address, link.guid),
+        server: format!("{}@{domain}", link.guid).to_ascii_lowercase(),
+        smtp: format!("ExchangeGuid+{}@{domain}", link.guid),
+    })
+}

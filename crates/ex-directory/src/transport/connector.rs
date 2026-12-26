@@ -1,6 +1,7 @@
 //! Send Connectors: configuration (`SmtpSendConnectorConfig`) and the choice of the connector for a recipient domain.
 //!
 
+use ex_store::{Loaded, Shape};
 use ex_store::Store;
 use serde::{Deserialize, Serialize};
 
@@ -213,6 +214,9 @@ pub struct SendConnector {
     /// log gets a row for every protocol event of the connector's sessions. Connectors stored before it existed have none.
     #[serde(default)]
     pub protocol_logging_verbose: bool,
+    /// `ADObject.WhenChanged` (Unix seconds), stamped by New/Set-SendConnector; 0 for a connector stored before it existed.
+    #[serde(default)]
+    pub changed: i64,
 }
 
 impl SendConnector {
@@ -238,6 +242,7 @@ impl SendConnector {
             comment: String::new(),
             connection_inactivity_timeout: 600,
             protocol_logging_verbose: false,
+            changed: 0,
         }
     }
 
@@ -289,20 +294,22 @@ pub async fn load(store: &Store) -> ex_store::Result<Vec<SendConnector>> {
     })
 }
 
-/// Replaces the connectors.
+/// The connectors, to be changed and given to [`save`].
+pub async fn edit(store: &Store) -> ex_store::Result<Loaded<Vec<SendConnector>>> {
+    Ok(Loaded::read(load(store).await?))
+}
+
+/// Replaces all connectors (a first write; a writer that read them first uses [`save_changes`]).
 pub async fn save(store: &Store, connectors: &[SendConnector]) -> ex_store::Result<()> {
     let json =
         serde_json::to_string(connectors).map_err(|e| ex_store::Error::Invalid(e.to_string()))?;
-    store
-        .set_dir_meta(
-            KEY,
-            if connectors.is_empty() {
-                None
-            } else {
-                Some(&json)
-            },
-        )
-        .await
+    store.set_dir_meta(KEY, (!connectors.is_empty()).then_some(json.as_str())).await
+}
+
+/// Stores the changes to the connectors.
+pub async fn save_changes(store: &Store, connectors: &Loaded<Vec<SendConnector>>) -> ex_store::Result<()> {
+    let shape = Shape::Objects { id: "name", name: Some("name"), item: &Shape::Record(&[]) };
+    store.save_dir_meta(KEY, connectors, shape, Some(&Vec::new())).await.map(drop)
 }
 
 /// The outcome of the connector search (`ConnectorMatchResult`).

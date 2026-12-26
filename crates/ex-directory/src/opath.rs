@@ -56,6 +56,10 @@ pub enum Kind {
     RecipientType,
     /// `RecipientTypeDetails` and `RecipientTypeDetailsValue`.
     RecipientTypeDetails,
+    /// A `System.Guid` (`Guid`, `ExchangeGuid`, `ArchiveGuid`).
+    Guid,
+    /// An `ADObjectId` (`Members`, `MemberOfGroup`, `DirectReports`, `Database`): compared as a DN.
+    Dn,
 }
 
 /// A value of a property of a recipient (or the literal of a comparison).
@@ -416,6 +420,18 @@ impl Parser<'_> {
             Lit::Text(t) => match op {
                 "like" => like(prop, &t),
                 "notlike" => Expr::Not(Box::new(like(prop, &t))),
+                // A flags value (`A, B`) of `RecipientTypeDetails` is a bit mask filter that matches any of the flags
+                // (the control panel's `StringExtension.ToRecipeintFilterString` sends such a list).
+                "eq" | "ne" if kind == Kind::RecipientTypeDetails && t.contains(',') => {
+                    let mut any = Vec::new();
+                    for part in t.split(',') {
+                        let value = convert(part.trim(), kind).ok_or_else(|| OpathError {
+                            message: format!("The value \"{t}\" could not be converted to type {}.", type_name(kind)),
+                        })?;
+                        any.push(Expr::Cmp { prop: prop.clone(), op: Cmp::Eq, value });
+                    }
+                    if op == "eq" { Expr::Or(any) } else { Expr::Not(Box::new(Expr::Or(any))) }
+                }
                 _ => {
                     let value = convert(&t, kind).ok_or_else(|| OpathError {
                         message: format!(
@@ -470,6 +486,8 @@ fn type_name(kind: Kind) -> &'static str {
         Kind::RecipientTypeDetails => {
             "Microsoft.Exchange.Data.Directory.Recipient.RecipientTypeDetails"
         }
+        Kind::Guid => "System.Guid",
+        Kind::Dn => "Microsoft.Exchange.Data.Directory.ADObjectId",
     }
 }
 
@@ -516,6 +534,9 @@ fn convert(t: &str, kind: Kind) -> Option<Val> {
         Kind::RecipientTypeDetails => {
             crate::recipient_type::details_name(t.trim()).map(|n| Val::Text(n.to_owned()))
         }
+        // The filter converts the literal with Guid.Parse; an ADObjectId literal that names no object matches nothing.
+        Kind::Guid => uuid::Uuid::parse_str(t.trim()).ok().map(|g| Val::Text(g.to_string())),
+        Kind::Dn => Some(Val::Text(crate::objprops::normalize_dn(t))),
     }
 }
 

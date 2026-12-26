@@ -143,17 +143,21 @@ pub async fn get_reminders(ctx: &Ctx, req: &Node) -> R<String> {
     let ids_ctx = crate::EwsIds::new(&ctx.acct);
     let mut rows: Vec<Row> = Vec::new();
     for parent in parents {
-        let fields = ["item:Subject", "calendar:Location", "calendar:UID", "calendar:Start", "calendar:End", "item:ReminderIsSet", "item:ReminderDueBy"];
+        let fields = ["item:Subject", "calendar:Location", "calendar:UID", "calendar:Start", "calendar:End", "item:ReminderIsSet", "item:ReminderMinutesBeforeStart"];
         for it in find(ctx, &parent, &fields, Some((from, end + Duration::days(14)))).await {
             if it.t_text("ReminderIsSet").and_then(xml::parse_bool) != Some(true) {
                 continue;
             }
-            let (Some(due), Some(start), Some(stop)) = (it.t_text("ReminderDueBy").and_then(time), it.t_text("Start").and_then(time), it.t_text("End").and_then(time)) else { continue };
+            let (Some(start), Some(stop)) = (it.t_text("Start").and_then(time), it.t_text("End").and_then(time)) else { continue };
+            let (id, key) = item_id_attrs(&it);
+            let Some((store_id, _)) = ids_ctx.item_and_occurrence(&id) else { continue };
+            let Ok(stored) = ctx.store().item(ctx.aid(), store_id).await else { continue };
+            let minutes = it.t_text("ReminderMinutesBeforeStart").and_then(|m| m.parse().ok()).unwrap_or(0);
+            let due = crate::props::signal_time(&stored.props, start, minutes);
             if due > end || stop < from {
                 continue;
             }
-            let (id, key) = item_id_attrs(&it);
-            let _birthday = ids_ctx.item_and_occurrence(&id).is_some_and(|(i, _)| marked.contains(&i));
+            let _birthday = marked.contains(&store_id);
             let master = crate::occurrence_master_id(&id, &ctx.acct.primary_address);
             let (s, e) = (ctx.tz.xsd(start), ctx.tz.xsd(stop));
             let xml = reminder_xml(

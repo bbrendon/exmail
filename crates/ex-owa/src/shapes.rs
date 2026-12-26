@@ -24,21 +24,31 @@ const ITEM_PART: &[&str] = &[
     "IsDraft", "ItemClass", "From", "Sender", "ToRecipients", "CcRecipients", "BccRecipients", "IsRead", "UniqueBody", "ConversationId",
     "ConversationIndex", "ResponseObjects", "Flag", "ItemLastModifiedTime", "DisplayTo", "Size", "InternetMessageId", "IsReadReceiptRequested",
     "IsDeliveryReceiptRequested", "Preview", "InstanceKey", "IconIndex", "ReceivedOrRenewTime", "IsGroupEscalationMessage", "RecipientCounts",
+    // The retention hint of the reading pane (lab: every reading pane answer of a message has them).
+    "ItemPolicyTag", "ItemRetentionDate",
+];
+
+/// The meeting members of `CommonMailReadingPaneEwsShape`: every reading pane shape asks them, the reading pane of a
+/// conversation too (When, Where and a proposed time of a meeting message).
+const MEETING_MEMBERS: &[&str] = &[
+    "Start", "StartWallClock", "StartTimeZoneId", "End", "EndWallClock", "EndTimeZoneId", "Location", "MeetingRequestType", "Recurrence",
+    "ResponseType", "IsResponseRequested", "IsCancelled", "AssociatedCalendarItemId", "IsOutOfDate", "IsDelegated", "IsRecurring",
+    "IntendedFreeBusyStatus", "RequiredAttendees", "OptionalAttendees", "CalendarItemType", "Organizer", "ProposedStart", "ProposedEnd",
+    "IsOrganizer", "DoNotForwardMeeting",
 ];
 
 /// What `ItemNormalizedBody` and `ItemPart` ask of a message opened from the messages view (`GetItem`): `MailListItem`'s own
 /// properties, then `CommonMailReadingPaneEwsShape` (recipients, response objects, the meeting request members,
 /// `InternetMessageId`, `BlockStatus`, `ReceivedRepresenting`, ...) and `CommonItemBase`'s `IsGroupEscalationMessage`.
 const READING_PANE_EXTRA: &[&str] = &[
-    "Attachments", "ToRecipients", "CcRecipients", "BccRecipients", "ResponseObjects", "MeetingRequestType", "AssociatedCalendarItemId", "ResponseType", "IntendedFreeBusyStatus", "Start", "End", "StartWallClock",
-    "EndWallClock", "StartTimeZoneId", "EndTimeZoneId", "CalendarItemType", "IsCancelled", "IsOrganizer", "IsRecurring", "IsResponseRequested", "Organizer", "InternetMessageId", "BlockStatus",
-    "HasBlockedImages", "ReplyTo", "ReceivedRepresenting", "RecipientCounts", "IsGroupEscalationMessage",
+    "Attachments", "ToRecipients", "CcRecipients", "BccRecipients", "ResponseObjects", "InternetMessageId", "BlockStatus",
+    "HasBlockedImages", "ReplyTo", "ReceivedRepresenting", "RecipientCounts", "IsGroupEscalationMessage", "ItemRetentionDate",
 ];
 
 /// Extended properties of the reading pane shapes, in the order Exchange answers them: `NormalizedSubject`, `LastVerbExecuted`,
 /// `LastVerbExecutionTime`, `NativeBodyInfo`, `DocumentId` (`WellKnownProperties`).
 const READING_PANE_EXTENDED: &[(&str, &str)] =
-    &[("0xe1d", "String"), ("0x1081", "Integer"), ("0x1082", "SystemTime"), ("0x1016", "Integer"), ("0x6815", "Integer")];
+    &[("0xe1d", "String"), ("0x1081", "Integer"), ("0x1082", "SystemTime"), ("0x1016", "Integer"), ("0x6815", "Integer"), ("0x301a", "Integer")];
 
 /// `FullCalendarItem` / `PartialCalendarItem` (`WellKnownShapes.GetFullCalendarItemAdditionalProperties`, `GetPartialCalendarItemAdditionalProperties`,
 /// base shape IdOnly): what the calendar form and the peek ask of one event. Only the members `ex-ews` renders are listed; the others of the
@@ -112,18 +122,20 @@ const FOLDER_EXTENDED: &[(&str, &str)] = &[("0xe08", "Long"), ("0x10f4", "Boolea
 /// `MessageDetails` (`WellKnownShapes.MessageDetails`): the transport headers of a message.
 const MESSAGE_DETAILS_EXTENDED: &[(&str, &str)] = &[("0x7d", "String")];
 
-/// `MailCompose` (`WellKnownShapes.CreateComposeResponseShape`): what the editor shows of the draft `CreateItem` made. The classification,
+/// `MailCompose` (`WellKnownShapes.CreateComposeResponseShape`): what the editor shows of a draft. The classification,
 /// location, OME and append-on-send members of the shape are extended properties exmail does not keep.
 const MAIL_COMPOSE: &[&str] = &[
     "ItemClass", "ItemParentId", "ToRecipients", "CcRecipients", "BccRecipients", "From", "Sender", "ReplyTo", "Body", "Subject", "Importance",
     "Attachments", "IsDraft", "ConversationId", "Sensitivity", "IsDeliveryReceiptRequested", "IsReadReceiptRequested",
+    // The draft of a forwarded meeting shows its When and Where (lab).
+    "Start", "End", "Location", "ResponseType",
 ];
 
 /// The extended properties of `MailCompose` exmail has: `NormalizedSubject` and `NativeBodyInfo`.
 const MAIL_COMPOSE_EXTENDED: &[(&str, &str)] = &[("0xe1d", "String"), ("0x1016", "Integer")];
 
 /// Extended properties of `ItemPart` (`NormalizedSubject`, `NativeBodyInfo`, `LastVerbExecuted`).
-const ITEM_PART_EXTENDED: &[(&str, &str)] = &[("0xe1d", "String"), ("0x1016", "Integer"), ("0x1081", "Integer")];
+const ITEM_PART_EXTENDED: &[(&str, &str)] = &[("0xe1d", "String"), ("0x1016", "Integer"), ("0x1081", "Integer"), ("0x301a", "Integer")];
 
 fn property_uri(name: &str) -> Value {
     json!({"__type": "PropertyUri:#Exchange", "FieldURI": name})
@@ -142,7 +154,7 @@ fn named(action: &str, shape: &str) -> Vec<Value> {
             .collect(),
         // A message opened from the messages view: the reading pane's shape for one item (`GetItem`).
         ("GetItem", "ItemPart" | "ModernItemPart" | "QuickComposeItemPart" | "ItemPartNormalizedBody" | "ItemPartUniqueBody" | "ItemNormalizedBody") => {
-            let mut v: Vec<Value> = MAIL_LIST_ITEM.iter().chain(READING_PANE_EXTRA).map(|n| property_uri(n)).collect();
+            let mut v: Vec<Value> = MAIL_LIST_ITEM.iter().chain(READING_PANE_EXTRA).chain(MEETING_MEMBERS).map(|n| property_uri(n)).collect();
             // `ItemNormalizedBody` and `ItemPartNormalizedBody` carry the normalized body, the other `ItemPart` shapes the unique body.
             v.push(property_uri(if shape.ends_with("NormalizedBody") { "NormalizedBody" } else { "UniqueBody" }));
             for (tag, ty) in READING_PANE_EXTENDED {
@@ -152,7 +164,7 @@ fn named(action: &str, shape: &str) -> Vec<Value> {
         }
         ("GetConversationItems", "QuickComposeItemPart") => named("GetConversationItems", "ItemPart"),
         ("GetConversationItems", "ItemPart" | "ModernItemPart" | "ItemPartNormalizedBody" | "ItemPartUniqueBody") => {
-            let mut v: Vec<Value> = ITEM_PART.iter().map(|n| property_uri(n)).collect();
+            let mut v: Vec<Value> = ITEM_PART.iter().chain(MEETING_MEMBERS).map(|n| property_uri(n)).collect();
             if shape == "ItemPartNormalizedBody" {
                 v.push(property_uri("NormalizedBody"));
             }
@@ -161,7 +173,7 @@ fn named(action: &str, shape: &str) -> Vec<Value> {
             }
             v
         }
-        ("CreateItem", "MailCompose" | "MailComposeNormalizedBody") => {
+        ("CreateItem" | "GetItem", "MailCompose" | "MailComposeNormalizedBody") => {
             let mut v: Vec<Value> = MAIL_COMPOSE.iter().map(|n| property_uri(n)).collect();
             if shape == "MailComposeNormalizedBody" {
                 v.retain(|p| p["FieldURI"] != "Body");
@@ -182,7 +194,7 @@ fn named(action: &str, shape: &str) -> Vec<Value> {
         // `ItemNormalizedBody` and `EditableItems` (the editor's reload of a draft) are the reading pane's shape with the normalized body
         // (`EditableItems` also the Bcc recipients and the body). exmail has no `UserHighlightData` and the flighted members.
         (_, "ItemNormalizedBody" | "EditableItems") if matches!(action, "GetItem" | "FindItem" | "CreateItem" | "UpdateItem" | "SyncFolderItems") => {
-            let mut v: Vec<Value> = ITEM_PART.iter().map(|n| property_uri(n)).collect();
+            let mut v: Vec<Value> = ITEM_PART.iter().chain(MEETING_MEMBERS).map(|n| property_uri(n)).collect();
             v.push(property_uri("NormalizedBody"));
             if shape == "EditableItems" {
                 v.push(property_uri("Body"));
@@ -620,6 +632,12 @@ mod task_list_tests {
 #[cfg(test)]
 mod task_item_tests {
     use super::*;
+
+    #[test]
+    fn the_compose_shape_is_the_same_for_the_draft_the_compose_view_loads() {
+        let members = named("GetItem", "MailCompose");
+        assert!(!members.is_empty() && members == named("CreateItem", "MailCompose"));
+    }
 
     #[test]
     fn task_item_contract() {
