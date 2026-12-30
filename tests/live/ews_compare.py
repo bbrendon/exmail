@@ -921,6 +921,8 @@ case("RSV 2007 GetItem mime", GI(M1, I("IdOnly", '', '<t:IncludeMimeContent>true
 case("RSV 2010 GetUserOof", '<m:GetUserOofSettingsRequest><t:Mailbox><t:Address>{SMTP}</t:Address></t:Mailbox></m:GetUserOofSettingsRequest>', version="Exchange2010")
 case("RSV 2007 find via FieldURI new", GI(M1, I("IdOnly", '<t:AdditionalProperties><t:FieldURI FieldURI="item:Preview"/></t:AdditionalProperties>')), version="Exchange2010")
 case("header impersonation", '<m:GetFolder>' + F() + '<m:FolderIds>' + DF("inbox") + '</m:FolderIds></m:GetFolder>', header='<t:ExchangeImpersonation><t:ConnectingSID><t:PrimarySmtpAddress>zznobody@zz.example.org</t:PrimarySmtpAddress></t:ConnectingSID></t:ExchangeImpersonation>')
+# the caller's own mailbox: no exception (ImpersonationProcessorBase.ValidateImpersonationRights)
+case("header impersonation self", '<m:GetFolder>' + F() + '<m:FolderIds>' + DF("inbox") + '</m:FolderIds></m:GetFolder>', header='<t:ExchangeImpersonation><t:ConnectingSID><t:PrimarySmtpAddress>{SELF}</t:PrimarySmtpAddress></t:ConnectingSID></t:ExchangeImpersonation>')
 # an existing mailbox the caller may not impersonate: the lab's second test account (only named in this header, nothing is read
 # from it) and exmail's second user
 case("header impersonation forbidden", '<m:GetFolder>' + F() + '<m:FolderIds>' + DF("inbox") + '</m:FolderIds></m:GetFolder>', header='<t:ExchangeImpersonation><t:ConnectingSID><t:PrimarySmtpAddress>{OTHER}</t:PrimarySmtpAddress></t:ConnectingSID></t:ExchangeImpersonation>')
@@ -1104,6 +1106,7 @@ def main():
             url = f"https://127.0.0.1:{PORT}/EWS/Exchange.asmx"
         loc = local_side(url)
         loc.other = local_other_side(url)
+        lab.vars["SELF"], loc.vars["SELF"] = lab.smtp, loc.smtp
         lab.vars["OTHER"] = lab.smtp.replace("reatest1", "reatest2")
         loc.vars["OTHER"] = "zzrcpt@zz.example.org"
         for sd in (lab, loc, lab.other, loc.other):

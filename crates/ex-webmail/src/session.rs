@@ -66,8 +66,13 @@ pub fn sessions(data_dir: &Path) -> Arc<Sessions> {
 
 /// Binds a session to the account's password: changing the password ends the sessions signed in with the old one
 /// (as OWA's `password_tag` does for its cookies).
-pub fn password_tag(hash: Option<&str>) -> [u8; 32] {
-    Sha256::digest(hash.unwrap_or("").as_bytes()).into()
+pub fn password_tag(version: Option<&str>) -> [u8; 32] {
+    Sha256::digest(version.unwrap_or("").as_bytes()).into()
+}
+
+/// The [`password_tag`] of an account now. An AD user's changes at the first AD sync after a password change.
+pub async fn current_tag(store: &ex_store::Store, account: &ex_store::Account) -> Result<[u8; 32], ex_store::Error> {
+    Ok(password_tag(store.password_version(account).await?.as_deref()))
 }
 
 fn key(token: &str) -> Vec<u8> {

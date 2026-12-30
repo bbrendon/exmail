@@ -128,7 +128,8 @@ impl Tag {
 
     /// Whether the action moves to the archive (the tag is an `ArchiveTag` in the FAI: `ElcMailboxHelper.IsArchiveTag`).
     pub fn is_archive(&self) -> bool {
-        self.retention_enabled && self.action == "MoveToArchive"
+        // `IsArchiveTag(tag, enabledOnly: false)`: by the action alone, so "never move to archive" is one (lab).
+        self.action == "MoveToArchive"
     }
 }
 
@@ -289,6 +290,13 @@ const OBJECTS: Shape = Shape::Objects { id: "guid", name: Some("name"), item: &S
 pub const POLICY_ATTR: &str = "retention.policy";
 /// The policy's name next to its guid, for `Get-Mailbox` (kept in step by `Set-RetentionPolicy -Name`).
 pub const POLICY_NAME_ATTR: &str = "retention.policy_name";
+/// `RetentionHoldEnabled`, `StartDateForRetentionHold` and `EndDateForRetentionHold` of a mailbox (dates: RFC 3339).
+pub(crate) const HOLD_ATTR: &str = "retention.hold";
+pub(crate) const HOLD_START_ATTR: &str = "retention.hold_start";
+pub(crate) const HOLD_END_ATTR: &str = "retention.hold_end";
+/// `RetentionComment` and `RetentionUrl` of a mailbox.
+pub(crate) const COMMENT_ATTR: &str = "retention.comment";
+pub(crate) const URL_ATTR: &str = "retention.url";
 
 /// The retention policy of a mailbox (`None`: no policy).
 pub async fn mailbox_policy(store: &Store, account_id: i64) -> ex_store::Result<Option<Policy>> {
@@ -325,7 +333,8 @@ pub fn validate_links(policy_name: &str, tags: &[&Tag]) -> Result<(), String> {
         return Err("A default tag linked to a policy must have message class of either '*' or 'VoiceMail'.".into());
     }
     for (i, a) in defaults.iter().enumerate() {
-        if let Some(b) = defaults[..i].iter().find(|b| b.message_class.eq_ignore_ascii_case(&a.message_class)) {
+        // The default tags that delete and those that archive are checked apart: one of each is the usual policy.
+        if let Some(b) = defaults[..i].iter().find(|b| b.is_archive() == a.is_archive() && b.message_class.eq_ignore_ascii_case(&a.message_class)) {
             return Err(format!(
                 "RetentionPolicy '{policy_name}' has a conflicting MessageClass '{}' for linked default RetentionPolicyTags. Please correct and retry.",
                 b.message_class

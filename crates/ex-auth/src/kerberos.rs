@@ -20,7 +20,7 @@
 //! tickets are never logged.
 
 use crate::{
-    AuthError, login_account,
+    AuthError,
     spnego::{der, tlv},
 };
 use ex_core::config::Kerberos as Config;
@@ -547,9 +547,13 @@ pub fn acceptor(cfg: &Config, hostname: &str, domains: &[String]) -> Option<Arc<
     }
 }
 
-/// The mailbox of a Kerberos principal `user@REALM`: the user name is the AD logon name, which is the local part
-/// of the mailbox address (as for `DOMAIN\user` over Basic or NTLM); a UPN that is itself a mailbox address of
-/// an accepted domain wins. Unknown names, and kinds of mailbox that cannot log on, are refused.
+/// The mailbox of a Kerberos principal `user@REALM`.
+///
+/// Exchange finds the user by the SID in the ticket's PAC. The PAC is not read here, so the mailbox is that of the AD user with
+/// this logon name (`sAMAccountName`, from the AD sync). A mailbox whose logon name is not known is found by its primary address:
+/// `user@realm` when that is an accepted domain, else `user@<default domain>`. Never by an alias, and never a mailbox known to
+/// belong to another AD user: a name that is one user's logon name may be in another's address. Unknown names, and kinds of
+/// mailbox that cannot log on, are refused.
 pub async fn account_for(
     store: &ex_store::Store,
     user: &str,
@@ -557,16 +561,31 @@ pub async fn account_for(
     domains: &[String],
     default_domain: Option<&str>,
 ) -> Result<ex_store::Account, AuthError> {
-    let upn = format!("{user}@{}", realm.to_ascii_lowercase());
-    if domains.iter().any(|d| upn.ends_with(&format!("@{}", d.to_ascii_lowercase()))) {
-        // A refused account is not passed over for another one of the same user name.
-        match crate::find_login(store, &upn, default_domain).await {
-            Err(AuthError::BadCredentials) => {}
-            Ok(a) => return crate::refuse_blocked(store, a).await,
-            other => return other,
-        }
+    let mut named = store.accounts_by_ad_logon_name(user).await?;
+    if named.len() > 1 {
+        tracing::warn!(user, mailboxes = named.len(), "Kerberos logon refused: several AD users have this logon name");
+        return Err(AuthError::BadCredentials);
     }
-    login_account(store, user, default_domain).await
+    if let Some(a) = named.pop() {
+        return crate::refuse_blocked(store, crate::may_login(store, a).await?).await;
+    }
+    let realm = realm.to_ascii_lowercase();
+    let upn = domains.iter().any(|d| d.eq_ignore_ascii_case(&realm)).then(|| format!("{user}@{realm}"));
+    for address in upn.into_iter().chain(crate::normalize_login(user, default_domain)) {
+        let Some(a) = store.account_by_address(&address).await?.filter(|a| a.primary_address.eq_ignore_ascii_case(&address)) else {
+            continue;
+        };
+        if let Some(owner) = store.ad_logon_name(a.id).await?
+            && !user.contains('@')
+            && owner.to_lowercase() != user.to_lowercase()
+        {
+            tracing::info!(user, mailbox = %a.primary_address, "Kerberos logon refused: the address belongs to another AD user");
+            return Err(AuthError::BadCredentials);
+        }
+        // A refused account is not passed over for another one of the same user name.
+        return crate::refuse_blocked(store, crate::may_login(store, a).await?).await;
+    }
+    Err(AuthError::BadCredentials)
 }
 
 /// Building blocks for tests and tools that play the KDC and the client.

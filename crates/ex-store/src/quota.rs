@@ -467,7 +467,8 @@ impl Store {
 
     /// `RetainDeletedItemsFor` in force: the mailbox's value, or the database's `DeletedItemRetention`.
     pub async fn deleted_item_retention(&self, account_id: i64) -> Result<std::time::Duration> {
-        let m = self.mailbox_quotas(account_id).await?;
+        let owner = self.archive_owner(account_id).await?.map_or(account_id, |l| l.primary_id);
+        let m = self.mailbox_quotas(owner).await?;
         if m.use_database_retention_defaults {
             Ok(self.database_defaults().await?.deleted_item_retention)
         } else {

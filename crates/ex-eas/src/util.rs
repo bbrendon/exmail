@@ -22,6 +22,7 @@ pub struct Ctx {
     /// `MS-ASAcceptMultiPart: T` - ItemOperations may answer in the multipart form.
     pub accept_multipart: bool,
     /// The device is in quarantine (or device discovery): Sync, GetItemEstimate and Ping see no server changes.
+    // Its own commands are refused too: see `sync::quarantine_block` and `itemops`.
     pub quarantined: bool,
     /// `X-MS-PolicyKey` (or the binary query's policy key).
     pub header_policy_key: Option<u32>,

@@ -9,7 +9,7 @@
 //!   is not valid for the protocol all end in `BadCredentials`. So does any app password of a mailbox whose AD user
 //!   is disabled (AD sync), as Exchange refuses a disabled AD account.
 
-use crate::{AuthError, nt_hash, verify_password};
+use crate::{AuthError, cache::Secret, nt_hash, verify_password};
 use ex_store::{Account, AppPasswordRow, AppProtocol, Store};
 use serde::{Deserialize, Serialize};
 use std::net::IpAddr;
@@ -161,11 +161,12 @@ pub(crate) async fn verify(
     if rows.is_empty() {
         return Ok(None);
     }
-    let key = crate::cache::Key {
+    let key = |secret| crate::cache::Key {
         account: account.id,
         source: ex_core::config::AuthSource::Local,
-        app: true,
+        secret,
     };
+    let (own, none) = (|r: &AppPasswordRow| key(Secret::App(r.id)), key(Secret::NoApp));
     let binding = rows
         .iter()
         .map(|r| r.id.to_string())
@@ -173,26 +174,25 @@ pub(crate) async fn verify(
         .join(",");
     let mut found: Option<&AppPasswordRow> = rows
         .iter()
-        .find(|r| crate::cache::hit(key, &r.hash, &plain));
+        .find(|r| crate::cache::hit(own(r), &r.hash, &plain));
     if found.is_none() {
-        if crate::cache::rejected_recently(key, &binding, &plain) {
+        if crate::cache::rejected_recently(none, &binding, &plain) {
             return Ok(None);
         }
         // Every row is checked whether or not an earlier one matched, so the time does not tell which one it was.
         let hashes: Vec<String> = rows.iter().map(|r| r.hash.clone()).collect();
         let p = plain.clone();
-        let hits = tokio::task::spawn_blocking(move || {
+        let hits = crate::argon::run(move || {
             hashes
                 .iter()
                 .map(|h| verify_password(&p, h))
                 .collect::<Vec<_>>()
         })
-        .await
-        .unwrap_or_default();
+        .await?;
         found = hits.iter().position(|ok| *ok).and_then(|i| rows.get(i));
         match found {
-            Some(r) => crate::cache::insert(key, &r.hash, &plain, crate::cache::TTL),
-            None => crate::cache::insert_rejected(key, &binding, &plain),
+            Some(r) => crate::cache::insert(own(r), &r.hash, &plain, crate::cache::TTL),
+            None => crate::cache::insert_rejected(none, &binding, &plain),
         }
     }
     let Some(row) = found else { return Ok(None) };

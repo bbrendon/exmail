@@ -751,14 +751,16 @@ pub async fn deliver(
     // A recipient mailbox with its own `MaxReceiveSize` is judged by it, the others by the organization's.
     let own_receive = cat.delivery.accounts.iter().any(|&id| snap.mailbox_limits(id).max_receive.is_some());
     let checks = Checks { recipients: limited.then_some(rcpts.len()), sender: sized, receive: limited && !own_receive };
-    if let Some(reason) = Box::pin(message_limit(state, own, authenticated, raw.len(), checks)).await {
+    // A message submitted from a mailbox is measured as the store holds it, one received over SMTP as it came.
+    let size = if inb.store_submit { store_size(raw) } else { raw.len() };
+    if let Some(reason) = Box::pin(message_limit(state, own, authenticated, size, checks)).await {
         Box::pin(refuse_all(state, inb, sender, sender_account, rcpts, raw, reason, &req)).await;
         return Ok(());
     }
     let mut too_large: Vec<(String, String)> = vec![];
     if limited && own_receive {
         let org = ex_directory::transport::config::load(&state.store).await?.max_receive_size;
-        let over = |max: Option<u64>| max.is_some_and(|max| (raw.len() as u64).div_ceil(1024) > max / 1024);
+        let over = |max: Option<u64>| max.is_some_and(|max| (size as u64).div_ceil(1024) > max / 1024);
         cat.delivery.accounts.retain(|&id| {
             let refused = over(snap.mailbox_limits(id).max_receive.or(org));
             if refused {
@@ -1276,6 +1278,18 @@ impl From<std::io::Error> for SubmitError {
     }
 }
 
+/// The size a submitted message has in the store, what the limits of a submission from a mailbox are about: attached
+/// files are kept as their bytes, not as the base64 of the MIME.
+pub fn store_size(raw: &[u8]) -> usize {
+    let Some(message) = mail_parser::MessageParser::new().parse(raw) else { return raw.len() };
+    let saved: usize = message
+        .parts()
+        .filter(|p| p.encoding() == mail_parser::Encoding::Base64)
+        .map(|p| p.raw_body().len().saturating_sub(p.decoded_len()))
+        .fold(0, usize::saturating_add);
+    raw.len().saturating_sub(saved)
+}
+
 /// Sends a message on behalf of an authenticated account, as if submitted on port 587 (used by
 /// ActiveSync SendMail and EWS CreateItem/SendItem).
 ///
@@ -1343,8 +1357,8 @@ pub async fn submit_with_history(
         Some(n) => Some(n),
         None => ex_directory::transport::config::load(&state.store).await.ok().and_then(|c| c.max_send_size),
     };
-    let max_send = max_send.map_or(usize::MAX, |n| usize::try_from(n).unwrap_or(usize::MAX));
-    if raw.len() > crate::Limits::default().max_message_size.min(max_send) {
+    let max_send = max_send.unwrap_or(u64::MAX).min(ex_directory::mailboxlimits::STORE_MAX_MESSAGE_SIZE);
+    if store_size(raw) as u64 > max_send {
         return Err(SubmitError::MessageTooLarge);
     }
     let (head_end, _) = mime::header_block(raw);

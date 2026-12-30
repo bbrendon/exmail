@@ -610,7 +610,10 @@ pub async fn settings(ctx: &Ctx, body: Option<Element>) -> Res {
             }
             t if t == s::OOF => {
                 let mut r = Element::new(s::OOF);
-                if let Some(get) = req.find(s::GET) {
+                if ctx.quarantined {
+                    // A quarantined device neither reads nor changes it: DeniedByPolicy.
+                    r.push(Element::text(s::STATUS, 7));
+                } else if let Some(get) = req.find(s::GET) {
                     // The body type is `html` or `text` (any case), else ProtocolError.
                     let kind = get.text_of(s::BODY_TYPE).unwrap_or("");
                     if kind.eq_ignore_ascii_case("html") || kind.eq_ignore_ascii_case("text") {

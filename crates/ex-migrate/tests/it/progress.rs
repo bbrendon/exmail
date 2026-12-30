@@ -36,6 +36,7 @@ async fn start_source(delay: Duration, mails: usize) -> Server {
     let config = Config::from_toml(&format!("hostname = \"mail.example.test\"\ndomains = [\"example.test\"]\ndata_dir = {:?}\n", dir.path())).unwrap();
     let store = Store::open(dir.path()).await.unwrap();
     store.create_account(ADDR, "Alice Example", Some(&ex_auth::hash_password(PW))).await.unwrap();
+    crate::grant_impersonation(&store, ADDR).await;
     let a = store.account_by_address(ADDR).await.unwrap().unwrap().id;
     let inbox = store.folder_by_role(a, FolderRole::Inbox).await.unwrap().id;
     for i in 0..mails {

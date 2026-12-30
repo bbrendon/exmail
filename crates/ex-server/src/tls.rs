@@ -132,10 +132,81 @@ pub struct CertAuth {
     names: Vec<String>,
     /// The ordinary configuration, for every other name.
     plain: Arc<ServerConfig>,
-    /// The one that requests a certificate (never requires one).
+    /// The server certificate to present, shared with `plain`.
+    server: Arc<Current>,
+    ca: PathBuf,
+    crls: Vec<PathBuf>,
+    trust: RwLock<Trust>,
+    /// What the CA and revocation list files looked like when they were last read (successfully or not).
+    seen: Mutex<Vec<Stamp>>,
+}
+
+/// What the CA file and the revocation lists say, as read together.
+#[derive(Clone)]
+struct Trust {
+    /// The configuration that requests a certificate (never requires one).
     asking: Arc<ServerConfig>,
     /// Decides whether a presented chain is trusted.
     real: Arc<dyn tokio_rustls::rustls::server::danger::ClientCertVerifier>,
+}
+
+fn http1_config(server: &Arc<Current>, verifier: Option<Arc<dyn tokio_rustls::rustls::server::danger::ClientCertVerifier>>) -> Arc<ServerConfig> {
+    let b = ServerConfig::builder();
+    let mut cfg = match verifier {
+        Some(v) => b.with_client_cert_verifier(v),
+        None => b.with_no_client_auth(),
+    }
+    .with_cert_resolver(server.clone());
+    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Arc::new(cfg)
+}
+
+impl CertAuth {
+    fn read(server: &Arc<Current>, ca: &Path, crl_files: &[PathBuf]) -> anyhow::Result<Trust> {
+        let data = std::fs::read(ca).with_context(|| format!("reading {}", ca.display()))?;
+        let roots: Vec<Vec<u8>> = rustls_pemfile::certs(&mut data.as_slice()).map(|r| r.map(|c| c.to_vec())).collect::<Result<_, _>>()?;
+        let mut crls = Vec::new();
+        for f in crl_files {
+            let d = std::fs::read(f).with_context(|| format!("reading {}", f.display()))?;
+            let pem: Vec<_> = rustls_pemfile::crls(&mut d.as_slice()).collect::<Result<_, _>>()?;
+            if pem.is_empty() {
+                crls.push(d);
+            } else {
+                crls.extend(pem.into_iter().map(|c| c.to_vec()));
+            }
+        }
+        let real = ex_http::clientcert::verifier(roots, crls).map_err(anyhow::Error::msg)?;
+        Ok(Trust { asking: http1_config(server, Some(ex_http::clientcert::late_verifier(real.clone()))), real })
+    }
+
+    fn stamps(&self) -> Vec<Stamp> {
+        std::iter::once(&self.ca).chain(&self.crls).map(|p| stamp(p)).collect()
+    }
+
+    fn trust(&self) -> Trust {
+        self.trust.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Reads the CA certificates and the revocation lists again; new connections use them. On any error the ones in use
+    /// stay and the error is returned.
+    pub fn reload(&self) -> anyhow::Result<()> {
+        *self.seen.lock().unwrap_or_else(|e| e.into_inner()) = self.stamps();
+        let t = Self::read(&self.server, &self.ca, &self.crls)?;
+        *self.trust.write().unwrap_or_else(|e| e.into_inner()) = t;
+        Ok(())
+    }
+
+    /// True when a file changed since it was last read.
+    pub fn files_changed(&self) -> bool {
+        *self.seen.lock().unwrap_or_else(|e| e.into_inner()) != self.stamps()
+    }
+
+    fn reload_logged(&self, why: &str) {
+        match self.reload() {
+            Ok(()) => info!(ca = %self.ca.display(), revocation_lists = self.crls.len(), why, "client certificate CA and revocation lists reloaded"),
+            Err(e) => error!(ca = %self.ca.display(), why, error = format!("{e:#}"), "client certificate CA and revocation lists NOT reloaded; keeping the previous ones"),
+        }
+    }
 }
 
 /// Builds [`CertAuth`] from the config; `None` when the section names no TLS name.
@@ -144,44 +215,27 @@ pub fn cert_auth(config: &Config, store: &CertStore) -> anyhow::Result<Option<Ar
     if c.sni.is_empty() {
         return Ok(None);
     }
-    let ca = c.ca.as_ref().context("[eas_client_cert] sni needs ca")?;
-    let data = std::fs::read(ca).with_context(|| format!("reading {}", ca.display()))?;
-    let roots: Vec<Vec<u8>> = rustls_pemfile::certs(&mut data.as_slice()).map(|r| r.map(|c| c.to_vec())).collect::<Result<_, _>>()?;
-    let mut crls = Vec::new();
-    for f in &c.crl {
-        let d = std::fs::read(f).with_context(|| format!("reading {}", f.display()))?;
-        let pem: Vec<_> = rustls_pemfile::crls(&mut d.as_slice()).collect::<Result<_, _>>()?;
-        if pem.is_empty() {
-            crls.push(d);
-        } else {
-            crls.extend(pem.into_iter().map(|c| c.to_vec()));
-        }
-    }
-    let real = ex_http::clientcert::verifier(roots, crls).map_err(anyhow::Error::msg)?;
-    let mk = |verifier: Option<Arc<dyn tokio_rustls::rustls::server::danger::ClientCertVerifier>>| {
-        let b = ServerConfig::builder();
-        let mut cfg = match verifier {
-            Some(v) => b.with_client_cert_verifier(v),
-            None => b.with_no_client_auth(),
-        }
-        .with_cert_resolver(store.current.clone());
-        cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
-        Arc::new(cfg)
-    };
-    Ok(Some(Arc::new(CertAuth {
+    let ca = c.ca.clone().context("[eas_client_cert] sni needs ca")?;
+    let trust = CertAuth::read(&store.current, &ca, &c.crl)?;
+    let auth = CertAuth {
         names: c.sni.iter().map(|n| n.trim().trim_end_matches('.').to_ascii_lowercase()).collect(),
-        plain: mk(None),
-        asking: mk(Some(ex_http::clientcert::late_verifier(real.clone()))),
-        real,
-    })))
+        plain: http1_config(&store.current, None),
+        server: store.current.clone(),
+        ca,
+        crls: c.crl.clone(),
+        trust: RwLock::new(trust),
+        seen: Mutex::default(),
+    };
+    *auth.seen.lock().unwrap_or_else(|e| e.into_inner()) = auth.stamps();
+    Ok(Some(Arc::new(auth)))
 }
 
 /// How often the certificate files are checked for a change.
 pub const POLL_INTERVAL: Duration = Duration::from_secs(60);
 
-/// Reloads the certificate on SIGHUP (`systemctl reload exmail`) and, every `poll`, when the files changed
-/// (a renewal that did not signal us). Runs until the process ends.
-pub async fn watch(store: Arc<CertStore>, poll: Duration) {
+/// Reloads the certificate, and the CA and revocation lists for client certificates, on SIGHUP (`systemctl reload exmail`)
+/// and, every `poll`, when the files changed (a renewal that did not signal us). Runs until the process ends.
+pub async fn watch(store: Arc<CertStore>, clients: Option<Arc<CertAuth>>, poll: Duration) {
     use tokio::signal::unix::{SignalKind, signal};
     let mut hup = match signal(SignalKind::hangup()) {
         Ok(s) => Some(s),
@@ -197,10 +251,16 @@ pub async fn watch(store: Arc<CertStore>, poll: Duration) {
         tokio::select! {
             Some(()) = async { match hup.as_mut() { Some(h) => h.recv().await, None => std::future::pending().await } } => {
                 store.reload_logged("SIGHUP");
+                if let Some(c) = &clients {
+                    c.reload_logged("SIGHUP");
+                }
             }
             _ = tick.tick() => {
                 if store.files_changed() {
                     store.reload_logged("certificate files changed");
+                }
+                if let Some(c) = clients.as_ref().filter(|c| c.files_changed()) {
+                    c.reload_logged("files changed");
                 }
             }
         }
@@ -308,7 +368,7 @@ pub async fn serve_http_with(
                                 let start = tokio_rustls::LazyConfigAcceptor::new(tokio_rustls::rustls::server::Acceptor::default(), tcp).await?;
                                 let sni = start.client_hello().server_name().map(|n| n.trim_end_matches('.').to_ascii_lowercase());
                                 let asks = sni.is_some_and(|n| ca.names.contains(&n));
-                                start.into_stream(if asks { ca.asking.clone() } else { ca.plain.clone() }).await
+                                start.into_stream(if asks { ca.trust().asking } else { ca.plain.clone() }).await
                             }
                         }
                     };
@@ -322,7 +382,7 @@ pub async fn serve_http_with(
                         && conn.server_name().is_some_and(|n| ca.names.contains(&n.trim_end_matches('.').to_ascii_lowercase()))
                     {
                         // Exchange (IIS): the chain is checked against the trusted CA before it is an identity.
-                        let verdict = ex_http::clientcert::classify(ca.real.as_ref(), conn.peer_certificates());
+                        let verdict = ex_http::clientcert::classify(ca.trust().real.as_ref(), conn.peer_certificates());
                         app = app.layer(axum::Extension(verdict));
                     }
                     let service = TowerToHyperService::new(app);
@@ -474,7 +534,7 @@ mod tests {
     async fn sighup_reloads_the_certificate() {
         let (a, b) = (pair(), pair());
         let (dir, _acc, store, addr) = setup(&a).await;
-        tokio::spawn(watch(store.clone(), Duration::from_secs(3600)));
+        tokio::spawn(watch(store.clone(), None, Duration::from_secs(3600)));
         tokio::time::sleep(Duration::from_millis(300)).await; // the handler is installed
         put(dir.path(), &b);
         assert_eq!(connect(addr, &[&a, &b]).await.1, a.der, "no reload without the signal (and the long poll interval)");
@@ -487,7 +547,7 @@ mod tests {
     async fn changed_files_are_picked_up_by_the_poll() {
         let (a, b) = (pair(), pair());
         let (dir, _acc, store, addr) = setup(&a).await;
-        tokio::spawn(watch(store.clone(), Duration::from_millis(100)));
+        tokio::spawn(watch(store.clone(), None, Duration::from_millis(100)));
         // Half-written renewal first (new certificate, old key): refused, then fixed: accepted.
         std::fs::write(dir.path().join("cert.pem"), &b.cert_pem).unwrap();
         tokio::time::sleep(Duration::from_millis(400)).await;

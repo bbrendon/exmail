@@ -462,9 +462,14 @@ fn no_objects(st: &mut State) {
     st.entries.retain(|x| x.dn.is_empty() || x.dn.contains("CN=Partitions"));
 }
 
-/// A port nothing listens on.
+/// A port nothing listens on, and nothing will while the test runs: it stays bound. A port that is only looked up and
+/// released can become the fake directory of a test running at the same time, which then answers for the missing one.
 fn closed_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let port = socket.local_addr().unwrap().port();
+    std::mem::forget(socket);
+    port
 }
 
 /// One domain, and no global catalog.
@@ -1079,9 +1084,7 @@ async fn a_failed_sync_keeps_the_last_state() {
     // The directory is gone.
     // (a closed port is tested with a second configuration)
     let dir = tempfile::tempdir().unwrap();
-    let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let closed_port = closed.local_addr().unwrap().port();
-    drop(closed);
+    let closed_port = closed_port();
     let pw = dir.path().join("pw");
     std::fs::write(&pw, "x\n").unwrap();
     let cfg = ex_core::Config::from_toml(&format!(
@@ -1371,6 +1374,38 @@ async fn the_object_sid_of_a_user_is_kept_as_a_string() {
     let get = |attrs: &[ex_store::Attr]| attrs.iter().find(|a| a.name == ex_store::attrs::OBJECT_SID).map(|a| a.value.clone());
     assert_eq!(get(&e.store.attrs(alice).await.unwrap()).as_deref(), Some("S-1-5-21-1-2-3-1200"));
     assert_eq!(get(&e.store.attrs(bob).await.unwrap()), None);
+}
+
+/// The logon name and `pwdLastSet` of a user: what Kerberos finds the mailbox by, and what ends web sessions at a password change.
+#[tokio::test]
+async fn logon_name_and_password_change_follow_ad() {
+    let mut entries = people();
+    entries[0] = entries[0].clone().a("sAMAccountName", &["asmith"]).a("pwdLastSet", &["133800000000000000"]);
+    let e = env(entries).await;
+    let alice = e.mailbox("alice@contoso.com").await;
+    let bob = e.mailbox("bob@contoso.com").await;
+    let version = |id: i64| {
+        let st = e.store.clone();
+        async move { st.password_version(&st.account(id).await.unwrap()).await.unwrap() }
+    };
+    assert_eq!(version(alice).await, None);
+    e.sync().await;
+    let named = e.store.accounts_by_ad_logon_name("ASmith").await.unwrap();
+    assert_eq!(named.iter().map(|a| a.id).collect::<Vec<_>>(), [alice]);
+    assert_eq!((e.store.ad_logon_name(bob).await.unwrap(), version(bob).await), (None, None));
+    let before = version(alice).await;
+    assert!(before.is_some());
+    e.sync().await;
+    assert_eq!(version(alice).await, before, "nothing changed in AD");
+    e.fake.set(|st| {
+        for (n, v) in &mut st.entries[0].attrs {
+            if n == "pwdLastSet" {
+                *v = vec![b"133900000000000000".to_vec()];
+            }
+        }
+    });
+    e.sync().await;
+    assert_ne!(version(alice).await, before);
 }
 
 #[tokio::test]
@@ -2692,8 +2727,8 @@ async fn the_archive_goes_comes_back_and_is_purged_with_its_mailbox() {
     let (e, ids) = ad_mailboxes(people(), &["Alice", "Bob", "Carol"]).await;
     let guid = e.store.enable_archive(ids[0], None, "In-Place Archive - Alice").await.unwrap().guid;
     remove(&e, &["Alice"]);
-    e.sync().await;
-    assert!(e.store.archive_by_guid(guid).await.unwrap().is_none());
+    let s = e.sync().await;
+    assert!(e.store.archive_by_guid(guid).await.unwrap().is_none(), "{s}");
     e.fake.set(|st| st.entries.push(user("Alice", "alice@contoso.com", 1)));
     e.sync().await;
     let id = connected(&e, "alice@contoso.com").await.unwrap();

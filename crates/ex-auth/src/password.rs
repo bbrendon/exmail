@@ -27,8 +27,7 @@ pub async fn change_password(store: &Store, account_id: i64, old: &str, new: &st
     let account = store.account(account_id).await.map_err(|_| FAILED)?;
     let Some(hash) = account.password_hash else { return Err(INVALID_CREDENTIALS) };
     let pw = old.to_owned();
-    // Argon2 is slow on purpose: off the async workers.
-    let ok = tokio::task::spawn_blocking(move || crate::verify_password(&pw, &hash)).await.unwrap_or(false);
+    let ok = crate::argon::run(move || crate::verify_password(&pw, &hash)).await.map_err(|_| FAILED)?;
     if !ok {
         return Err(INVALID_CREDENTIALS);
     }

@@ -262,7 +262,11 @@ async fn route(r: &Req, mut body: Body) -> Response {
     }
     let post = r.method == Method::POST && canary_required(&r.lpath);
     let header_ok = r.header("x-owa-canary").is_some_and(|h| canary_ok && Some(h) == canary_cookie.as_deref());
-    let mut resp = if post && !header_ok {
+    // `IsRequestWithCanary`, GET of `OwaRequestType.Oeh`: the notification request too. The client sends its canary in the URL
+    // (`Utils.getOwaCanaryUrlParam`), which `Canary15Cookie.ValidateCanaryInHeaders` reads when the header has none.
+    let event_get = r.method == Method::GET && r.lpath == "/owa/ev.owa2";
+    let url_ok = || canary_ok && canary_cookie.is_some() && r.query("X-OWA-CANARY") == canary_cookie;
+    let mut resp = if (post && !header_ok) || (event_get && !header_ok && !url_ok()) {
         let mut resp = Response::new(Body::empty());
         *resp.status_mut() = StatusCode::from_u16(449).expect("449 is a valid status code");
         resp
@@ -286,11 +290,12 @@ async fn route(r: &Req, mut body: Body) -> Response {
         adfs::renew(&mut resp, &key, tw);
     }
     // A session of the AD FS sign-in ends with its assertion and is not renewed here (WIF's session token has a fixed lifetime).
-    if let Some(s) = authed.session.as_ref().filter(|s| s.flags & session::FLAG_ADFS == 0) {
+    // Only what the user does renews a session, so a page left open ends (`FbaModule.ParseCadataCookies`).
+    if let Some(s) = authed.session.as_ref().filter(|s| s.flags & session::FLAG_ADFS == 0 && adfs::is_user_activity(r)) {
         let o = &r.state.config.owa;
         let life = session::lifetime_secs(s.flags, o.private_timeout_minutes, o.public_timeout_minutes, false);
         if s.needs_reissue(life) {
-            for (n, v) in session::issue(&key, authed.account.id, &session::password_tag(authed.account.password_hash.as_deref()), s.flags, life) {
+            for (n, v) in session::issue(&key, authed.account.id, &s.pwtag, s.flags, life) {
                 logon::add_cookie(&mut resp, &format!("{n}={v}; path=/; secure; HttpOnly"));
             }
         }
@@ -300,7 +305,8 @@ async fn route(r: &Req, mut body: Body) -> Response {
 
 /// `OwaRequestHandler.IsRequestWithCanary`: the POSTs that need no canary header are the page-load transfers
 /// (`RequestDispatcherUtilities.IsPLTRequest`: sessiondata, preloadsessiondata, plt1, userbootsettings), the remote
-/// notification handler, `ping.owa` / `keepalive.owa` and the old-style start page.
+/// notification handler, `ping.owa` / `keepalive.owa` and the old-style start page. (The GETs that need one are checked in
+/// `route` and by the attachment download.)
 fn canary_required(lpath: &str) -> bool {
     !matches!(
         lpath,
@@ -419,8 +425,12 @@ async fn authenticate(r: &Req) -> Result<Authed, Response> {
             return Err(StatusCode::INTERNAL_SERVER_ERROR.into_response());
         }
     };
-    match r.state.store.account(s.account_id).await {
-        Ok(a) if !refused && session::password_tag(a.password_hash.as_deref()) == s.pwtag => {
+    let account = match r.state.store.account(s.account_id).await {
+        Ok(a) => session::current_tag(&r.state.store, &a).await.map(|t| (a, t)),
+        Err(e) => Err(e),
+    };
+    match account {
+        Ok((a, tag)) if !refused && tag == s.pwtag => {
             // A session of the AD FS sign-in must also be inside its time window.
             let time_window = if s.flags & session::FLAG_ADFS != 0 { Some(adfs::check_session(r).await?) } else { None };
             Ok(Authed { account: a, session: Some(s), time_window })

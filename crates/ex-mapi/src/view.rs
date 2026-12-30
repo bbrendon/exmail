@@ -287,11 +287,13 @@ pub struct ItemView {
     ics: Option<ex_store::IcsMeta>,
     /// The stored `PidTagMessageSize`, set in bulk by the table code or loaded on first use.
     msg_size: Option<i64>,
+    /// The message of an attachment: it is in no folder.
+    pub embedded: bool,
 }
 
 impl ItemView {
     pub fn new(item: Item, overlay: PropMap) -> Self {
-        Self { item, overlay, doc: None, doc_loaded: false, pim: None, names_ready: false, links: Arc::default(), ics: None, msg_size: None }
+        Self { item, overlay, doc: None, doc_loaded: false, pim: None, names_ready: false, links: Arc::default(), ics: None, msg_size: None, embedded: false }
     }
 
     pub fn set_msg_size(&mut self, size: i64) {
@@ -497,6 +499,10 @@ impl ItemView {
                 crate::props::ServerId { fid: fid_for_folder_row(it.folder_id), mid: crate::ids::StoreId::new(0, 0), instance: 0 }.encode(),
             )),
             0x0E09 => Some(PropValue::Binary(env.folder_entry_id(it.folder_id))),
+            // The name
+            // of the message's own folder, also in a search folder. Outlook groups "All Outlook items" results by it.
+            0x0E05 if self.embedded => None,
+            0x0E05 => env.folders.get(it.folder_id).map(|f| s(f.display_name.clone())),
             0x0FF9 => Some(PropValue::Binary(ident.mailbox_guid.as_bytes().to_vec())),
             0x0FF6 => Some(PropValue::Binary((it.id as u32).to_le_bytes().to_vec())),
             0x0FFE => Some(i(OBJECT_MESSAGE)),
@@ -802,6 +808,9 @@ impl ItemView {
             t::CREATION_TIME, t::LAST_MODIFICATION_TIME, t::CHANGE_KEY, t::PREDECESSOR_CHANGE_LIST, t::SOURCE_KEY, t::ACCESS, t::ACCESS_LEVEL, t::READ, t::HAS_ATTACHMENTS, t::MESSAGE_FLAGS,
             t::SUBJECT, t::NORMALIZED_SUBJECT, t::SUBJECT_PREFIX, t::CONVERSATION_TOPIC, t::CONVERSATION_INDEX,
         ];
+        if self.get_raw(env, t::PARENT_DISPLAY).await.is_some() {
+            ids.push(t::PARENT_DISPLAY);
+        }
         if self.conversation_id().is_some() {
             ids.push(t::CONVERSATION_ID);
         }

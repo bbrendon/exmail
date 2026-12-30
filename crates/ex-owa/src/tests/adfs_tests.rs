@@ -407,7 +407,17 @@ fn a_response_signed_by_another_implementation_verifies() {
     let altered = xml.replace("S-1-5-21-1-513", "S-1-5-21-1-512");
     let doc = crate::xmlsig::Doc::parse(altered.as_bytes()).unwrap();
     let (a, id) = crate::saml::find_assertion(&doc).unwrap();
-    assert!(crate::xmlsig::verify_enveloped(&doc, a, &id, &[thumb], now).unwrap_err().0.contains("digest"));
+    // The key and its signature come first: without them the assertion is not even digested.
+    let untrusted = crate::xmlsig::verify_enveloped(&doc, a, &id, &["00".repeat(20)], now).unwrap_err().0;
+    assert!(!untrusted.contains("digest"), "{untrusted}");
+    assert!(crate::xmlsig::verify_enveloped(&doc, a, &id, std::slice::from_ref(&thumb), now).unwrap_err().0.contains("digest"));
+    // A long `PrefixList` is refused, not looked up for every element.
+    let many: Vec<String> = (0..5000).map(|i| format!("p{i}")).collect();
+    let long = xml.replace("PrefixList=\"xsi xs\"", &format!("PrefixList=\"{}\"", many.join(" ")));
+    assert_ne!(long, xml);
+    let doc = crate::xmlsig::Doc::parse(long.as_bytes()).unwrap();
+    let (a, id) = crate::saml::find_assertion(&doc).unwrap();
+    assert!(crate::xmlsig::verify_enveloped(&doc, a, &id, &[thumb], now).unwrap_err().0.contains("too many prefixes"));
     // Outside the validity of the assertion.
     assert!(crate::saml::read_and_validate(&v.canonical, &[AUDIENCE.to_owned()], now + 7200).unwrap_err().0.contains("ID4148"));
 }

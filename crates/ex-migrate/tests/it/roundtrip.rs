@@ -30,6 +30,7 @@ async fn start_source() -> Server {
     let config = Config::from_toml(&format!("hostname = \"mail.example.test\"\ndomains = [\"example.test\"]\ndata_dir = {:?}\n", dir.path())).unwrap();
     let store = Store::open(dir.path()).await.unwrap();
     store.create_account(ADDR, "Alice Example", Some(&ex_auth::hash_password(PW))).await.unwrap();
+    crate::grant_impersonation(&store, ADDR).await;
     let state = AppState { config: Arc::new(config), store: store.clone(), tls: None };
     let app = Router::new().fallback(|State(st): State<AppState>, req: axum::extract::Request| async move { ex_ews::handle(st, req).await }).with_state(state);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -50,7 +51,7 @@ fn source_for(server: &Server) -> Source {
         timeout: Duration::from_secs(60),
     })
     .unwrap();
-    // Self-impersonation is what exmail's EWS accepts.
+    // The account has the role, also for itself (`start_source`).
     Source::new(EwsClient::new(Arc::new(t), Some(ADDR.into()), Throttle::default()))
 }
 

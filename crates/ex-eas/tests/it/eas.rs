@@ -73,6 +73,7 @@ async fn env() -> Env {
         kerberos: None,
         webmail: Default::default(),
         logging: Default::default(),
+        activesync: Default::default(),
         eas_client_cert: Default::default(),
     };
     let state = AppState { config: Arc::new(config), store: store.clone(), tls: None };
@@ -267,24 +268,30 @@ async fn successful_answers_are_gzipped_when_the_client_accepts_it() {
     }
 }
 
-/// The lab's ActiveSync virtual directory accepts 120 MB (`maxRequestLength`); exmail used to cut at 12 MiB.
+/// A request over the virtual directory's `maxRequestLength` (10240 KB) is answered as `SendMail` status 115, whatever
+/// the command (lab); 10 MiB itself is taken.
 #[tokio::test]
-async fn request_bodies_above_twelve_mib_are_accepted() {
+async fn a_request_over_the_maximum_length_is_refused() {
     let e = env().await;
-    // Trailing bytes after the WBXML document are ignored, so this is a valid FolderSync in a 13 MiB body.
-    let mut data = encode(&foldersync("0"));
-    data.resize(13 * 1024 * 1024, 0);
-    let req = Request::builder()
-        .method("POST")
-        .uri("/Microsoft-Server-ActiveSync?Cmd=FolderSync&User=bob@example.com&DeviceId=DEV1&DeviceType=iPhone")
-        .header(header::AUTHORIZATION, basic("bob@example.com"))
-        .header("MS-ASProtocolVersion", "14.1")
-        .header(header::CONTENT_TYPE, "application/vnd.ms-sync.wbxml")
-        .body(Body::from(data))
-        .unwrap();
-    let r = e.send(req).await;
+    let request = |len: usize| {
+        // Trailing bytes after the WBXML document are ignored, so this is a valid FolderSync of `len` bytes.
+        let mut data = encode(&foldersync("0"));
+        data.resize(len, 0);
+        Request::builder()
+            .method("POST")
+            .uri("/Microsoft-Server-ActiveSync?Cmd=FolderSync&User=bob@example.com&DeviceId=DEV1&DeviceType=iPhone")
+            .header(header::AUTHORIZATION, basic("bob@example.com"))
+            .header("MS-ASProtocolVersion", "14.1")
+            .header(header::CONTENT_TYPE, "application/vnd.ms-sync.wbxml")
+            .body(Body::from(data))
+            .unwrap()
+    };
+    let r = e.send(request(10_240 * 1024)).await;
+    assert_eq!((r.status, r.xml().text_of(fh::STATUS)), (StatusCode::OK, Some("1")));
+    let r = e.send(request(10_240 * 1024 + 1)).await;
     assert_eq!(r.status, StatusCode::OK);
-    assert_eq!(r.xml().text_of(fh::STATUS), Some("1"));
+    let x = r.xml();
+    assert_eq!((x.tag, x.text_of(cm::STATUS)), (cm::SEND_MAIL, Some("115")));
 }
 
 #[tokio::test]
@@ -5715,6 +5722,65 @@ mod wipe {
         assert_eq!(adds(&e, "Q3").await, 1);
     }
 
+    #[tokio::test]
+    async fn a_quarantined_device_cannot_use_the_ids_it_knows() {
+        let e = env().await;
+        let inbox = e.store.folder_by_role(e.bob, FolderRole::Inbox).await.unwrap();
+        let mail = e.store.append_message(e.bob, inbox.id, MSG_ATT, Flags::default(), &[], None).await.unwrap();
+        let contacts = e.store.folder_by_role(e.bob, FolderRole::Contacts).await.unwrap();
+        let key = provisioned(&e, "14.1", "QK1").await;
+        let r = at(&e, "14.1", "FolderSync", "QK1", Some(&foldersync("0")), Some(&key)).await.xml();
+        let (cid, con) = (folder_map(&r)["Inbox"].clone(), folder_map(&r)["Contacts"].clone());
+        let sync = |c: Element| { let (e, key) = (&e, key.clone()); async move { at(e, "14.1", "Sync", "QK1", Some(&sync_req(vec![c])), Some(&key)).await.xml() } };
+        let k = key_of(first_coll(&sync(coll(0, &cid, vec![])).await));
+        let r = sync(coll(&k, &cid, vec![t(a::GET_CHANGES, 1), body_opts()])).await;
+        let k = key_of(first_coll(&r));
+        let sid = first_coll(&r).find(a::COMMANDS).unwrap().find(a::ADD).unwrap().text_of(a::SERVER_ID).unwrap().to_owned();
+        let file = format!("{sid}:0").replace(':', "%3a");
+        let con_key = key_of(first_coll(&sync(coll(0, &con, vec![])).await));
+        let ops = |op: Element| { let (e, key) = (&e, key.clone()); async move { at(e, "14.1", "ItemOperations", "QK1", Some(&Element::new(io::ITEM_OPERATIONS).with(op)), Some(&key)).await.xml() } };
+        let answer = |r: &Element| { let op = &r.find(io::RESPONSE).unwrap().children[0]; (op.text_of(io::STATUS).unwrap().to_owned(), op.has(io::PROPERTIES)) };
+        let fetch = |kids: Vec<Element>| Element::new(io::FETCH).with(t(io::STORE, "Mailbox")).with_all(kids);
+        let item = || fetch(vec![t(a::COLLECTION_ID, &cid), t(a::SERVER_ID, &sid)]);
+        let att = || fetch(vec![t(ab::FILE_REFERENCE, &file)]);
+        let empty = || Element::new(io::EMPTY_FOLDER_CONTENTS).with(t(a::COLLECTION_ID, &cid));
+        let oof = Element::new(se::SETTINGS).with(Element::new(se::OOF).with(Element::new(se::GET).with(t(se::BODY_TYPE, "Text"))));
+        // allowed: both fetches work
+        assert_eq!(answer(&ops(item()).await), ("1".into(), true));
+        assert_eq!(answer(&ops(att()).await), ("1".into(), true));
+
+        shell(&e, "Set-ActiveSyncOrganizationSettings -DefaultAccessLevel Quarantine").await.unwrap();
+        assert_eq!(answer(&ops(item()).await), ("3".into(), false));
+        assert_eq!(answer(&ops(att()).await), ("3".into(), false));
+        assert_eq!(answer(&ops(empty()).await).0, "3");
+        let mv = Element::new(io::MOVE).with(Element::opaque(io::CONVERSATION_ID, vec![7; 16])).with(t(io::DST_FLD_ID, &con));
+        assert_eq!(answer(&ops(mv).await).0, "3");
+        // an item that does not exist is still told apart, as in the original
+        assert_eq!(answer(&ops(fetch(vec![t(a::COLLECTION_ID, &cid), t(a::SERVER_ID, format!("{cid}:999"))])).await).0, "6");
+        let r = at(&e, "14.1", "Settings", "QK1", Some(&oof), Some(&key)).await.xml();
+        assert_eq!((r.find(se::OOF).unwrap().text_of(se::STATUS), r.find(se::OOF).unwrap().has(se::GET)), (Some("7"), false));
+
+        let cmds = Element::new(a::COMMANDS)
+            .with(Element::new(a::CHANGE).with(t(a::SERVER_ID, &sid)).with(Element::new(a::APPLICATION_DATA).with(t(em::READ, 1))))
+            .with(Element::new(a::FETCH).with(t(a::SERVER_ID, &sid)))
+            .with(Element::new(a::DELETE).with(t(a::SERVER_ID, &sid)));
+        let r = sync(coll(&k, &cid, vec![t(a::GET_CHANGES, 0), cmds])).await;
+        let got: Vec<_> = first_coll(&r).find(a::RESPONSES).unwrap().children.iter().map(|c| (c.tag, c.text_of(a::SERVER_ID).unwrap().to_owned(), c.text_of(a::STATUS).unwrap().to_owned(), c.has(a::APPLICATION_DATA))).collect();
+        assert_eq!(got, [(a::CHANGE, sid.clone(), "6".to_owned(), false), (a::FETCH, sid.clone(), "9".to_owned(), false), (a::DELETE, sid.clone(), "6".to_owned(), false)]);
+        let add = Element::new(a::ADD).with(t(a::CLIENT_ID, "c1")).with(Element::new(a::APPLICATION_DATA).with(t(co::FILE_AS, "X")));
+        let r = sync(coll(&con_key, &con, vec![t(a::GET_CHANGES, 0), Element::new(a::COMMANDS).with(add)])).await;
+        let add = first_coll(&r).find(a::RESPONSES).unwrap().find(a::ADD).unwrap().clone();
+        assert_eq!((add.text_of(a::CLIENT_ID), add.text_of(a::STATUS), add.has(a::SERVER_ID)), (Some("c1"), Some("6"), false));
+        // nothing happened to the mailbox
+        let now = e.store.item(e.bob, mail.id).await.unwrap();
+        assert!(now.folder_id == inbox.id && !now.flags.contains(Flags::SEEN));
+        assert!(e.store.items(e.bob, contacts.id).await.unwrap().is_empty());
+
+        // allowed again: the same ids work
+        shell(&e, "Set-ActiveSyncOrganizationSettings -DefaultAccessLevel Allow").await.unwrap();
+        assert_eq!(answer(&ops(item()).await), ("1".into(), true));
+    }
+
     // A device that becomes Quarantined
     // gets the user mail in its Inbox and the administrators get the admin mail; a Blocked device gets the user mail only; the
     // state not changing sends nothing again.
@@ -5811,6 +5877,7 @@ mod wipe {
             kerberos: None,
             webmail: Default::default(),
             logging: Default::default(),
+            activesync: Default::default(),
             eas_client_cert: Default::default(),
         };
         let state = AppState { config: Arc::new(config), store: e.store.clone(), tls: None };

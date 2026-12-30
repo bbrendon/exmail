@@ -242,6 +242,13 @@ async fn create_in(ctx: &Ctx, parent: &Folder, f: &Node) -> R<Folder> {
     if let Some(tag) = policy_tag {
         super::retention_tag::check(ctx.store(), ctx.aid(), tag).await?;
     }
+    let archive_tag = match f.t("ArchiveTag") {
+        Some(t) => super::retention_tag::explicit_tag(t)?,
+        None => None,
+    };
+    if let Some(tag) = archive_tag {
+        super::retention_tag::check_archive(ctx.store(), ctx.aid(), tag).await?;
+    }
     let mut created = ctx.store().create_client_folder(ctx.aid(), parent.id, name, &class, ctx.caller.id).await.map_err(|e| match e {
         // Lab: the folder exists text has the folder name appended.
         ex_store::Error::Conflict(n) => EwsError::msg("ErrorFolderExists", format!("A folder with the specified name already exists., Could not create folder {n}.")),
@@ -252,6 +259,10 @@ async fn create_in(ctx: &Ctx, parent: &Folder, f: &Node) -> R<Folder> {
     }
     if let Some(tag) = policy_tag {
         ex_directory::mrm::assign_folder_tag(ctx.store(), ctx.aid(), created.id, Some(tag)).await?;
+        created = ctx.store().folder(ctx.aid(), created.id).await?;
+    }
+    if let Some(tag) = archive_tag {
+        ex_directory::mrm::assign_folder_archive_tag(ctx.store(), ctx.aid(), created.id, Some(tag)).await?;
         created = ctx.store().folder(ctx.aid(), created.id).await?;
     }
     if !ext_changes.is_empty() {
@@ -507,6 +518,7 @@ pub async fn update_folder(ctx: &Ctx, req: &Node) -> R<String> {
             let mut ext_changes = Vec::new();
             // `folder:PolicyTag`: `Some(Some(tag))` sets, `Some(None)` clears.
             let mut policy_tag = None;
+            let mut archive_tag = None;
             for u in &updates {
                 crate::propcheck::check_folder_update(&f.folder_class, u)?;
                 if u.t("FieldURI").and_then(|x| x.attr("FieldURI")) == Some("folder:PolicyTag") {
@@ -517,6 +529,16 @@ pub async fn update_folder(ctx: &Ctx, req: &Node) -> R<String> {
                     {
                         super::retention_tag::check(ctx.store(), ctx.aid(), tag).await?;
                         policy_tag = Some(Some(tag));
+                    }
+                }
+                if u.t("FieldURI").and_then(|x| x.attr("FieldURI")) == Some("folder:ArchiveTag") {
+                    if u.name == "DeleteFolderField" {
+                        archive_tag = Some(None);
+                    } else if let Some(t) = u.children.iter().find_map(|c| c.t("ArchiveTag"))
+                        && let Some(tag) = super::retention_tag::explicit_tag(t)?
+                    {
+                        super::retention_tag::check_archive(ctx.store(), ctx.aid(), tag).await?;
+                        archive_tag = Some(Some(tag));
                     }
                 }
                 if let Some(c) = crate::extprops::change_of_update(u)? {
@@ -540,6 +562,10 @@ pub async fn update_folder(ctx: &Ctx, req: &Node) -> R<String> {
             }
             if let Some(tag) = policy_tag {
                 ex_directory::mrm::assign_folder_tag(ctx.store(), ctx.aid(), f.id, tag).await?;
+                f = ctx.store().folder(ctx.aid(), f.id).await?;
+            }
+            if let Some(tag) = archive_tag {
+                ex_directory::mrm::assign_folder_archive_tag(ctx.store(), ctx.aid(), f.id, tag).await?;
                 f = ctx.store().folder(ctx.aid(), f.id).await?;
             }
             if !ext_changes.is_empty() {

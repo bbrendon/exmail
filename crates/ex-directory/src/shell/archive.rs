@@ -211,17 +211,16 @@ pub(crate) async fn archive_statistics(
     for id in ids {
         let who = lookup::identity_of(ctx, snap, Target::Account(id));
         let Some(l) = ctx.store.archive_of(id).await? else { return Err(not_enabled(&who)) };
-        let active = snap.facts(Target::Account(id)).is_some_and(|f| f.attrs.contains_key(ARCHIVE_ACTIVE_ATTR));
-        if !active {
+        let acct = ctx.store.account(l.archive_id).await?;
+        let u = ctx.store.usage(l.archive_id).await?;
+        let act = ctx.store.mailbox_activity(l.archive_id).await?;
+        if act.last_logon.is_none() && act.last_logoff.is_none() && u.items == 0 && u.deleted_items == 0 {
             ctx.warn(format!(
                 "The user hasn't logged on to mailbox '{who}' ('{}'), so there is no data to return. After the user logs on, this warning will no longer appear.",
                 l.guid
             ));
             continue;
         }
-        let acct = ctx.store.account(l.archive_id).await?;
-        let u = ctx.store.usage(l.archive_id).await?;
-        let act = ctx.store.mailbox_activity(l.archive_id).await?;
         let size = |n: u64| Cell::text(ex_store::quota::format_size(n));
         objs.push(
             Obj::new()

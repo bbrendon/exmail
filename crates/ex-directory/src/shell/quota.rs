@@ -106,9 +106,8 @@ fn limit_cell(l: Limit) -> Cell {
     Cell::text(l.to_string())
 }
 
-/// Where `RetentionComment` and `RetentionUrl` of a mailbox are kept.
-pub(crate) const RETENTION_COMMENT_ATTR: &str = "retention.comment";
-pub(crate) const RETENTION_URL_ATTR: &str = "retention.url";
+pub(crate) use crate::retention::{COMMENT_ATTR as RETENTION_COMMENT_ATTR, URL_ATTR as RETENTION_URL_ATTR};
+use crate::retention::{HOLD_ATTR, HOLD_END_ATTR, HOLD_START_ATTR};
 
 /// Applies the quota and retention parameters of `Set-Mailbox` that were given.
 pub(crate) async fn apply_set_mailbox(ctx: &mut Ctx<'_>, id: i64, b: &Bound) -> Result<(), Error> {
@@ -125,7 +124,7 @@ pub(crate) async fn apply_set_mailbox(ctx: &mut Ctx<'_>, id: i64, b: &Bound) -> 
     }
     let hold = b.bool("LitigationHoldEnabled");
     let hold_date = match b.str("LitigationHoldDate").map(str::trim).filter(|v| !v.is_empty()) {
-        Some(text) => Some(Some(parse_hold_date(text)?)),
+        Some(text) => Some(Some(parse_hold_date("LitigationHoldDate", text)?)),
         None => b.has("LitigationHoldDate").then_some(None),
     };
     let hold_owner = b.str("LitigationHoldOwner");
@@ -139,6 +138,39 @@ pub(crate) async fn apply_set_mailbox(ctx: &mut Ctx<'_>, id: i64, b: &Bound) -> 
             return Err(Error::new(format!(
                 "Cannot bind parameter '{name}' to the target. Exception setting \"{name}\": \"The length of the property is too long. The maximum length is {max} and the length of the value provided is {length}.\""
             )));
+        }
+    }
+    const DATES: [(&str, &str); 2] = [("StartDateForRetentionHold", HOLD_START_ATTR), ("EndDateForRetentionHold", HOLD_END_ATTR)];
+    let held = b.bool("RetentionHoldEnabled");
+    if held.is_some() || DATES.iter().any(|d| b.has(d.0)) {
+        let attrs = ctx.store.attrs(id).await?;
+        let stored = |n: &str| attrs.iter().find(|a| a.name == n).map(|a| a.value.clone());
+        let mut dates = [None, None];
+        for (slot, (name, attr)) in dates.iter_mut().zip(DATES) {
+            *slot = match b.str(name).map(str::trim).filter(|v| !v.is_empty()) {
+                Some(text) => Some(parse_hold_date(name, text)?),
+                None if b.has(name) => None,
+                None => stored(attr),
+            };
+        }
+        let enabled = held.unwrap_or_else(|| stored(HOLD_ATTR).as_deref() == Some("true"));
+        if !enabled && dates.iter().any(Option::is_some) {
+            return Err(Error::new("Retention hold must be enabled in order to set hold start or end dates."));
+        }
+        let instant = |d: &str| chrono::DateTime::parse_from_rfc3339(d).ok();
+        if let [Some(start), Some(end)] = &dates
+            && instant(start) >= instant(end)
+        {
+            let shown = |d: &str| instant(d).map(|d| d.with_timezone(&chrono::Local).format("%-m/%-d/%Y %-I:%M:%S %p").to_string()).unwrap_or_default();
+            return Err(Error::new(format!(
+                "The managed folder retention hold start date \"{}\" must be before the end date \"{}\".",
+                shown(start),
+                shown(end)
+            )));
+        }
+        set_attr(ctx, Target::Account(id), HOLD_ATTR, Some(if enabled { "true" } else { "false" })).await?;
+        for (value, (_, attr)) in dates.iter().zip(DATES) {
+            set_attr(ctx, Target::Account(id), attr, value.as_deref()).await?;
         }
     }
     for (name, attr, _) in notes {
@@ -298,7 +330,7 @@ async fn hold_owner_of_caller(ctx: &Ctx<'_>) -> Result<Option<String>, Error> {
 }
 
 /// A `-LitigationHoldDate` value, as stored.
-fn parse_hold_date(text: &str) -> Result<String, Error> {
+fn parse_hold_date(name: &str, text: &str) -> Result<String, Error> {
     use chrono::TimeZone as _;
     chrono::DateTime::parse_from_rfc3339(text)
         .map(|d| d.with_timezone(&chrono::Utc))
@@ -310,7 +342,7 @@ fn parse_hold_date(text: &str) -> Result<String, Error> {
         .map(|d| d.to_rfc3339())
         .ok_or_else(|| {
             Error::new(format!(
-                "Cannot process argument transformation on parameter 'LitigationHoldDate'. Cannot convert value \"{text}\" to type \"System.DateTime\". Error: \"{}\"",
+                "Cannot process argument transformation on parameter '{name}'. Cannot convert value \"{text}\" to type \"System.DateTime\". Error: \"{}\"",
                 super::args::date_reason(text)
             ))
         })

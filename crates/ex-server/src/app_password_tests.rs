@@ -253,6 +253,38 @@ async fn ntlm_accepts_app_passwords_and_not_the_main_password_of_a_federated_mai
     assert!(rows[0].last_used.is_some() && rows[1].last_used.is_none());
 }
 
+/// A connection signed in with NTLM goes on without credentials only as far as its secret does.
+#[tokio::test]
+async fn an_ntlm_connection_keeps_the_limits_of_its_secret() {
+    let e = env().await;
+    let id = e.user("fed@contoso.com").await;
+    let (ews_only, secret) = e.app(id, &[AppProtocol::Ews]).await;
+    let status = |r: Reply| r.status;
+
+    let mut c = e.http().await;
+    assert_eq!(status(ntlm_handshake(&mut c, EWS, "GET", "fed", "CONTOSO", &secret).await.1), 200);
+    assert_eq!(status(c.send("GET", EWS, None, b"").await), 200);
+    // Not valid for these virtual directories, and still good for its own.
+    assert_eq!(status(c.send("POST", MAPI, None, b"").await), 401);
+    assert_eq!(status(c.send("OPTIONS", EAS, None, b"").await), 401);
+    assert_eq!(status(c.send("GET", EWS, None, b"").await), 200);
+    // Credentials that cannot be read are not "no credentials".
+    for path in [EWS, "/owa/", "/ecp/"] {
+        assert_ne!(status(c.send("GET", path, Some("\u{ff}"), b"").await), 200, "{path}");
+    }
+    // Revoked: at once, also on the open connection.
+    e.store.revoke_app_password(id, ews_only).await.unwrap();
+    assert_eq!(status(c.send("GET", EWS, None, b"").await), 401);
+
+    // The main password: anywhere, until the mailbox becomes federated; then where the marker keeps it.
+    let mut c = e.http().await;
+    assert_eq!(status(ntlm_handshake(&mut c, EWS, "GET", "fed", "CONTOSO", MAIN).await.1), 200);
+    assert_ne!(status(c.send("POST", MAPI, None, b"").await), 401);
+    app_password::set_federated(&e.store, id, Some(&Federated { main_password: vec!["ews".into()] })).await.unwrap();
+    assert_eq!(status(c.send("GET", EWS, None, b"").await), 200);
+    assert_eq!(status(c.send("POST", MAPI, None, b"").await), 401);
+}
+
 #[tokio::test]
 async fn a_disabled_ad_account_refuses_its_app_passwords_like_a_wrong_password() {
     // A disabled AD user (UserAccountControlFlags.AccountDisabled) cannot sign in. The AD sync records it.

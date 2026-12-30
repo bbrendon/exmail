@@ -5,7 +5,7 @@ use crate::mimeview::Att;
 use crate::objects::{MAX_STREAM, Obj, StreamObj};
 use crate::props::{Cell, PropTag, PropValue, Style, decode_string8, ec, pt, write_row};
 use crate::pv::{self, PropMap};
-use crate::rop::{EC_ACCESS_DENIED, EC_ERROR, EC_NO_SUPPORT, EC_NOT_FOUND, EC_NULL_OBJECT, EC_TOO_BIG, EmsmdbSession, fail, ok, store_property};
+use crate::rop::{EC_ACCESS_DENIED, EC_ERROR, EC_NO_SUPPORT, EC_NOT_FOUND, EC_NULL_OBJECT, EC_TOO_BIG, EmsmdbSession, fail, ok, store_property, store_usage_property};
 use crate::rop_msg::{msg_get, msg_tags};
 use crate::ropids as id;
 use crate::view::{self, FolderView};
@@ -32,7 +32,7 @@ pub(crate) enum Target {
 pub(crate) fn is_computed(id: u16) -> bool {
     matches!(
         id,
-        0x0FFF | 0x674A | 0x6749 | 0x6748 | 0x0E09 | 0x0FF9 | 0x0FF6 | 0x0FFE | 0x0E08 | 0x0E06 | 0x3007 | 0x3008 | 0x670A | 0x6709 | 0x65E0 | 0x65E1 | 0x65E2 | 0x65E3 | 0x67A4 | 0x0FF4 | 0x0FF7
+        0x0FFF | 0x674A | 0x6749 | 0x6748 | 0x0E05 | 0x0E09 | 0x0FF9 | 0x0FF6 | 0x0FFE | 0x0E08 | 0x0E06 | 0x3007 | 0x3008 | 0x670A | 0x6709 | 0x65E0 | 0x65E1 | 0x65E2 | 0x65E3 | 0x67A4 | 0x0FF4 | 0x0FF7
             | 0x3013 | 0x67AA | 0x0E1B | 0x0E04 | 0x0E03 | 0x0E02 | 0x0E1F | 0x1016 | 0x007D | 0x0057 | 0x0058 | 0x0059 | 0x0026 | 0x3FDE | 0x3FFD
     )
 }
@@ -343,7 +343,8 @@ impl EmsmdbSession {
 
     pub(crate) async fn all_tags(&mut self, env: &Env, t: Target) -> Vec<PropTag> {
         match t {
-            Target::Logon => [0x3001u16, 0x0FFE, 0x0FFB, 0x661B, 0x661C, 0x6619, 0x340E, 0x340D, 0x66A1, 0x66C3, 0x666D]
+            Target::Logon => {
+                let mut out: Vec<PropTag> = [0x3001u16, 0x0FFE, 0x0FFB, 0x661B, 0x661C, 0x6619, 0x340E, 0x340D, 0x66A1, 0x66C3]
                 .iter()
                 .filter_map(|id| {
                     let tag = PropTag::new(*id, crate::props::pt::UNSPECIFIED);
@@ -352,7 +353,14 @@ impl EmsmdbSession {
                         _ => None,
                     }
                 })
-                .collect(),
+                .collect();
+                for id in [0x666D, 0x682D] {
+                    if let Some(v) = store_usage_property(env, PropTag::new(id, crate::props::pt::UNSPECIFIED)).await {
+                        out.push(PropTag::new(id, v.ptype()));
+                    }
+                }
+                out
+            }
             Target::Folder(id) => {
                 let Some(f) = env.folders.get(id).cloned() else { return Vec::new() };
                 let ov = env.store().folder_overlay(env.account(), id).await.map(|b| pv::from_blobs(&b)).unwrap_or_default();

@@ -120,7 +120,7 @@ exmail -c exmail.toml user auth anna@example.com local             # back to a n
   from the next sync, up to `[ldap.sync] interval_secs`; re-enabling clears it the same way) all give the same answer
   as a wrong password. A federated refusal still spends an Argon2 check so timing does not show
   the marker. Verified app passwords are cached for 10 minutes (rechecked against the stored list on every request,
-  so a revoke is immediate); a refused secret is remembered for 60 s, as in [active-directory.md](active-directory.md).
+  so a revoke is immediate, also for an Outlook connection that signed in with NTLM earlier); a refused secret is remembered for 60 s, as in [active-directory.md](active-directory.md).
 - **Audit.** `list` shows created, last use (at most once a minute per address) and the client address. Secrets and
   hashes are never logged.
 

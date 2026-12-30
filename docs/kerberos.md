@@ -52,9 +52,14 @@ starts over then). The server clock must be within 5 minutes of the domain's.
 
 ## Which mailbox
 
-The ticket names `user@AD.EXAMPLE.COM`. exmail takes that as the AD logon name and finds the mailbox as for `DOMAIN\user`
-logons: first the address `user@ad.example.com` when that domain is an accepted domain, else `user@<first accepted domain>`
-(the mailbox address, or an alias of it). A name with no mailbox, a service or machine principal (`HTTP/...`, `PC1$`) and a
+The ticket names `user@AD.EXAMPLE.COM`. `user` is the AD logon name (`sAMAccountName`), and the mailbox is the one of the AD user
+who has it, as the AD sync last read it (`[ldap.sync]`). For a mailbox whose logon name the sync has not read, `user` must be
+the primary address: `user@ad.example.com` when that domain is an accepted domain, else `user@<first accepted domain>`. An
+alias never matches, nor does the address of a mailbox that belongs to another AD user: `jsmith` can be one person's logon name
+and another's address. So **a user whose logon name is not the local part of the primary address needs the AD sync**. After an
+upgrade from a version that did not store the logon name, such a user can sign in with Kerberos again after the next sync
+(`exmail directory sync` does it at once). A logon name that several synchronised users have (more than one domain) is refused.
+A name with no mailbox, a service or machine principal (`HTTP/...`, `PC1$`) and a
 kind of mailbox that cannot log on (shared, room, equipment) get the normal 401. A disabled AD account cannot obtain a
 ticket from the DC, so there is nothing to check here.
 
@@ -71,6 +76,6 @@ Checked, as RFC 4120 `krb_rd_req`: ticket version, realm, service name, the serv
 INVALID flag, ticket start/end (5 minutes of skew), authenticator decrypted with the session key, client name equal in ticket
 and authenticator, authenticator time within 5 minutes, replay cache (in memory, 100000 entries, cleared on restart).
 
-Not done: the PAC is not read or verified (the mailbox is found by name, group SIDs are not needed); RC4-HMAC and DES keys;
+Not done: the PAC is not read or verified (Exchange finds the user by the SID in it; exmail by name, so a logon name moved to another user in AD counts from the next sync); RC4-HMAC and DES keys;
 channel bindings; per-message GSS protection (HTTP Negotiate does not use it). Key material and tickets are never logged;
 refusals are logged at info level with the reason.

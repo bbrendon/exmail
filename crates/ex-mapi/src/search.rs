@@ -105,9 +105,91 @@ fn has_sub(r: &Restriction) -> bool {
     }
 }
 
+/// The properties only the full-text index has. Outlook's "Find more on the server" and its searches without a local copy
+/// ask for `SearchAllIndexedProps`.
+const FULL_TEXT: [u16; 9] = [0x0EAB, 0x0EAC, 0x0EAD, 0x0EAF, 0x0EB1, 0x0EB2, 0x0EB3, 0x0EB4, 0x0EBE];
+
+fn uses_full_text(r: &Restriction) -> bool {
+    let mut tags = Vec::new();
+    r.tags(&mut tags);
+    tags.iter().any(|t| FULL_TEXT.contains(&t.id()))
+}
+
+/// The text of those properties for one message.
+#[derive(Default)]
+struct SearchText {
+    all: String,
+    subject: String,
+    body: String,
+    sender: String,
+    /// All recipients, To, Cc, Bcc.
+    recipients: [String; 4],
+}
+
+impl SearchText {
+    async fn of(env: &Env, iv: &mut ItemView) -> SearchText {
+        let mut t = SearchText { subject: iv.item.subject.clone(), ..Default::default() };
+        if let Some(PropValue::Unicode(b)) = iv.get(env, PropTag::new(0x1000, pt::UNICODE)).await {
+            t.body = b;
+        }
+        let add = |to: &mut String, name: &str, email: &str| {
+            for s in [name, email] {
+                to.push(' ');
+                to.push_str(s);
+            }
+        };
+        add(&mut t.sender, &iv.item.from_addr, "");
+        let mut names = String::new();
+        if let Some(doc) = iv.doc(env).await {
+            for p in doc.from.iter().chain(&doc.sender) {
+                add(&mut t.sender, &p.name, &p.email);
+            }
+            for (i, list) in [&doc.to, &doc.cc, &doc.bcc].into_iter().enumerate() {
+                for p in list {
+                    add(&mut t.recipients[i + 1], &p.name, &p.email);
+                }
+            }
+            doc.attachments.iter().for_each(|a| add(&mut names, &a.name, ""));
+        }
+        t.recipients[0] = t.recipients[1..].join(" ");
+        t.all = [t.subject.as_str(), &t.sender, &t.recipients[0], &t.body, &names, &iv.item.keywords.join(" ")].join(" ");
+        t
+    }
+
+    fn get(&self, id: u16) -> Option<&str> {
+        Some(match id {
+            0x0EAB | 0x0EAF => &self.all,
+            0x0EAC => &self.subject,
+            0x0EAD => &self.body,
+            0x0EB1..=0x0EB4 => &self.recipients[usize::from(id - 0x0EB1)],
+            0x0EBE => &self.sender,
+            _ => return None,
+        })
+    }
+}
+
+/// Collects the words every message the restriction accepts has in its text, for the text index, and the ones its categories
+/// may hold instead (the index does not know those). `false`: it accepts no message.
+fn required_words(r: &Restriction, terms: &mut Vec<ex_store::IndexTerm>, free: &mut Vec<String>) -> bool {
+    match r {
+        Restriction::And(v) => v.iter().all(|r| required_words(r, terms, free)),
+        Restriction::Count { inner, .. } => required_words(inner, terms, free),
+        Restriction::Content { fuzzy, tag, value } if FULL_TEXT.contains(&tag.id()) => {
+            let Some(q) = ex_rules::restrict::full_text_query(value, *fuzzy).filter(|q| !q.words.is_empty()) else { return false };
+            terms.extend(q.words.iter().filter_map(|w| ex_store::IndexTerm::new(w, q.prefix)));
+            if matches!(tag.id(), 0x0EAB | 0x0EAF) {
+                free.extend(q.words);
+            }
+            true
+        }
+        _ => true,
+    }
+}
+
 /// A message's values with its recipient rows as the `PidTagMessageRecipients` sub-objects.
 struct RowSource<'a> {
     vals: &'a [(PropTag, PropValue)],
+    text: Option<&'a SearchText>,
     recips: &'a [Vec<(PropTag, PropValue)>],
 }
 
@@ -122,6 +204,9 @@ impl ex_rules::restrict::PropSource for Row {
 impl ex_rules::restrict::PropSource for RowSource<'_> {
     fn get(&self, tag: PropTag) -> Option<PropValue> {
         MapSource(self.vals).get(tag)
+    }
+    fn full_text(&self, tag: PropTag) -> Option<&str> {
+        self.text?.get(tag.id())
     }
     fn sub_objects(&self, object: u32) -> Vec<Box<dyn ex_rules::restrict::PropSource>> {
         if object != 0x0E12 {
@@ -216,7 +301,14 @@ fn results_of<'a>(env: &'a Env, c: &'a SearchCriteria, depth: u32) -> std::pin::
         }
         let mut out: Vec<ItemView> = Vec::new();
         let mut seen: HashSet<i64> = HashSet::new();
-        for src in scope_folders(env, c) {
+        let scope = scope_folders(env, c);
+        if let Some(r) = &restriction
+            && uses_full_text(r)
+            && !scope.iter().any(|f| env.folders.search(*f).is_some())
+        {
+            return full_text_results(env, r, &tags, &scope).await;
+        }
+        for src in scope {
             let mut candidates: Vec<ItemView> = Vec::new();
             if env.folders.search(src).is_some() {
                 // Nested search: the scope folder's results; the restriction applies on top.
@@ -238,24 +330,94 @@ fn results_of<'a>(env: &'a Env, c: &'a SearchCriteria, depth: u32) -> std::pin::
                 if !seen.insert(iv.item.id) {
                     continue;
                 }
-                if let Some(r) = &restriction {
-                    let mut vals = Vec::with_capacity(tags.len());
-                    for t in &tags {
-                        if let Some(v) = iv.get(env, *t).await {
-                            vals.push((*t, v));
-                        }
-                    }
-                    // A recipient sub-restriction (Outlook's "sent to ..." criteria) reads the message's recipient rows.
-                    let recips = if has_sub(r) { recipient_rows(env, &mut iv).await } else { Vec::new() };
-                    if !r.matches(&RowSource { vals: &vals, recips: &recips }) {
-                        continue;
-                    }
+                if let Some(r) = &restriction
+                    && !accepts(env, r, &tags, &mut iv).await
+                {
+                    continue;
                 }
                 out.push(iv);
             }
         }
         out
     })
+}
+
+/// Whether the restriction accepts the message.
+async fn accepts(env: &Env, r: &Restriction, tags: &[PropTag], iv: &mut ItemView) -> bool {
+    let mut vals = Vec::with_capacity(tags.len());
+    for t in tags {
+        if let Some(v) = iv.get(env, *t).await {
+            vals.push((*t, v));
+        }
+    }
+    // A recipient sub-restriction (Outlook's "sent to ..." criteria) reads the message's recipient rows.
+    let recips = if has_sub(r) { recipient_rows(env, iv).await } else { Vec::new() };
+    let text = if uses_full_text(r) { Some(SearchText::of(env, iv).await) } else { None };
+    r.matches(&RowSource { vals: &vals, text: text.as_ref(), recips: &recips })
+}
+
+/// The hits of a full-text search without a count of its own.
+const MAX_FULL_TEXT_HITS: usize = 250;
+/// Messages read at a time.
+const FULL_TEXT_PAGE: usize = 200;
+
+/// The number in the restriction's `Count`.
+fn max_count(r: &Restriction) -> Option<usize> {
+    match r {
+        Restriction::Count { count, .. } => Some(usize::try_from(*count as i32).unwrap_or(0)),
+        Restriction::And(v) | Restriction::Or(v) => v.iter().find_map(max_count),
+        Restriction::Not(i) => max_count(i),
+        _ => None,
+    }
+}
+
+/// The messages of the scope a restriction on the full-text properties accepts, the last created ones if there are more than
+/// the limit (seen on the lab). The text index names the messages worth reading, so that a word is found without reading every
+/// message of a large mailbox.
+// The count is the limit, else MaxHitsForFullTextIndexSearches.
+async fn full_text_results(env: &Env, r: &Restriction, tags: &[PropTag], scope: &[i64]) -> Vec<ItemView> {
+    let limit = max_count(r).filter(|n| *n > 0).unwrap_or(MAX_FULL_TEXT_HITS);
+    let (mut terms, mut free) = (Vec::new(), Vec::new());
+    if !required_words(r, &mut terms, &mut free) {
+        return Vec::new();
+    }
+    let store = env.store();
+    let mut ids: Vec<i64> = match (store.search_candidates(env.account(), scope, &terms).await, store.search_beside_index(env.account(), scope, &free).await) {
+        (Ok(Some(hits)), Ok(beside)) => hits.into_iter().chain(beside).collect(),
+        _ => store.received_order(env.account(), scope).await.unwrap_or_default().into_iter().map(|(_, id)| id).collect(),
+    };
+    ids.sort_unstable_by(|a, b| b.cmp(a));
+    ids.dedup();
+    let mut creators: std::collections::HashMap<i64, std::collections::HashMap<i64, i64>> = Default::default();
+    let mut out = Vec::new();
+    'pages: for page in ids.chunks(FULL_TEXT_PAGE) {
+        let mut items = store.items_by_ids(env.account(), page).await.unwrap_or_default();
+        let mut overlays = store.item_overlays_by_ids(env.account(), page).await.unwrap_or_default();
+        for id in page {
+            let Some(it) = items.remove(id).filter(|it| !it.flags.contains(ex_store::Flags::ASSOCIATED)) else { continue };
+            // Only the messages the user may see (the contents table rule).
+            let mut creator = false;
+            if !env.access.full {
+                if let std::collections::hash_map::Entry::Vacant(e) = creators.entry(it.folder_id) {
+                    e.insert(store.folder_item_creators(env.account(), it.folder_id).await.unwrap_or_default());
+                }
+                creator = creators.get(&it.folder_id).and_then(|c| c.get(id)) == Some(&env.access.user);
+            }
+            if !env.message_allows(it.folder_id, creator, sd::VIEW_ITEM, true) {
+                continue;
+            }
+            let ov = overlays.remove(id).map(|b| crate::pv::from_blobs(&b)).unwrap_or_default();
+            let mut iv = ItemView::new(it, ov);
+            if accepts(env, r, tags, &mut iv).await {
+                out.push(iv);
+                if out.len() >= limit {
+                    break 'pages;
+                }
+            }
+        }
+    }
+    out.reverse();
+    out
 }
 
 /// Does the restriction reference something the store refuses? Same rules as RopRestrict on a contents table

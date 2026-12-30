@@ -267,7 +267,7 @@ fn submit_status(err: &SubmitError) -> i64 {
     match err {
         SubmitError::NoRecipients => 119,       // MessageHasNoRecipient
         SubmitError::InvalidRecipient(_) => 116, // MessageRecipientUnresolved
-        SubmitError::MessageTooLarge => 122,    // AttachmentIsTooLarge
+        SubmitError::MessageTooLarge => 120,
         SubmitError::InvalidMessage(_) => 107,  // InvalidMIME
         // Send-as denied and temporary failures: MailSubmissionFailed.
         // TODO(live): confirm which status Exchange returns to an EAS client for a send-as failure

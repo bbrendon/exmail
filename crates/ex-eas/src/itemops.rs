@@ -19,6 +19,10 @@ struct AttachmentPolicy {
 
 const ATTACHMENT_POLICY: AttachmentPolicy = AttachmentPolicy { enabled: true, max_size: None };
 
+/// What every operation of a device in quarantine is answered once its request has been parsed; the one that runs is the
+/// fetch of the quarantine mail.
+const QUARANTINED: i64 = 3;
+
 /// `GlobalSettings.MaxDocumentDataSize`.
 const MAX_DOCUMENT_DATA_SIZE: i64 = 10_240_000;
 
@@ -251,6 +255,9 @@ async fn move_conversation(ctx: &Ctx, op: &Element) -> Result<Element, Fail> {
     }
     let (Some(conv), Some(dst)) = (conversation, dst.filter(|d| !d.is_empty())) else { return Ok(reply(2, &None, &echoed)) };
     let conv = Some(conv);
+    if ctx.quarantined {
+        return Ok(reply(QUARANTINED, &conv, &echoed));
+    }
     let Some(folder) = folders::resolve(ctx, &dst).await? else { return Ok(reply(6, &conv, &echoed)) };
     // Live: any folder of the mailbox takes the conversation (a Calendar destination too: status 1).
     let want = conv.as_deref().unwrap_or_default();
@@ -274,6 +281,9 @@ async fn fetch(ctx: &Ctx, f: &Element, parts: &mut Vec<Vec<u8>>) -> Result<Eleme
     if store.eq_ignore_ascii_case("documentlibrary") {
         // A Fetch without LinkId is status 2. Links
         // (SharePoint, UNC) are not served by this server.
+        if let Some(link) = f.text_of(ex_wbxml::tags::documentlibrary::LINK_ID).filter(|l| ctx.quarantined && !l.is_empty()) {
+            return Ok(fail(QUARANTINED).with(Element::text(ex_wbxml::tags::documentlibrary::LINK_ID, link)));
+        }
         return Ok(fail(if f.has(ex_wbxml::tags::documentlibrary::LINK_ID) { 9 } else { 2 }));
     }
     if !store.eq_ignore_ascii_case("mailbox") {
@@ -314,6 +324,9 @@ async fn fetch(ctx: &Ctx, f: &Element, parts: &mut Vec<Vec<u8>>) -> Result<Eleme
                 }
                 _ => return Ok(fail_so_far(2)),
             }
+        }
+        if ctx.quarantined {
+            return Ok(fail(QUARANTINED));
         }
         if !ATTACHMENT_POLICY.enabled {
             return Err(Fail::new(axum::http::StatusCode::FORBIDDEN, 130));
@@ -454,6 +467,9 @@ async fn fetch(ctx: &Ctx, f: &Element, parts: &mut Vec<Vec<u8>>) -> Result<Eleme
     let Some(crate::serverid::Found { item, folder, short: item_short }) = crate::serverid::find_item(ctx, cid, sid).await? else {
         return Ok(fail(6));
     };
+    if ctx.quarantined && ctx.dev.abq_item().await? != Some(item.id) {
+        return Ok(fail(QUARANTINED));
+    }
     let n = ctx.dev.ensure_n(&item_short, item.id, ctx.version).await?;
     // The user is not IrmEnabled (this server has no
     // rights management): IRM_FeatureDisabled.
@@ -522,6 +538,9 @@ async fn empty_folder(ctx: &Ctx, e: &Element) -> Result<Element, Fail> {
         r
     };
     let Some(id) = cid.filter(|_| !bad) else { return Ok(reply(2)) };
+    if ctx.quarantined {
+        return Ok(reply(QUARANTINED));
+    }
     // An id that names no folder of this device is 6 (FolderNotFound / InvalidIDs / ObjectNotFound).
     let Some(folder) = folders::resolve(ctx, id).await? else {
         return Ok(reply(6));

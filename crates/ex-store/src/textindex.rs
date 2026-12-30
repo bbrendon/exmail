@@ -17,6 +17,7 @@
 //! * Every query joins `item` and filters on `account_id`, so a mailbox never sees another mailbox's rows.
 
 use crate::{Result, Store};
+use chrono::{DateTime, Utc};
 use std::collections::HashSet;
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -249,6 +250,59 @@ impl Store {
             out.extend(pending);
         }
         Ok(Some(out))
+    }
+
+    /// Delivery time and id of every item of the folders (no FAI), newest first. Read from an index alone
+    /// (`item_folder_received`), so it is cheap for a large mailbox; a search then reads the rows it needs.
+    pub async fn received_order(&self, account_id: i64, folder_ids: &[i64]) -> Result<Vec<(DateTime<Utc>, i64)>> {
+        let scope = serde_json::to_string(folder_ids).unwrap_or_default();
+        let mut out: Vec<(DateTime<Utc>, i64)> = sqlx::query_as(
+            "SELECT i.received_at, i.id FROM json_each(?2) f CROSS JOIN item i INDEXED BY item_folder_received \
+             WHERE i.account_id = ?1 AND i.folder_id = f.value AND (i.flags & 64) = 0",
+        )
+        .bind(account_id)
+        .bind(&scope)
+        .fetch_all(self.pool())
+        .await?;
+        out.sort_unstable_by(|a, b| b.cmp(a));
+        Ok(out)
+    }
+
+    /// The items of the folders a search has to look at besides [`Store::search_candidates`], because the index does not hold
+    /// what may match: the ones whose categories contain one of `words` (lowercase), and the ones that are no message (their
+    /// text is in the properties).
+    pub async fn search_beside_index(
+        &self,
+        account_id: i64,
+        folder_ids: &[i64],
+        words: &[String],
+    ) -> Result<Vec<i64>> {
+        let scope = serde_json::to_string(folder_ids).unwrap_or_default();
+        let mut out: Vec<i64> = sqlx::query_scalar(
+            "SELECT i.id FROM json_each(?2) f CROSS JOIN item i \
+             WHERE i.account_id = ?1 AND i.folder_id = f.value AND (i.flags & 64) = 0 AND i.blob IS NULL",
+        )
+        .bind(account_id)
+        .bind(&scope)
+        .fetch_all(self.pool())
+        .await?;
+        if words.is_empty() {
+            return Ok(out);
+        }
+        // Named, because the planner takes another index that needs every row read: this one covers the query.
+        let tagged: Vec<(i64, String)> = sqlx::query_as(
+            "SELECT i.id, i.keywords FROM json_each(?2) f CROSS JOIN item i INDEXED BY item_imap_list \
+             WHERE i.account_id = ?1 AND i.folder_id = f.value AND (i.flags & 64) = 0 AND i.blob IS NOT NULL AND i.keywords <> '[]'",
+        )
+        .bind(account_id)
+        .bind(&scope)
+        .fetch_all(self.pool())
+        .await?;
+        out.extend(tagged.into_iter().filter(|(_, k)| {
+            let k = k.to_lowercase();
+            words.iter().any(|w| k.contains(w.as_str()))
+        }).map(|(id, _)| id));
+        Ok(out)
     }
 
     /// Indexes up to `limit` pending items with an id above `after`; returns how many were looked at and the last id

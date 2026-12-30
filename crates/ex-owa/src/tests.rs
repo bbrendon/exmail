@@ -198,6 +198,13 @@ async fn forms_post_sets_cookies_and_redirects_to_the_destination() {
         "destination=https%3A%2F%2Fevil.example%2F&flags=4&username=alice&password=secret",
         "destination=%2F%2Fevil.example%2F&flags=4&username=alice&password=secret",
         "destination=&flags=4&username=alice&password=secret",
+        // What a browser reads as another host.
+        "destination=https%3A%2F%2Fevil.example%5C%40mail.example.test%2F&flags=4&username=alice&password=secret",
+        "destination=%2F%5Cevil.example%2F&flags=4&username=alice&password=secret",
+        "destination=%2F%2Fevil.example%2F%3F%3A%2F%2Fmail.example.test%2F&flags=4&username=alice&password=secret",
+        "destination=http%3A%2Fevil.example%2F%3F%3A%2F%2Fmail.example.test%2F&flags=4&username=alice&password=secret",
+        "destination=%2F%09%2Fevil.example%2F&flags=4&username=alice&password=secret",
+        "destination=javascript%3A%2F%2Fmail.example.test%2F%250aalert(1)&flags=4&username=alice&password=secret",
     ] {
         let r = send(&e, "POST", "/owa/auth.owa", &[("content-type", FORM)], body).await;
         assert_eq!(r.status, StatusCode::BAD_REQUEST, "{body}");
@@ -506,6 +513,40 @@ async fn service_errors_and_unknown_actions() {
     assert_ne!(r.json()["Body"]["ResponseMessages"]["Items"][0]["ResponseCode"], "NoError");
 }
 
+/// The session of an AD user ends when AD has a new password (`FbaModule` signs in with the cookie's password every time), and
+/// only what the user does renews it (`Utility.IsOwaUserActivityRequest`).
+#[tokio::test]
+async fn sessions_end_at_an_ad_password_change_and_only_activity_renews_them() {
+    let e = env().await;
+    let store = &e.state.store;
+    let id = store.account_by_address("alice@example.test").await.unwrap().unwrap().id;
+    let set = |v: &'static str| async move { store.set_attr(id, ex_store::attrs::PWD_LAST_SET, v, ex_store::Source::Ad).await.unwrap() };
+    set("133800000000000000").await;
+    let cookies = logon(&e, "alice@example.test", "secret", "4").await;
+    let get = |path: &'static str, cookies: String| {
+        let e = &e;
+        async move { send(e, "GET", path, &[("cookie", &cookies)], "").await }
+    };
+    assert_eq!(get("/owa/", cookies.clone()).await.status, StatusCode::OK);
+    // A session past half of its lifetime (issued long ago, still valid).
+    let key = crate::session::key(&e.state.config.data_dir);
+    let tag = crate::session::current_tag(store, &store.account(id).await.unwrap()).await.unwrap();
+    let now = crate::session::now();
+    let cadata = crate::session::seal(&key, "cadata", &format!("{id}|{}|4|{tag}", now - 30_000));
+    let ttl = crate::session::seal(&key, "cadataTTL", &format!("{}|4|{id}", now + 600));
+    let old = format!("cadata={cadata}; cadataTTL={ttl}; cadataSig={}", crate::session::mac(&key, "cadataSig", &cadata));
+    let renewed = |r: &Resp| r.cookies().iter().any(|(k, _)| k == "cadata");
+    assert!(renewed(&get("/owa/", old.clone()).await));
+    let r = get("/owa/?UA=0", old.clone()).await;
+    assert!(r.status == StatusCode::OK && !renewed(&r));
+    set("133900000000000000").await;
+    for c in [cookies, old] {
+        let r = get("/owa/", c).await;
+        assert_eq!(r.status, StatusCode::FOUND);
+        assert!(r.header("location").contains("/owa/auth/logon.aspx"), "{}", r.header("location"));
+    }
+}
+
 /// A mailbox without a culture goes through `languageselection.aspx` and `lang.owa` once; afterwards its culture and
 /// time zone are what the boot data says (and what EWS clients see in `OWA.UserOptions`).
 #[tokio::test]
@@ -546,6 +587,8 @@ async fn language_selection_sets_culture_and_time_zone_per_mailbox() {
     assert_eq!(post("localeName=de-DE&tzid=W.+Europe+Standard+Time&X-OWA-CANARY=nope".into()).await.status.as_u16(), 449);
     assert_eq!(post(format!("localeName=xx-XX&tzid=UTC&X-OWA-CANARY={canary}")).await.status, StatusCode::BAD_REQUEST);
     assert_eq!(post(format!("localeName=de-DE&tzid=Nowhere&X-OWA-CANARY={canary}")).await.status, StatusCode::BAD_REQUEST);
+    let r = post(format!("destination=%2F%5Cevil.example%2F&localeName=de-de&tzid=W.+Europe+Standard+Time&X-OWA-CANARY={canary}")).await;
+    assert_eq!((r.status, r.header("location")), (StatusCode::FOUND, "/owa/"));
     let r = post(format!("destination=https%3A%2F%2Fevil.example%2F&localeName=de-de&tzid=W.+Europe+Standard+Time&saveLanguageAndTimezone=1&X-OWA-CANARY={canary}")).await;
     assert_eq!((r.status, r.header("location")), (StatusCode::FOUND, "/owa/"));
     assert!(r.cookies().contains(&("mkt".to_owned(), "de-DE".to_owned())));
@@ -729,6 +772,11 @@ async fn new_mail_is_pushed_on_the_pending_get() {
     let cid = r.json()["cid"].as_str().unwrap().to_owned();
     assert_eq!(r.json()["syncFnshRq"], 0);
     let path = format!("/owa/ev.owa2?ns=PendingRequest&ev=PendingNotificationRequest&UA=0&cid={cid}&brwnm=chrome&n=1");
+    // The GET needs the canary (`OwaRequestHandler.IsRequestWithCanary`, Oeh): a link from another site cannot open the channel.
+    for p in [path.clone(), format!("{path}&X-OWA-CANARY={a_canary}")] {
+        assert_eq!(send(&e, "GET", &p, &[("cookie", &bob)], "").await.status.as_u16(), 449, "{p}");
+    }
+    let path = format!("{path}&X-OWA-CANARY={b_canary}");
     let req = Request::builder().method("GET").uri(path).header("host", "mail.example.test").header("cookie", &bob).body(Body::empty()).unwrap();
     let resp = handle(e.state.clone(), req).await;
     assert_eq!(resp.status(), StatusCode::OK);
@@ -936,8 +984,7 @@ async fn apply_conversation_action_sets_read_state_and_deletes() {
 }
 
 /// "Assign policy": the configuration lists the delete tags, the client's own requests put a tag on a message, a
-/// conversation and a folder, and the reading pane gets the tag and the date. Archive tags are a known difference
-/// (analysis/124): not listed, clearing is answered as done, setting one is refused.
+/// conversation and a folder, and the reading pane gets the tag and the date. The same for archive tags (analysis/126).
 #[tokio::test]
 async fn retention_tags_are_offered_and_assigned_the_way_the_client_does_it() {
     let e = env().await;
@@ -955,7 +1002,8 @@ async fn retention_tags_are_offered_and_assigned_the_way_the_client_does_it() {
         &["New-RetentionPolicyTag", "week", "-Type", "Personal", "-RetentionEnabled", "$true", "-AgeLimitForRetention", "7", "-RetentionAction", "DeleteAndAllowRecovery"][..],
         &["New-RetentionPolicyTag", "month", "-Type", "Personal", "-RetentionEnabled", "$true", "-AgeLimitForRetention", "30", "-RetentionAction", "PermanentlyDelete"],
         &["New-RetentionPolicyTag", "old", "-Type", "Personal", "-RetentionEnabled", "$true", "-AgeLimitForRetention", "365", "-RetentionAction", "MoveToArchive"],
-        &["New-RetentionPolicy", "p", "-RetentionPolicyTagLinks", "week,month,old"],
+        &["New-RetentionPolicyTag", "stay", "-Type", "Personal", "-RetentionEnabled", "$false", "-AgeLimitForRetention", "365", "-RetentionAction", "MoveToArchive"],
+        &["New-RetentionPolicy", "p", "-RetentionPolicyTagLinks", "week,month,old,stay"],
         &["Set-Mailbox", "alice", "-RetentionPolicy", "p"],
     ] {
         let line: Vec<String> = line.iter().map(|s| (*s).to_owned()).collect();
@@ -963,6 +1011,11 @@ async fn retention_tags_are_offered_and_assigned_the_way_the_client_does_it() {
     }
     let alice = store.account_by_address("alice@example.test").await.unwrap().unwrap().id;
     ex_directory::mrm::run_mailbox(store, alice, chrono::Utc::now()).await.unwrap();
+    // Exchange filters no tag by the mailbox having an archive (`GetOwaUserConfiguration.GetPolicyTags`).
+    let without = logon(&e, "alice@example.test", "secret", "4").await;
+    let (c, k) = get_canary(&e, &without).await;
+    let cfg = service(&e, &c, &k, "GetOwaUserConfiguration", &json!({})).await.json();
+    assert_eq!((cfg["SessionSettings"]["HasArchive"].clone(), cfg["RetentionPolicyTags"].as_array().unwrap().len()), (json!(false), 4));
     store.enable_archive(alice, None, "Online Archive - alice").await.unwrap();
     let inbox = store.folder_by_role(alice, ex_store::FolderRole::Inbox).await.unwrap().id;
     store.append_message(alice, inbox, b"Subject: keep me\r\n\r\nbody\r\n", ex_store::Flags::default(), &[], None).await.unwrap();
@@ -979,14 +1032,20 @@ async fn retention_tags_are_offered_and_assigned_the_way_the_client_does_it() {
     let tags = cfg["RetentionPolicyTags"].as_array().unwrap();
     let mut names: Vec<&str> = tags.iter().map(|t| t["DisplayName"].as_str().unwrap()).collect();
     names.sort_unstable();
-    assert_eq!(names, ["month", "week"], "{tags:?}");
+    assert_eq!(names, ["month", "old", "stay", "week"], "{tags:?}");
+    // "Never move to archive" is an archive tag by its action; `RetentionActionType.MoveToArchive`.
+    for name in ["old", "stay"] {
+        let t = tags.iter().find(|t| t["DisplayName"] == name).unwrap();
+        assert_eq!((t["IsArchive"].clone(), t["IsVisible"].clone(), t["Type"].clone()), (json!(true), json!(true), json!(17)), "{t}");
+    }
+    let stay = tags.iter().find(|t| t["DisplayName"] == "stay").unwrap()["RetentionId"].as_str().unwrap().to_owned();
     let week = tags.iter().find(|t| t["DisplayName"] == "week").unwrap();
     // `ElcFolderType.Personal`, `RetentionActionType.DeleteAndAllowRecovery`.
     assert_eq!((week["Type"].clone(), week["RetentionAction"].clone(), week["RetentionPeriod"].clone()), (json!(17), json!(3), json!(7)));
     assert_eq!((week["IsVisible"].clone(), week["IsArchive"].clone(), week["Description"].clone()), (json!(true), json!(false), Value::Null));
     let week = week["RetentionId"].as_str().unwrap().to_owned();
     let month = tags.iter().find(|t| t["DisplayName"] == "month").unwrap()["RetentionId"].as_str().unwrap().to_owned();
-    let old = store.mrm_config(alice).await.unwrap().unwrap().tags.iter().find(|t| t.name == "old").unwrap().retention_id.to_string();
+    let old = tags.iter().find(|t| t["DisplayName"] == "old").unwrap()["RetentionId"].as_str().unwrap().to_owned();
 
     let folder_id = |name: &str| json!({"__type": "DistinguishedFolderId:#Exchange", "Id": name});
     let listed = first(&call("FindItem", json!({"__type": "FindItemRequest:#Exchange", "ItemShape": {"__type": "ItemResponseShape:#Exchange", "BaseShape": "IdOnly"},
@@ -1005,6 +1064,7 @@ async fn retention_tags_are_offered_and_assigned_the_way_the_client_does_it() {
         let part = first(&conv)["Conversation"]["ConversationNodes"][0]["Items"][0].clone();
         assert_eq!(part["PolicyTag"], got["PolicyTag"], "{part}");
         assert_eq!(part["RetentionDate"], got["RetentionDate"], "{part}");
+        assert_eq!(part["ArchiveTag"], got["ArchiveTag"], "{part}");
         (got["PolicyTag"].clone(), got["RetentionDate"].is_string())
     };
     assert_eq!(pane().await, (Value::Null, false));
@@ -1021,6 +1081,21 @@ async fn retention_tags_are_offered_and_assigned_the_way_the_client_does_it() {
     let id = store.items(alice, inbox).await.unwrap()[0].id;
     assert_eq!(store.item_retention(alice, id).await.unwrap().period, Some(7));
 
+    // The archive tag of one message, and what the list view's shape (`MailListItem`) answers of it.
+    let archive_of_row = async || {
+        first(&call("FindItem", json!({"__type": "FindItemRequest:#Exchange", "ItemShape": {"__type": "ItemResponseShape:#Exchange", "BaseShape": "IdOnly"},
+            "ShapeName": "MailListItem", "Traversal": "Shallow", "ParentFolderIds": [folder_id("inbox")]})).await)["RootFolder"]["Items"][0]["ArchiveTag"]
+            .clone()
+    };
+    let r = call("UpdateItem", update_item(json!({"__type": "SetItemField:#Exchange", "Path": uri("ItemArchiveTag"),
+        "Item": {"__type": "Message:#Exchange", "ArchiveTag": tag_value(&stay)}}))).await;
+    assert_eq!(first(&r)["ResponseCode"], "NoError", "{r}");
+    assert_eq!(archive_of_row().await, json!({"IsExplicit": true, "Value": stay}));
+    // "Use parent folder policy" of one message.
+    let r = call("UpdateItem", update_item(json!({"__type": "DeleteItemField:#Exchange", "Path": uri("ItemArchiveTag")}))).await;
+    assert_eq!(first(&r)["ResponseCode"], "NoError", "{r}");
+    assert_eq!(archive_of_row().await, Value::Null);
+
     let apply = |kind: u8, tag: Option<&str>| {
         let mut a = json!({"__type": "ConversationAction:#Exchange", "Action": "SetRetentionPolicy", "ConversationId": {"__type": "ItemId:#Exchange", "Id": conversation.clone()},
             "ContextFolderId": {"__type": "TargetFolderId:#Exchange", "BaseFolderId": folder_id("inbox")}, "RetentionPolicyType": kind});
@@ -1032,11 +1107,17 @@ async fn retention_tags_are_offered_and_assigned_the_way_the_client_does_it() {
     let r = call("ApplyConversationAction", apply(0, Some(&month))).await;
     assert_eq!(first(&r)["ResponseCode"], "NoError", "{r}");
     assert_eq!(pane().await.0["Value"], json!(month));
-    // Archiving by tag: clearing is done (nothing can be set), setting is refused; neither touches the delete tag.
+    // Archiving by tag: no tag is refused as for deletion, an archive tag is stored; neither touches the delete tag.
     let r = call("ApplyConversationAction", apply(1, None)).await;
-    assert_eq!(first(&r)["ResponseCode"], "NoError", "{r}");
+    assert_eq!(r["ResponseCode"], "ErrorInternalServerError", "{r}");
     let r = call("ApplyConversationAction", apply(1, Some(&old))).await;
-    assert_eq!(first(&r)["ResponseCode"], "ErrorInvalidOperation", "{r}");
+    assert_eq!(first(&r)["ResponseCode"], "NoError", "{r}");
+    assert_eq!(archive_of_row().await, json!({"IsExplicit": true, "Value": old}));
+    // The "Assign policy" menu reads the tick from the conversation's answer after a reload.
+    let conv = first(&call("GetConversationItems", json!({"__type": "GetConversationItemsRequest:#Exchange",
+        "Conversations": [{"__type": "ConversationRequestType:#Exchange", "ConversationId": {"__type": "ItemId:#Exchange", "Id": conversation.clone()}}],
+        "ItemShape": {"__type": "ItemResponseShape:#Exchange", "BaseShape": "IdOnly"}, "ShapeName": "ItemPart", "SortOrder": "DateOrderDescending"})).await);
+    assert_eq!(conv["Conversation"]["ConversationNodes"][0]["Items"][0]["ArchiveTag"], json!({"IsExplicit": true, "Value": old}), "{conv}");
     assert_eq!(pane().await.0["Value"], json!(month));
     // Lab: "use parent folder policy" on a conversation is refused by Exchange too (`PolicyTagSetter` with no tag).
     let r = call("ApplyConversationAction", apply(0, None)).await;
@@ -1065,8 +1146,25 @@ async fn retention_tags_are_offered_and_assigned_the_way_the_client_does_it() {
         "AdditionalProperties": [{"__type": "ExtendedPropertyUri:#Exchange", "PropertyTag": "0x301d", "PropertyType": "Integer"}]}, "FolderIds": [folder_id("inbox")]})).await)["Folders"][0]["ExtendedProperty"][0]["Value"]
         .clone();
     assert_eq!(flags, json!("137"));
+    let folder_archive = async || {
+        first(&call("GetFolder", json!({"__type": "GetFolderRequest:#Exchange", "FolderShape": {"__type": "FolderResponseShape:#Exchange", "BaseShape": "IdOnly"},
+            "ShapeName": "Folder", "FolderIds": [folder_id("inbox")]})).await)["Folders"][0]["ArchiveTag"]
+            .clone()
+    };
+    let r = call("UpdateFolder", update_folder(json!({"__type": "SetFolderField:#Exchange", "Path": uri("FolderArchiveTag"),
+        "Folder": {"__type": "Folder:#Exchange", "ArchiveTag": tag_value(&old)}}))).await;
+    assert_eq!(first(&r)["ResponseCode"], "NoError", "{r}");
+    assert_eq!(folder_archive().await, json!({"IsExplicit": true, "Value": old}));
     let r = call("UpdateFolder", update_folder(json!({"__type": "DeleteFolderField:#Exchange", "Path": uri("FolderArchiveTag")}))).await;
     assert_eq!(first(&r)["ResponseCode"], "NoError", "{r}");
+    assert_eq!(folder_archive().await, Value::Null);
+    // A default folder's menu names it by its distinguished id.
+    let by_name = json!({"__type": "UpdateFolderRequest:#Exchange", "FolderChanges": [{"__type": "FolderChange:#Exchange",
+        "FolderId": folder_id("inbox"), "Updates": [{"__type": "SetFolderField:#Exchange", "Path": uri("FolderArchiveTag"),
+        "Folder": {"__type": "Folder:#Exchange", "ArchiveTag": tag_value(&stay)}}]}]});
+    let r = call("UpdateFolder", by_name).await;
+    assert_eq!(first(&r)["ResponseCode"], "NoError", "{r}");
+    assert_eq!(folder_archive().await, json!({"IsExplicit": true, "Value": stay}));
     assert_eq!(folder_tag().await["Value"], json!(month));
     let r = call("UpdateFolder", update_folder(json!({"__type": "DeleteFolderField:#Exchange", "Path": uri("FolderPolicyTag")}))).await;
     assert_eq!(first(&r)["ResponseCode"], "NoError", "{r}");

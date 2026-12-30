@@ -119,13 +119,13 @@ async fn public_folders_for_connectwise() {
     assert_eq!(codes(&d), vec!["NoError"], "{text}");
     let item = first(&d, "ItemId").attr("Id").unwrap().to_owned();
     assert_eq!(&B64.decode(&item).unwrap()[..2], &[0, 2]);
-    // cwsync impersonating cwsync itself: the same rights.
+    cmd(&e, "New-ManagementRoleAssignment -Role ApplicationImpersonation -User cwsync@example.test").await.unwrap();
+    // cwsync impersonating cwsync itself (the role is needed for that too): the same rights.
     let d = call_imp(&e, "cwsync@example.test", Some("cwsync@example.test"), &create_contact(&fid, "Bea")).await;
     assert_eq!(codes(&d), vec!["NoError"], "{d:?}");
     let (_, text, d) = call_as(&e, "carol@example.test", &create_contact(&fid, "Cy")).await;
     assert_eq!(codes(&d), vec!["ErrorAccessDenied"], "{text}");
     // ApplicationImpersonation: the request runs with the rights of the impersonated user, not cwsync's Owner.
-    cmd(&e, "New-ManagementRoleAssignment -Role ApplicationImpersonation -User cwsync@example.test").await.unwrap();
     let d = call_imp(&e, "cwsync@example.test", Some("carol@example.test"), &create_contact(&fid, "Cy")).await;
     assert_eq!(codes(&d), vec!["ErrorAccessDenied"], "{d:?}");
     cmd(&e, "Add-PublicFolderClientPermission -Identity \\CRM_Contacts -User carol@example.test -AccessRights Author").await.unwrap();

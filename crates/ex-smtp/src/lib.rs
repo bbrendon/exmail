@@ -5,6 +5,7 @@ mod agent_loop;
 pub mod assist;
 mod autoreply;
 mod inbox_rules;
+pub use inbox_rules::mailbox_zone;
 mod journal;
 pub mod moderation;
 mod focused;
@@ -262,7 +263,7 @@ pub async fn run_queue_with(state: AppState, opts: QueueOptions) -> anyhow::Resu
     queue::run_with(state, opts).await
 }
 
-pub use delivery::{SubmitError, Vote};
+pub use delivery::{SubmitError, Vote, store_size};
 pub use tnef::{encode_vote as encode_tnef_vote, vote_of_mime};
 pub use moderation::{item_decision, Decision, item_option_data, item_options, item_vote, verb_option_data, verb_options};
 

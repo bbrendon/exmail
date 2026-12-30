@@ -390,21 +390,24 @@ fn bad_token(r: &Req, detail: &str) -> Response {
     error_redirect(r, "WrongAudienceUriOrBadSigningCert", detail)
 }
 
+/// The assertion of a sign-in response, signed by one of the trusted certificates.
+fn read_token(wresult: &str, thumbprints: &[String], now: i64) -> Result<xmlsig::Verified, String> {
+    let doc = xmlsig::Doc::parse(wresult.as_bytes()).map_err(|e| format!("ID3000: The wresult is not valid: {}", e.0))?;
+    xmlsig::check_unique_ids(&doc).map_err(|e| e.0)?;
+    let (assertion, id) = saml::find_assertion(&doc).map_err(|e| e.0)?;
+    xmlsig::verify_enveloped(&doc, assertion, &id, thumbprints, now).map_err(|e| e.0)
+}
+
 /// `WSFederationAuthenticationModule.SignInWithResponseMessage` with Exchange's handlers.
 async fn sign_in(r: &Req, a: &Active, wresult: &str, wctx: &str) -> Response {
     let t = now();
     // 1. Read the response: the assertion, signed by a trusted certificate (WIF reads and verifies the signature in ReadToken).
-    let doc = match xmlsig::Doc::parse(wresult.as_bytes()) {
-        Ok(d) => d,
-        Err(e) => return bad_token(r, &format!("ID3000: The wresult is not valid: {}", e.0)),
-    };
-    let (assertion, id) = match xmlsig::check_unique_ids(&doc).and_then(|()| saml::find_assertion(&doc)) {
-        Ok(x) => x,
-        Err(e) => return bad_token(r, &e.0),
-    };
-    let verified = match xmlsig::verify_enveloped(&doc, assertion, &id, &a.thumbprints, t) {
-        Ok(v) => v,
-        Err(e) => return bad_token(r, &e.0),
+    // On a thread for such work: anyone can send one, and the threads that serve the connections must not wait for it.
+    let (text, thumbprints) = (wresult.to_owned(), a.thumbprints.clone());
+    let verified = match tokio::task::spawn_blocking(move || read_token(&text, &thumbprints, t)).await {
+        Ok(Ok(v)) => v,
+        Ok(Err(e)) => return bad_token(r, &e),
+        Err(e) => return bad_token(r, &format!("reading the token failed: {e}")),
     };
     // 2. `AdfsFederationAuthModule_SecurityTokenReceived`: the assertion must not be older than the time windows (IssueInstant).
     let issued = match saml::issue_instant(&verified.canonical) {
@@ -448,7 +451,13 @@ async fn sign_in(r: &Req, a: &Active, wresult: &str, wctx: &str) -> Response {
         return bad_token(r, "ID4223: The assertion has already ended.");
     }
     let key = r.key();
-    let pwtag = session::password_tag(acct.password_hash.as_deref());
+    let pwtag = match session::current_tag(&r.state.store, &acct).await {
+        Ok(t) => t,
+        Err(e) => {
+            tracing::error!(error = %e, "store error in the AD FS sign-in");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    };
     let mut resp = redirect(StatusCode::FOUND, &target.replace('\n', "%0A"));
     for (n, v) in session::issue(&key, acct.id, &pwtag, session::FLAG_ADFS, life as u64) {
         set_cookie(&mut resp, n, &v);

@@ -306,7 +306,7 @@ pub fn should_return_oauth_disabled_hint(org: &OAuthOrgRec, domain_accepted: boo
 /// allows: every caller (`ProxyModule.IsLegacyAuthAllowed`, `ProtocolUser.Configure`) blocks only on
 /// `AuthBlockStatus.Deny`. A directory read that FAILS is different: `AuthPolicyEvaluator`, `AuthPolicyRepo` and
 /// `AuthPolicyLoader` catch nothing, so the exception reaches the caller; hence the store error is returned here.
-pub async fn policy_for_checked(
+pub async fn policy_for(
     store: &Store,
     account_id: i64,
 ) -> Result<Option<AuthPolicyRec>, ex_store::Error> {
@@ -324,13 +324,6 @@ pub async fn policy_for_checked(
     Ok(all.into_iter().find(|p| p.name.eq_ignore_ascii_case(&name)))
 }
 
-/// [`policy_for_checked`] for the HTTP layer, which is unchanged: a failed read allows there.
-/// (`ProxyModule.OnPostAuthenticateInternal` answers 500 `DomainControllerNotReachable` when the check throws a
-/// `SystemException`; whether a directory failure is one could not be derived.)
-pub async fn policy_for(store: &Store, account_id: i64) -> Option<AuthPolicyRec> {
-    policy_for_checked(store, account_id).await.ok().flatten()
-}
-
 /// Is a password logon of this mailbox refused by its authentication policy for POP/IMAP (`"Imap"`, `"Pop"`)?
 /// `Err`: the policy could not be read.
 // ResponseFactory.ConfigureUser after the password was verified; it fails like a wrong password. ConfigureUser runs
@@ -341,24 +334,21 @@ pub async fn legacy_auth_blocked(
     name: &str,
 ) -> Result<bool, ex_store::Error> {
     Ok(!is_legacy_auth_allowed_for(
-        policy_for_checked(store, account_id).await?.as_ref(),
+        policy_for(store, account_id).await?.as_ref(),
         name,
     ))
 }
 
 /// `IsModernAuthAllowedOrgLevel`: the organization's default policy, for a request that names no user.
-pub async fn org_policy(store: &Store) -> Option<AuthPolicyRec> {
-    let name = store
-        .oauth_org()
-        .await
-        .ok()?
-        .default_authentication_policy?;
-    store
+pub async fn org_policy(store: &Store) -> Result<Option<AuthPolicyRec>, ex_store::Error> {
+    let Some(name) = store.oauth_org().await?.default_authentication_policy else {
+        return Ok(None);
+    };
+    Ok(store
         .auth_policies()
-        .await
-        .ok()?
+        .await?
         .into_iter()
-        .find(|p| p.name.eq_ignore_ascii_case(&name))
+        .find(|p| p.name.eq_ignore_ascii_case(&name)))
 }
 
 /// The answer for a request without a token (`OAuthHttpModule.PerformTokenTriage`): `Err` is the 401 with
@@ -390,8 +380,10 @@ pub async fn triage_without_token(
                 .any(|d| d.eq_ignore_ascii_case(domain));
             let policy = match store.account_by_address(u).await {
                 Ok(Some(a)) => policy_for(store, a.id).await,
-                _ => org_policy(store).await,
-            };
+                Ok(None) => org_policy(store).await,
+                Err(e) => Err(e),
+            }
+            .map_err(internal)?;
             if should_return_oauth_disabled_hint(&set.org, accepted)
                 || !is_modern_auth_allowed(policy.as_ref(), protocol)
             {
@@ -399,7 +391,8 @@ pub async fn triage_without_token(
             }
         }
         _ => {
-            if !is_modern_auth_allowed(org_policy(store).await.as_ref(), protocol) {
+            let policy = org_policy(store).await.map_err(internal)?;
+            if !is_modern_auth_allowed(policy.as_ref(), protocol) {
                 return Err(not_available(host));
             }
         }
@@ -450,18 +443,21 @@ struct KeyState {
     certs: Vec<String>,
     rsa: Vec<RsaKeyRec>,
     next_fetch: i64,
+    /// Fetches made so far, whatever came of them.
+    fetches: u64,
     fetch_count: u32,
     successes: VecDeque<i64>,
     signature_failed: bool,
 }
 
 impl KeyState {
-    fn new(s: &AuthServerRec, now: i64) -> Self {
-        // The cmdlet fetched the keys when the server was configured.
+    fn new(s: &AuthServerRec) -> Self {
+        // The keys the cmdlet stored serve until that fetch succeeds.
         KeyState {
             certs: s.certificates.clone(),
             rsa: s.rsa_keys.clone(),
-            next_fetch: now + REFRESH_INTERVAL,
+            next_fetch: 0,
+            fetches: 0,
             fetch_count: 0,
             successes: VecDeque::new(),
             signature_failed: false,
@@ -487,6 +483,7 @@ impl KeyState {
     }
 
     fn post_fetch(&mut self, ok: bool, now: i64) {
+        self.fetches += 1;
         if ok {
             self.successes.push_back(now);
             while self.successes.len() > 3 {
@@ -508,6 +505,8 @@ struct ServerSet {
     servers: Vec<AuthServerRec>,
     org: OAuthOrgRec,
     keys: Vec<Mutex<KeyState>>,
+    /// Held while keys are fetched: requests that come meanwhile wait for the result instead of fetching too.
+    fetching: tokio::sync::Mutex<()>,
 }
 
 struct Loaded {
@@ -537,6 +536,7 @@ impl OAuthState {
             servers: Vec::new(),
             org: OAuthOrgRec::default(),
             keys: Vec::new(),
+            fetching: Default::default(),
         });
         OAuthState {
             poll,
@@ -565,7 +565,6 @@ impl OAuthState {
         }
         let servers = store.auth_servers().await?;
         let org = store.oauth_org().await?;
-        let now = now_secs();
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         // Keep what was fetched for a server that did not change.
         let keys = servers
@@ -580,11 +579,11 @@ impl OAuthState {
                 });
                 let st = old
                     .and_then(|i| g.set.keys[i].lock().ok().map(|k| k.clone()))
-                    .unwrap_or_else(|| KeyState::new(s, now));
+                    .unwrap_or_else(|| KeyState::new(s));
                 Mutex::new(st)
             })
             .collect();
-        let set = Arc::new(ServerSet { servers, org, keys });
+        let set = Arc::new(ServerSet { servers, org, keys, fetching: Default::default() });
         g.rev = Some(rev);
         g.checked = Some(Instant::now());
         g.set = set.clone();
@@ -598,18 +597,20 @@ impl OAuthState {
 
     /// Fetches the keys of every server whose refresh is due.
     async fn refresh_due(&self, set: &ServerSet) {
+        let due = |i: usize| set.keys[i].lock().unwrap_or_else(|e| e.into_inner()).need_fetch_now(now_secs());
         for (i, s) in set.servers.iter().enumerate() {
-            if !s.enabled || s.auth_metadata_url.is_empty() {
+            if !s.enabled || s.auth_metadata_url.is_empty() || !due(i) {
+                continue;
+            }
+            // Whoever waited here for another request's fetch takes its result, a failed one too: with the metadata away
+            // every waiter would otherwise sit out a timeout of its own, one after the other.
+            let made = |i: usize| set.keys[i].lock().unwrap_or_else(|e| e.into_inner()).fetches;
+            let before = made(i);
+            let _one = set.fetching.lock().await;
+            if made(i) != before || !due(i) {
                 continue;
             }
             let now = now_secs();
-            if !set.keys[i]
-                .lock()
-                .map(|k| k.need_fetch_now(now))
-                .unwrap_or(false)
-            {
-                continue;
-            }
             let r = fetch_signing_keys(&s.auth_metadata_url, &FetchOptions::default()).await;
             let mut k = set.keys[i].lock().unwrap_or_else(|e| e.into_inner());
             match r {
@@ -1304,9 +1305,12 @@ mod tests {
     #[test]
     fn key_refresh_follows_the_online_certificate_provider() {
         let s = AuthServerRec::default();
-        let mut k = KeyState::new(&s, 1000);
+        let mut k = KeyState::new(&s);
+        // The first use fetches: the stored keys may have been retired while the server was down.
+        assert!(k.need_fetch_now(1000));
+        k.next_fetch = 1000 + REFRESH_INTERVAL;
         assert!(!k.need_fetch_now(1000 + 10));
-        assert!(k.need_fetch_now(1000 + REFRESH_INTERVAL));
+        assert!(k.need_fetch_now(1000 + REFRESH_INTERVAL + 1));
         // A signature failure forces a fetch while fewer than 3 succeeded in the interval.
         k.signature_failed = true;
         assert!(k.need_fetch_now(1010));
@@ -1324,7 +1328,8 @@ mod tests {
         );
         assert!(k.need_fetch_now(1010 + REFRESH_INTERVAL));
         // A failed fetch is retried (up to 3 times), then waits for the interval.
-        let mut k = KeyState::new(&s, 0);
+        let mut k = KeyState::new(&s);
+        k.next_fetch = REFRESH_INTERVAL;
         k.post_fetch(false, 5);
         assert!(k.need_fetch_now(6));
         k.post_fetch(false, 6);

@@ -54,6 +54,7 @@ async fn start_source() -> Server {
     let config = Config::from_toml(&format!("hostname = \"mail.example.test\"\ndomains = [\"example.test\"]\ndata_dir = {:?}\n", dir.path())).unwrap();
     let store = Store::open(dir.path()).await.unwrap();
     store.create_account(ADDR, "Alice Example", Some(&ex_auth::hash_password(PW))).await.unwrap();
+    crate::grant_impersonation(&store, ADDR).await;
     let archive_id: ArchiveId = Default::default();
     let state = AppState { config: Arc::new(config), store: store.clone(), tls: None };
     let app = Router::new()

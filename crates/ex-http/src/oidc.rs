@@ -19,6 +19,9 @@ use std::{
 /// Clock skew allowed for `exp`, `iat` and `nbf`.
 const SKEW_SECS: u64 = 60;
 const META_TTL: Duration = Duration::from_secs(3600);
+/// How long a failed discovery stands. Sign-ins wait for each other here, so without it each of them would wait for a
+/// timeout of its own, one after the other, while the provider is away.
+const META_RETRY: Duration = Duration::from_secs(10);
 /// Fewest time between two JWKS downloads caused by unknown key ids (a client cannot make us fetch in a loop).
 pub const JWKS_MIN_REFETCH: Duration = Duration::from_secs(30);
 const MAX_TOKEN_LEN: usize = 16 * 1024;
@@ -55,6 +58,8 @@ enum KeyMaterial {
 #[derive(Default)]
 struct Cache {
     meta: Option<(Meta, Instant)>,
+    /// The last failed discovery: not tried again for [`META_RETRY`].
+    failed: Option<(String, Instant)>,
     keys: Vec<Jwk>,
     keys_at: Option<Instant>,
 }
@@ -99,14 +104,22 @@ pub async fn meta(cfg: &Oidc) -> Result<Meta, String> {
     {
         return Ok(m.clone());
     }
-    match fetch_meta(cfg).await {
-        Ok(m) => {
-            c.meta = Some((m.clone(), Instant::now()));
-            Ok(m)
-        }
-        // A provider that is briefly away does not end the logins that only need the endpoints.
-        Err(e) => c.meta.as_ref().map(|(m, _)| m.clone()).ok_or(e),
-    }
+    let error = match &c.failed {
+        Some((e, at)) if at.elapsed() < META_RETRY => e.clone(),
+        _ => match fetch_meta(cfg).await {
+            Ok(m) => {
+                c.meta = Some((m.clone(), Instant::now()));
+                c.failed = None;
+                return Ok(m);
+            }
+            Err(e) => {
+                c.failed = Some((e.clone(), Instant::now()));
+                e
+            }
+        },
+    };
+    // A provider that is briefly away does not end the logins that only need the endpoints.
+    c.meta.as_ref().map(|(m, _)| m.clone()).ok_or(error)
 }
 
 fn parse_jwks(text: &str) -> Result<Vec<Jwk>, String> {

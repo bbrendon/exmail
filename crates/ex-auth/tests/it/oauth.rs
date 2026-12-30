@@ -607,20 +607,42 @@ async fn token_without_a_token_is_triaged_by_the_organization_and_user_policy() 
         .unwrap()
         .id;
     assert_eq!(
-        oauth::policy_for(&l.store, id).await.unwrap().name,
+        oauth::policy_for(&l.store, id).await.unwrap().unwrap().name,
         "nomodern"
     );
     l.cmd("Set-User alice@contoso.com -AuthenticationPolicy $null")
         .await
         .unwrap();
     assert_eq!(
-        oauth::policy_for(&l.store, id).await.unwrap().name,
+        oauth::policy_for(&l.store, id).await.unwrap().unwrap().name,
         "nomodern"
     );
     l.cmd("Set-OrganizationConfig -DefaultAuthenticationPolicy $null")
         .await
         .unwrap();
-    assert!(oauth::policy_for(&l.store, id).await.is_none());
+    assert!(oauth::policy_for(&l.store, id).await.unwrap().is_none());
+}
+
+/// A key that the provider retired while the server was down: the stored copy does not outlive the first token.
+#[tokio::test]
+async fn the_first_token_after_a_start_fetches_the_keys() {
+    let l = lab().await;
+    let retired = KeyPair::generate(KeySize::Rsa2048).unwrap();
+    let c = components(&retired);
+    let mut servers = l.store.auth_servers().await.unwrap();
+    let mut old = servers[0].rsa_keys[0].clone();
+    (old.modulus, old.exponent) = (B64.encode(&c.n), B64.encode(&c.e));
+    servers[0].rsa_keys = vec![old];
+    l.store.set_auth_servers(&servers).await.unwrap();
+    let h = json!({"alg":"RS256","kid":"k1"});
+    let st = OAuthState::new(Duration::ZERO);
+    assert!(check(&l, &st, &sign_with(&retired, &h, &l.claims()), Protocol::Ews).await.is_err());
+    assert_eq!(check(&l, &st, &sign_with(&l.key, &h, &l.claims()), Protocol::Ews).await.unwrap(), "alice@contoso.com");
+    // With the metadata away the stored keys still serve.
+    servers[0].auth_metadata_url = "http://127.0.0.1:1/openid-configuration".into();
+    l.store.set_auth_servers(&servers).await.unwrap();
+    let st = OAuthState::new(Duration::ZERO);
+    assert!(check(&l, &st, &sign_with(&retired, &h, &l.claims()), Protocol::Ews).await.is_ok());
 }
 
 #[tokio::test]
@@ -643,6 +665,8 @@ async fn certificate_keys_need_x5t_and_are_preferred_over_bare_keys() {
     };
     let mut servers = l.store.auth_servers().await.unwrap();
     servers[0].certificates = vec![base64::engine::general_purpose::STANDARD.encode(&der)];
+    // Configured by hand: with a metadata URL its document would decide which keys count, from the first token on.
+    servers[0].auth_metadata_url = String::new();
     l.store.set_auth_servers(&servers).await.unwrap();
     let h = json!({"alg":"RS256","x5t":thumb});
     assert_eq!(

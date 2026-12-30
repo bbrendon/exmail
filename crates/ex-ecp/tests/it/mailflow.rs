@@ -232,6 +232,12 @@ async fn remote_domain_pages_are_refused_as_the_lab_does() {
         assert!(b.contains("You don't have permission to open this page.") && b.contains("Sign Out"), "{p}: {b}");
         assert_eq!(r.headers.get("x-frame-options").and_then(|v| v.to_str().ok()), Some("SameOrigin"), "{p}");
     }
+    // IIS and ASP.NET match paths without regard to case; so does the check.
+    for p in ["/ECP/RemoteDomain/RemoteDomains.slab", "/Ecp/remotedomain/REMOTEDOMAINS.SLAB", "/ecp/RemoteDomain/RemoteDomains.Slab", "/ECP/RemoteDomain/EditRemoteDomain.aspx?pwmcid=1&id=Default"] {
+        assert_eq!(page(&e, &e.admin, p).await.status.as_u16(), 403, "{p}");
+    }
+    assert_eq!(page(&e, &e.user, "/ECP/AcceptedDomain/AcceptedDomains.slab").await.status.as_u16(), 403);
+    assert_eq!(page(&e, &e.admin, "/ECP/AcceptedDomain/AcceptedDomains.SLAB").await.status.as_u16(), 200);
     assert_eq!(page(&e, &e.admin, "/ecp/AcceptedDomain/AcceptedDomains.slab").await.status.as_u16(), 200);
     // a user without any admin role is refused everywhere
     assert_eq!(page(&e, &e.user, "/ecp/AcceptedDomain/AcceptedDomains.slab").await.status.as_u16(), 403);

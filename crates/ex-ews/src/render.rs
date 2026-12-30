@@ -622,6 +622,9 @@ pub async fn write_folder(ctx: &Ctx, o: &mut Out, f: &Folder, all: &[Folder], sh
     if shape.has("folder:policytag", false) {
         crate::ops::retention_tag::write_folder(ctx.store(), ctx.aid(), f.id, o).await?;
     }
+    if shape.has("folder:archivetag", false) {
+        crate::ops::retention_tag::write_folder_archive(ctx.store(), ctx.aid(), f.id, o).await?;
+    }
     if want_unread {
         o.el("t:UnreadCount", &unread.to_string());
     }
@@ -930,7 +933,7 @@ fn write_body(o: &mut Out, doc: &MimeDoc, pref: BodyPref) {
 /// that carries a `Thread-Index` that is that header's bytes; otherwise the 22 bytes Exchange creates for a new
 /// conversation (one byte 1, five bytes of the FILETIME of the first message, the 16-byte conversation GUID). A row
 /// written before the column existed falls back to those 22 bytes.
-fn conversation_index(item: &Item) -> Vec<u8> {
+pub(crate) fn conversation_index(item: &Item) -> Vec<u8> {
     if let Some(index) = &item.conv_index {
         return index.clone();
     }
@@ -943,7 +946,7 @@ fn conversation_index(item: &Item) -> Vec<u8> {
 
 /// The conversation of an item: the id the store stamped at delivery (`PidTagConversationId`); for a row written
 /// before the column existed, the conversation of its subject (`ex_store::conversation`).
-fn conversation_id(item: &Item) -> [u8; 16] {
+pub(crate) fn conversation_id(item: &Item) -> [u8; 16] {
     item.conv_id
         .as_deref()
         .and_then(|b| <[u8; 16]>::try_from(b).ok())
@@ -1006,7 +1009,7 @@ fn unique_body(doc: &MimeDoc, pref: BodyPref) -> (&'static str, String) {
 
 /// `Preview` (`PidTagPreview`): the first 255 characters of the plain-text body, line breaks and runs of blanks kept, with
 /// the line breaks at both ends cut off.
-fn preview_of(doc: &MimeDoc) -> String {
+pub(crate) fn preview_of(doc: &MimeDoc) -> String {
     let text = match (&doc.text, &doc.html) {
         (Some(t), _) if !(doc.text_converted && doc.html.is_some()) => t.clone(),
         // Exchange's HTML-to-text converter ends a paragraph with a blank line and writes CRLF (lab: "a</p><p>b" reads "a\r\n\r\nb").
@@ -2793,7 +2796,7 @@ pub fn parse_recipients(n: &Node) -> Vec<Person> {
 }
 
 // Small boxed futures keep the large render futures (and the stack of deep call chains) small.
-fn last_verb_of<'a>(ctx: &'a Ctx, id: i64) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<i32>> + Send + 'a>> {
+pub(crate) fn last_verb_of<'a>(ctx: &'a Ctx, id: i64) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<i32>> + Send + 'a>> {
     Box::pin(async move { ctx.store().last_verb(ctx.aid(), id).await.ok().flatten().map(|(v, _)| v) })
 }
 

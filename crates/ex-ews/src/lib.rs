@@ -9,6 +9,7 @@ mod extprops;
 mod htmltext;
 mod impersonation;
 mod ids;
+mod kql;
 mod mime;
 mod ops;
 mod version;
@@ -25,6 +26,7 @@ pub use props::signal_time as reminder_signal_time;
 mod xml;
 
 pub use ops::userconfig::{folder_config_entries, inbox_dictionary_bool, mailbox_option, mailbox_option_entries, remove_mailbox_options, set_folder_config_entries, set_inbox_dictionary_bool, set_mailbox_options};
+pub use ops::mailtips::tip_size;
 pub use ops::misc::{PolicyTagRow, retention_policy_tags};
 pub use ops::rules::{delete_outlook_blob, outlook_blob_exists, set_rule_enabled};
 
@@ -910,6 +912,8 @@ mod tests;
 mod tests_impersonation;
 #[cfg(test)]
 mod tests_search_index;
+#[cfg(test)]
+mod tests_execute_search;
 #[cfg(test)]
 mod tests_conv_index;
 #[cfg(test)]

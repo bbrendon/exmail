@@ -24,8 +24,9 @@ const ITEM_PART: &[&str] = &[
     "IsDraft", "ItemClass", "From", "Sender", "ToRecipients", "CcRecipients", "BccRecipients", "IsRead", "UniqueBody", "ConversationId",
     "ConversationIndex", "ResponseObjects", "Flag", "ItemLastModifiedTime", "DisplayTo", "Size", "InternetMessageId", "IsReadReceiptRequested",
     "IsDeliveryReceiptRequested", "Preview", "InstanceKey", "IconIndex", "ReceivedOrRenewTime", "IsGroupEscalationMessage", "RecipientCounts",
-    // The retention hint of the reading pane (lab: every reading pane answer of a message has them).
-    "ItemPolicyTag", "ItemRetentionDate",
+    // The retention hint of the reading pane (lab: every reading pane answer of a message has them), and the archive tag
+    // the "Assign policy" menu ticks (lab: `GetConversationItems` answers `ArchiveTag`).
+    "ItemPolicyTag", "ItemRetentionDate", "ItemArchiveTag",
 ];
 
 /// The meeting members of `CommonMailReadingPaneEwsShape`: every reading pane shape asks them, the reading pane of a

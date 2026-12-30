@@ -63,7 +63,7 @@ use http::{Cmd, Query};
 pub(crate) use folders::Class;
 pub(crate) use util::*;
 
-/// Largest request body accepted. The lab's ActiveSync virtual directory accepts 120 MB (`maxRequestLength`).
+/// Largest answer compressed in memory.
 const MAX_BODY: usize = 120 * 1024 * 1024;
 
 /// Turns a failed command into the response Exchange sends: `HTTP 200` with `<Command><Status>n</Status>` when
@@ -169,9 +169,10 @@ pub async fn handle(state: AppState, req: Request) -> Response {
         return http::error_response(StatusCode::BAD_REQUEST);
     }
 
-    let raw = match axum::body::to_bytes(body, MAX_BODY).await {
+    let limit = (state.config.activesync.max_request_length as usize).saturating_mul(1024);
+    let raw = match axum::body::to_bytes(body, limit).await {
         Ok(b) => b,
-        Err(_) => return http::error_response(StatusCode::PAYLOAD_TOO_LARGE),
+        Err(_) => return failure_response(Fail::new(StatusCode::INTERNAL_SERVER_ERROR, 115), Some(Cmd::SendMail), version),
     };
     if !query.device_id_valid() {
         return fail(Fail::new(StatusCode::BAD_REQUEST, 108));

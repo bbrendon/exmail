@@ -103,6 +103,11 @@ compression = "none"
 # private_timeout_minutes = 480   # registry PrivateTimeout (private computer), 1..43200
 # public_timeout_minutes = 15     # registry PublicTimeout
 
+# ActiveSync. The largest request a phone may send, in KB, so also the largest mail (web.config `maxRequestLength`, 10240 as
+# Exchange ships it). A mailbox's MaxSendSize applies besides it.
+# [activesync]
+# max_request_length = 10240
+
 # Additional modern web mail client at /mail/ (not part of Exchange; /owa/ stays the Exchange client). Off by default:
 # without it /mail/ answers like any unknown path.
 # [webmail]

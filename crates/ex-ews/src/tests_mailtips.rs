@@ -126,3 +126,35 @@ async fn the_answer_has_the_shape_outlook_parses() {
     let names: Vec<&str> = first(&d, "MailTipsConfiguration").children.iter().map(|c| c.name.as_str()).collect();
     assert_eq!(names, ["MailTipsEnabled", "MaxRecipientsPerGetMailTipsRequest", "MaxMessageSize", "LargeAudienceThreshold", "ShowExternalRecipientCount", "InternalDomains", "PolicyTipsEnabled", "LargeAudienceCap"]);
 }
+
+/// A mailbox with limits of its own: what `GetServiceConfiguration` gives is the sender's `MaxSendSize`, what `GetMailTips`
+/// gives the recipient's `MaxReceiveSize` (else the organization's), and sending a larger message is refused.
+#[tokio::test]
+async fn size_limits_come_from_the_mailbox() {
+    use ex_directory::mailboxlimits::{MAX_RECEIVE, MAX_SEND};
+    let e = env().await;
+    let st = &e.state.store;
+    let alice = st.account_by_address("alice@example.test").await.unwrap().unwrap();
+    let config = r#"<m:GetServiceConfiguration><m:ActingAs><t:EmailAddress>alice@example.test</t:EmailAddress><t:RoutingType>SMTP</t:RoutingType></m:ActingAs><m:RequestedConfiguration><t:ConfigurationName>MailTips</t:ConfigurationName></m:RequestedConfiguration></m:GetServiceConfiguration>"#;
+    let max = |d: &crate::xml::Node| first(d, "MaxMessageSize").trimmed().to_owned();
+    assert_eq!(max(&call(&e, config).await.0), "10485760");
+    assert_eq!(max(&call(&e, &request(&["alice@example.test"], "All")).await.0), "10485760");
+    st.set_attr(alice.id, MAX_SEND, "4096", Source::Local).await.unwrap();
+    st.set_attr(alice.id, MAX_RECEIVE, "8192", Source::Local).await.unwrap();
+    assert_eq!(max(&call(&e, config).await.0), "4096");
+    assert_eq!(max(&call(&e, &request(&["alice@example.test"], "All")).await.0), "8192");
+
+    let item = |disposition: &str, content: &str| {
+        let data = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, content);
+        format!(r#"<m:CreateItem MessageDisposition="{disposition}"><m:Items><t:Message><t:MimeContent>{data}</t:MimeContent></t:Message></m:Items></m:CreateItem>"#)
+    };
+    let attached = |len: usize| {
+        format!(r#"<m:CreateItem MessageDisposition="SendOnly"><m:Items><t:Message><t:Subject>s</t:Subject><t:Attachments><t:FileAttachment><t:Name>a.bin</t:Name><t:Content>{}</t:Content></t:FileAttachment></t:Attachments><t:ToRecipients><t:Mailbox><t:EmailAddress>alice@example.test</t:EmailAddress></t:Mailbox></t:ToRecipients></t:Message></m:Items></m:CreateItem>"#, base64::Engine::encode(&base64::engine::general_purpose::STANDARD, vec![7u8; len]))
+    };
+    st.set_attr(alice.id, MAX_RECEIVE, "4096", Source::Local).await.unwrap();
+    let plain = format!("From: alice@example.test\r\nTo: alice@example.test\r\nSubject: s\r\n\r\n{}", "x\r\n".repeat(3000));
+    assert_eq!(codes(&call(&e, &item("SendOnly", &plain)).await.0), vec!["ErrorMimeContentInvalid"]);
+    assert_eq!(codes(&call(&e, &attached(6000)).await.0), vec!["ErrorMessageSizeExceeded"]);
+    // The attachment counts as its bytes, not as the base64 that carries it.
+    assert_eq!(codes(&call(&e, &attached(3000)).await.0), vec!["NoError"]);
+}

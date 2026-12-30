@@ -184,7 +184,9 @@ async fn delay_report_once_for_recipients_that_want_it() {
     assert!(m.contains("Subject: Delivery delayed:slow"), "{m}");
     assert!(m.contains("Delivery is delayed to these recipients or groups:"), "{m}");
     assert!(m.contains("This message hasn't been delivered yet. Delivery will continue to be attempted."), "{m}");
-    assert!(m.contains("The server will keep trying to deliver this message for the next 2 days, 0 hours and 0 minutes"), "{m}");
+    // The rest of the two days, in whole minutes: one less when the first attempt was not in the second of the submission.
+    let next = |t: &str| m.contains(&format!("The server will keep trying to deliver this message for the next {t}"));
+    assert!(next("2 days, 0 hours and 0 minutes") || next("1 days, 23 hours and 59 minutes"), "{m}");
     assert!(m.contains("Action: delayed\r\nStatus: 4.4.7\r\nDiagnostic-Code: smtp;400 4.4.7 Message delayed\r\nWill-Retry-Until: "), "{m}");
     assert!(m.contains("late@remote.test") && m.contains("dflt@remote.test"), "{m}");
     assert!(!m.contains("quiet@remote.test"), "{m}");

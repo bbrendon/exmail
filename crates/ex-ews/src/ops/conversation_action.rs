@@ -83,22 +83,25 @@ async fn apply_one(ctx: &Ctx, a: &Node) -> R<()> {
             let kind = a.t_text("RetentionPolicyType").map(str::trim).ok_or_else(|| {
                 invalid("The RetentionPolicyType value is required for the SetRetentionPolicy conversation action.")
             })?;
-            // Archive tags are not put on items yet (see analysis/125, a known difference): Outlook on the web still draws
-            // "use parent folder policy" for archiving, and clearing what cannot be set is already done. Setting one is
-            // refused. (Exchange refuses the clearing too, `PolicyTagSetter`'s null tag; lab.)
-            if kind == "Archive" && a.t_text("RetentionPolicyTagId").map(str::trim).is_none_or(str::is_empty) {
-                return Ok(());
-            }
-            if kind != "Delete" {
-                return Err(invalid("The conversation action SetRetentionPolicy is not supported for archive tags by this server."));
-            }
+            let archive = match kind {
+                "Delete" => false,
+                "Archive" => true,
+                _ => return Err(invalid("The RetentionPolicyType value is required for the SetRetentionPolicy conversation action.")),
+            };
             let id = a.t_text("RetentionPolicyTagId").map(str::trim).filter(|v| !v.is_empty());
             // Without a tag `PolicyTagSetter` refuses the null tag (`ArgumentValidator.ThrowIfNull`).
             let id = id.ok_or_else(|| EwsError::new("ErrorInternalServerError"))?;
             let tag = uuid::Uuid::parse_str(id).ok().filter(|g| !g.is_nil()).ok_or_else(|| EwsError::new("ErrorInvalidRetentionTagIdGuid"))?;
-            super::retention_tag::check(tctx.store(), tctx.aid(), tag).await?;
-            for it in &members {
-                ex_directory::mrm::assign_item_tag(tctx.store(), tctx.aid(), it.id, Some(tag)).await?;
+            if archive {
+                super::retention_tag::check_archive(tctx.store(), tctx.aid(), tag).await?;
+                for it in &members {
+                    ex_directory::mrm::assign_item_archive_tag(tctx.store(), tctx.aid(), it.id, Some(tag)).await?;
+                }
+            } else {
+                super::retention_tag::check(tctx.store(), tctx.aid(), tag).await?;
+                for it in &members {
+                    ex_directory::mrm::assign_item_tag(tctx.store(), tctx.aid(), it.id, Some(tag)).await?;
+                }
             }
         }
         "Delete" => {

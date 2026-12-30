@@ -16,6 +16,8 @@ pub struct Authed {
     pub account: Account,
     /// Set when the request came with valid logon cookies.
     pub session: Option<session::Session>,
+    /// The request is something the user did, which renews the session.
+    pub user_activity: bool,
 }
 
 /// `FbaModule` for a request that is not under `/owa`: the account of the logon cookies (or of the `Authorization`
@@ -31,19 +33,19 @@ pub async fn authenticate(state: &AppState, method: &Method, path: &str, query: 
         host: host.to_owned(),
         scheme: "https",
     };
-    crate::authenticate(&r).await.map(|a| Authed { account: a.account, session: a.session })
+    crate::authenticate(&r).await.map(|a| Authed { account: a.account, session: a.session, user_activity: crate::adfs::is_user_activity(&r) })
 }
 
 /// The `Set-Cookie` values that renew the logon cookies once half of their lifetime has passed (`FbaModule` re-issue).
 pub fn renewal_cookies(state: &AppState, a: &Authed) -> Vec<String> {
-    let Some(s) = a.session.as_ref().filter(|s| s.flags & session::FLAG_ADFS == 0) else { return Vec::new() };
+    let Some(s) = a.session.as_ref().filter(|s| s.flags & session::FLAG_ADFS == 0 && a.user_activity) else { return Vec::new() };
     let o = &state.config.owa;
     let life = session::lifetime_secs(s.flags, o.private_timeout_minutes, o.public_timeout_minutes, false);
     if !s.needs_reissue(life) {
         return Vec::new();
     }
     let key = session::key(&state.config.data_dir);
-    session::issue(&key, a.account.id, &session::password_tag(a.account.password_hash.as_deref()), s.flags, life)
+    session::issue(&key, a.account.id, &s.pwtag, s.flags, life)
         .into_iter()
         .map(|(n, v)| format!("{n}={v}; path=/; secure; HttpOnly"))
         .collect()

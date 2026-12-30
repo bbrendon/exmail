@@ -11,7 +11,8 @@
 //!    the challenge is remembered in the connection (one at a time, single use).
 //! 2. `Authorization: ... <Type3>` -> verified against the NT hash of the mailbox; on success the connection
 //!    is authenticated, the answer carries `Persistent-Auth: true` (and, for SPNEGO, the final NegTokenResp).
-//! 3. Later requests without `Authorization` on the same connection reuse the identity. Any new `Authorization`
+//! 3. Later requests without `Authorization` on the same connection reuse the identity, where the secret that proved it
+//!    is still good (a revoked app password, or one not valid for the virtual directory, gets the challenge). Any new `Authorization`
 //!    NTLM/Negotiate header starts over and drops the old identity; a failure leaves the connection anonymous.
 //!
 //! Kerberos (`[kerberos]` in the configuration) is served by [`kerberos`]: a Negotiate token whose first mechanism is
@@ -24,7 +25,7 @@ use axum::{
 };
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use ex_auth::{
-    AuthError,
+    AuthError, Proof,
     kerberos as krb,
     ntlm::{self, ServerNames},
     spnego::{self, NegState, Token},
@@ -70,8 +71,31 @@ struct Pending {
 #[derive(Default)]
 struct State {
     pending: Option<Pending>,
-    /// The mailbox this connection authenticated as with NTLM/Negotiate.
-    account: Option<i64>,
+    /// The mailbox this connection authenticated as with NTLM/Negotiate, and with what.
+    identity: Option<Identity>,
+    /// The client the pending handshake or the identity belongs to (behind a proxy the address it reports).
+    client: Option<std::net::IpAddr>,
+}
+
+impl State {
+    /// Forgets the sign-in when another client's request comes over the connection. Directly connected clients never
+    /// change; a proxy that shares its connections to us between clients would otherwise hand one user's sign-in to the next.
+    fn for_client(&mut self, client: Option<std::net::IpAddr>) {
+        if self.client != client {
+            if self.identity.is_some() || self.pending.is_some() {
+                tracing::warn!(was = ?self.client, now = ?client, "a signed-in connection carries another client's request: the proxy pools its connections (docs/haproxy.md, http-reuse); sign-in dropped");
+            }
+            *self = State { client, ..State::default() };
+        }
+    }
+}
+
+/// Who a connection is, and what proved it: the secret's own limits hold for every later request
+/// ([`ex_auth::still_proven`]).
+#[derive(Clone, Copy)]
+pub(crate) struct Identity {
+    pub account: i64,
+    pub proof: Proof,
 }
 
 /// The authentication state of one TCP connection. Cloning shares it.
@@ -79,8 +103,11 @@ struct State {
 pub struct ConnAuth(Arc<Mutex<State>>);
 
 impl ConnAuth {
+    /// The state as the current request's client may see it.
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner())
+        let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        s.for_client(crate::proxy::current_client());
+        s
     }
 }
 
@@ -219,9 +246,9 @@ fn with_request<T>(f: impl FnOnce(&Request) -> T) -> T {
     }
 }
 
-/// The mailbox the current connection is already authenticated as (NTLM/Negotiate), if any.
-pub fn connection_account() -> Option<i64> {
-    with_request(|r| r.conn.state().account)
+/// What the current connection is already authenticated as (NTLM/Negotiate), if anything.
+pub(crate) fn connection_identity() -> Option<Identity> {
+    with_request(|r| r.conn.state().identity)
 }
 
 /// Splits `Authorization: <scheme> <token>` into a Windows scheme and its base64 token; `None` for Basic and
@@ -256,7 +283,7 @@ fn header_value(scheme: Scheme, token: &[u8]) -> Option<HeaderValue> {
 
 /// Handles `Authorization: NTLM|Negotiate <token>`.
 pub async fn authenticate(state: &crate::AppState, scheme: Scheme, token_b64: &str) -> Step {
-    with_request(|r| r.conn.state().account = None);
+    with_request(|r| r.conn.state().identity = None);
     let kerberos = scheme == Scheme::Negotiate && state.config.kerberos.is_some();
     if token_b64.len() > if kerberos { MAX_KRB_HEADER } else { MAX_HEADER } {
         return Step::Refused;
@@ -350,7 +377,7 @@ async fn kerberos_step(state: &crate::AppState, token: &[u8]) -> Option<Step> {
         rep.and_then(|r| header_value(Scheme::Negotiate, &r))
     };
     with_request(|r| {
-        r.conn.state().account = Some(account.id);
+        r.conn.state().identity = Some(Identity { account: account.id, proof: Proof::Kerberos });
         let mut o = r.outcome.lock().unwrap_or_else(|e| e.into_inner());
         o.completed = true;
         o.final_header = final_header;
@@ -401,7 +428,7 @@ async fn type3(state: &crate::AppState, scheme: Scheme, message: &[u8], client_m
     if !t3.user.contains('@') && !names.is_own_domain(&t3.domain) && !state.config.domains.iter().any(|d| names_match(d, &t3.domain)) {
         return fail(&"unknown domain");
     }
-    let via = ex_auth::Via { protocol: current_protocol().and_then(crate::app_protocol), ip: crate::proxy::current_client() };
+    let via = crate::via();
     let (account, candidates) = match ex_auth::ntlm_candidates(&state.store, &t3.user, &t3.domain, state.default_domain().as_deref(), via).await {
         Ok(v) => v,
         Err(AuthError::Store(e)) => {
@@ -428,6 +455,7 @@ async fn type3(state: &crate::AppState, scheme: Scheme, message: &[u8], client_m
             None => fail(&"no credentials"),
         };
     };
+    let proof = matched.app_password.as_ref().map_or(Proof::MainPassword, |row| Proof::AppPassword(row.id));
     ex_auth::app_password::note_ntlm_success(&state.store, matched, via.ip).await;
     // SPNEGO: the final NegTokenResp, with the server's mechListMIC when the client sent one
     // (RFC 4178 5.4; MS-SPNG 3.1.5.1). A client MIC that does not verify is logged, not fatal: the NTLM
@@ -447,7 +475,7 @@ async fn type3(state: &crate::AppState, scheme: Scheme, message: &[u8], client_m
         None
     };
     with_request(|r| {
-        r.conn.state().account = Some(account.id);
+        r.conn.state().identity = Some(Identity { account: account.id, proof });
         let mut o = r.outcome.lock().unwrap_or_else(|e| e.into_inner());
         o.completed = true;
         o.final_header = final_header;

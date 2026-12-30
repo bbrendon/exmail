@@ -584,7 +584,8 @@ def proxy_client_address(subject, log_path):
         typ, msg = m.uid("FETCH", data[0].split()[-1], "(BODY.PEEK[HEADER])")
         head = b"".join(p[1] for p in msg if isinstance(p, tuple)).decode()
         assert "X-Originating-IP: [127.0.0.2]" in head, head
-        assert "127.0.0.2" in head.replace("\r\n ", " ").split("Received:")[1].split("\r\n")[0], head
+        # The submission's own hop is the lower Received line; mailbox delivery adds one above it.
+        assert any("client.example.net (127.0.0.2)" in r.split("\r\n")[0] for r in head.replace("\r\n ", " ").split("Received:")[1:]), head
     # Failed logins: IMAP and POP over PROXY protocol, HTTP over X-Forwarded-For.
     sock = ssl.create_default_context()
     sock.check_hostname, sock.verify_mode = False, ssl.CERT_NONE
@@ -608,7 +609,7 @@ def proxy_client_address(subject, log_path):
     for who, kind in [("ghost-imap", "peer=127.0.0.2:"), ("ghost-pop", "peer=127.0.0.2:"), ("ghost-http", "client=127.0.0.2")]:
         line = next((l for l in text.splitlines() if who in l and "authentication failed" in l), None)
         assert line and kind in line, (who, line)
-    assert re.search(r"DEBUG exmail: request client=127\.0\.0\.2 https=true ", text), "per-request debug log with the forwarded client address and scheme"
+    assert re.search(r"INFO exmail::access: request client=127\.0\.0\.2 https=true ", text), "access log line with the forwarded client address and scheme"
 
 
 @check("haproxy: unauthenticated health checks through the proxy (200 + server name)")

@@ -130,7 +130,7 @@ impl Stream {
             return false;
         }
         match self.state.store.account(self.actor_id).await {
-            Ok(a) => session::password_tag(a.password_hash.as_deref()) == self.password_tag,
+            Ok(a) => session::current_tag(&self.state.store, &a).await.map_or(true, |t| t == self.password_tag),
             Err(ex_store::Error::NotFound) => false,
             // A passing store error is not a sign-out.
             Err(_) => true,

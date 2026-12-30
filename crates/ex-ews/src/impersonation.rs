@@ -117,12 +117,9 @@ pub(crate) async fn apply(ctx: &Ctx, c: &ConnectingSid) -> R<Ctx> {
     } else {
         return Err(EwsError::new("ErrorInvalidExchangeImpersonationHeaderData"));
     };
-    if target_id == ctx.acct.id {
-        // Impersonating oneself needs nothing.
-        return Ok(ctx.clone());
-    }
-    // The
-    // assignments are read per request (the cmdlets run in another process).
+    // ErrorImpersonateUserDenied, for the caller's own mailbox too (lab). An impersonating request skips the caller's EWS
+    // access settings (CallContext.CallerHasAccess), so an exception for oneself would let a mailbox with EWS disabled in.
+    // The assignments are read per request (the cmdlets run in another process).
     let denied = || EwsError::new("ErrorImpersonateUserDenied");
     let (assignments, scopes) = match (ex_directory::rbac::load_assignments(ctx.store()).await, ex_directory::rbac::load_scopes(ctx.store()).await) {
         (Ok(a), Ok(s)) => (a, s),

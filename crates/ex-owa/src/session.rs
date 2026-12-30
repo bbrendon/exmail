@@ -85,10 +85,16 @@ pub(crate) fn open(key: &[u8], domain: &str, token: &str) -> Option<String> {
     same(&mac(key, domain, &payload), sig).then_some(payload)
 }
 
-/// First 8 bytes of SHA-256 of the stored password hash (empty for a mailbox without a password): changes with the password.
-pub fn password_tag(hash: Option<&str>) -> String {
-    let d = Sha256::digest(hash.unwrap_or("").as_bytes());
+/// First 8 bytes of SHA-256 of the account's password version (empty for a mailbox without a password): changes with the password.
+pub fn password_tag(version: Option<&str>) -> String {
+    let d = Sha256::digest(version.unwrap_or("").as_bytes());
     d[..8].iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The [`password_tag`] of an account now. Exchange has the password itself in `cadata` and signs in with it on every request, so
+/// a session ends when the password changes; this ends it for local passwords at once, for AD ones at the next AD sync.
+pub async fn current_tag(store: &ex_store::Store, account: &ex_store::Account) -> Result<String, ex_store::Error> {
+    Ok(password_tag(store.password_version(account).await?.as_deref()))
 }
 
 /// Lifetime of a session in seconds: `(divisor + 1) * (minutes * 60 / divisor)` as in `FbaModule`

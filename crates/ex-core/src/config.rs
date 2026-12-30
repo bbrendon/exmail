@@ -38,6 +38,9 @@ pub struct Config {
     /// Exchange anti-spam agents (`Install-AntiSpamAgents.ps1`); see `docs/antispam.md`.
     #[serde(default)]
     pub antispam: Antispam,
+    /// ActiveSync virtual directory (`[activesync]`).
+    #[serde(default)]
+    pub activesync: ActiveSync,
     /// Outlook on the web (`/owa`).
     #[serde(default)]
     pub owa: Owa,
@@ -66,6 +69,21 @@ pub struct Config {
     /// no connection is asked for a certificate.
     #[serde(default)]
     pub eas_client_cert: EasClientCert,
+}
+
+/// `[activesync]`: what the administrator of an Exchange server changes in the ActiveSync virtual directory's
+/// `web.config`. `max_request_length` is `<httpRuntime maxRequestLength>` in KB (shipped: 10240): a larger request is
+/// refused with status 115, so a phone cannot send more than this whatever the mailbox's `MaxSendSize` says.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct ActiveSync {
+    pub max_request_length: u32,
+}
+
+impl Default for ActiveSync {
+    fn default() -> Self {
+        Self { max_request_length: 10_240 }
+    }
 }
 
 /// `[eas_client_cert]`: the TLS names for which the HTTPS listener asks the client for a certificate, and the CA it

@@ -234,6 +234,8 @@ struct Categories {
 
 /// A category header row.
 struct Header {
+    /// The folder id of the view.
+    fid: i64,
     level: usize,
     /// The category values from level 0 to this level.
     values: Vec<Option<PropValue>>,
@@ -877,7 +879,8 @@ impl TableObj {
         let mut out: Vec<Row> = Vec::with_capacity(leaves.len() + tree.len());
         let mut slots: Vec<Option<Row>> = leaves.into_iter().map(Some).collect();
         let tags: Vec<PropTag> = self.sort[..n].iter().map(|k| k.tag).collect();
-        flatten(&tree, &tags, &unread, &mut slots, &mut out);
+        let fid = self.folder().map_or(0, |f| crate::ids::fid_for_folder_row(f).raw() as i64);
+        flatten(fid, &tree, &tags, &unread, &mut slots, &mut out);
         self.rows = out;
         self.compute_shown();
     }
@@ -1378,13 +1381,13 @@ fn category_id(path: &[Option<PropValue>]) -> i64 {
 }
 
 /// Emits header rows and leaf rows in display order.
-fn flatten(groups: &[Group], tags: &[PropTag], unread: &[bool], slots: &mut [Option<Row>], out: &mut Vec<Row>) {
-    fn walk(g: &Group, tags: &[PropTag], path: &mut Vec<Option<PropValue>>, unread: &[bool], slots: &mut [Option<Row>], out: &mut Vec<Row>) {
+fn flatten(fid: i64, groups: &[Group], tags: &[PropTag], unread: &[bool], slots: &mut [Option<Row>], out: &mut Vec<Row>) {
+    fn walk(fid: i64, g: &Group, tags: &[PropTag], path: &mut Vec<Option<PropValue>>, unread: &[bool], slots: &mut [Option<Row>], out: &mut Vec<Row>) {
         path.push(g.value.clone());
         let mut all: Vec<usize> = Vec::new();
         collect(g, &mut all);
         let id = category_id(path);
-        let header = Header { level: g.level, values: path.clone(), count: all.len() as i32, unread: all.iter().filter(|i| unread[**i]).count() as i32, id, tags: tags.to_vec(), expanded: true };
+        let header = Header { fid, level: g.level, values: path.clone(), count: all.len() as i32, unread: all.iter().filter(|i| unread[**i]).count() as i32, id, tags: tags.to_vec(), expanded: true };
         out.push(Row { key: -id, depth: g.level as i32, data: RowData::Header(header), cache: Vec::new() });
         if g.kids.is_empty() {
             for &l in &g.leaves {
@@ -1395,7 +1398,7 @@ fn flatten(groups: &[Group], tags: &[PropTag], unread: &[bool], slots: &mut [Opt
             }
         } else {
             for k in &g.kids {
-                walk(k, tags, path, unread, slots, out);
+                walk(fid, k, tags, path, unread, slots, out);
             }
         }
         path.pop();
@@ -1405,7 +1408,7 @@ fn flatten(groups: &[Group], tags: &[PropTag], unread: &[bool], slots: &mut [Opt
     }
     let mut path = Vec::new();
     for g in groups {
-        walk(g, tags, &mut path, unread, slots, out);
+        walk(fid, g, tags, &mut path, unread, slots, out);
     }
 }
 
@@ -1436,6 +1439,8 @@ fn header_value(h: &Header, tag: PropTag) -> Option<PropValue> {
         0x3603 => PropValue::I32(h.unread),
         0x674E => PropValue::I32(0),
         0x674D => PropValue::I64(h.id),
+        // The view's folder.
+        0x6748 | 0x6749 => PropValue::I64(h.fid),
         _ => {
             let at = h.tags.iter().take(h.values.len()).position(|k| k.id() == tag.id() && k.ptype() & !pt::MVI == tag.ptype() & !pt::MVI)?;
             return h.values.get(at).cloned().flatten();

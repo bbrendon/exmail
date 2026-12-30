@@ -4,7 +4,7 @@
 //! The item properties `PolicyTag` 0x3019 (`PR_POLICY_TAG`, the 16 bytes of `Guid.ToByteArray()`),
 //! `RetentionPeriod` 0x301A (days), `StartDateEtc` 0x301B (12 bytes: an Int32 and a FILETIME, `CompositeProperty`),
 //! `RetentionDate` 0x301C and `RetentionFlags` 0x301D (`RetentionAndArchiveFlags`, `FlagsMan`); the folder carries
-//! the same properties for its own tag. The tag list clients read is the stream of the Inbox user configuration
+//! the same properties for its own tag. Archive tags have their own three (`ArchiveTag`, `ArchivePeriod`, `ArchiveDate`). The tag list clients read is the stream of the Inbox user configuration
 //! `MRM` (the FAI message `IPM.Configuration.MRM`, `PidTagRoamingXmlStream` 0x7C08), written by
 //! `MrmFaiFormatter.Serialize` and read by `PolicyTagList.GetPolicyTakListFromXmlStream` /
 //! `MrmFaiFormatter.Deserialize`.
@@ -23,6 +23,11 @@ pub const RETENTION_PERIOD: u16 = 0x301A;
 pub const START_DATE_ETC: u16 = 0x301B;
 pub const RETENTION_DATE: u16 = 0x301C;
 pub const RETENTION_FLAGS: u16 = 0x301D;
+/// `PR_ARCHIVE_TAG`, `PR_ARCHIVE_PERIOD` (days) and `PR_ARCHIVE_DATE` (`PropTag.ArchiveTag`, `ArchivePeriod`,
+/// `ArchiveDate`): the personal archive tag of an item or folder and when the item is due to move.
+pub const ARCHIVE_TAG: u16 = 0x3018;
+pub const ARCHIVE_PERIOD: u16 = 0x301E;
+pub const ARCHIVE_DATE: u16 = 0x301F;
 const ROAMING_XML_STREAM: u32 = 0x7C08;
 /// The class of the Inbox's `MRM` user configuration message.
 pub const MRM_CLASS: &str = "IPM.Configuration.MRM";
@@ -37,6 +42,10 @@ pub mod flags {
     pub const USER_OVERRIDE: i32 = 2;
     pub const AUTOTAG: i32 = 4;
     pub const PERSONAL_TAG: i32 = 8;
+    /// `ExplictArchiveTag`: the archive tag of the folder was set on it.
+    pub const EXPLICIT_ARCHIVE_TAG: i32 = 0x10;
+    /// `KeepInPlace`.
+    pub const KEEP_IN_PLACE: i32 = 0x20;
 }
 
 /// 100 ns ticks between 1601-01-01 and 1970-01-01.
@@ -82,6 +91,10 @@ pub struct RetentionProps {
     pub start_date_etc: Option<(i32, Option<DateTime<Utc>>)>,
     pub retention_date: Option<DateTime<Utc>>,
     pub flags: Option<i32>,
+    pub archive_tag: Option<Uuid>,
+    /// Days, 0 for "never". On an item it marks a tag set on the item itself; an inherited one has no period.
+    pub archive_period: Option<i32>,
+    pub archive_date: Option<DateTime<Utc>>,
 }
 
 impl RetentionProps {
@@ -105,6 +118,15 @@ impl RetentionProps {
         }
         if let Some(PropValue::I32(n)) = read(o, RETENTION_FLAGS, 0x0003) {
             p.flags = Some(n);
+        }
+        if let Some(PropValue::Binary(b)) = read(o, ARCHIVE_TAG, 0x0102) {
+            p.archive_tag = guid_from_bytes(&b);
+        }
+        if let Some(PropValue::I32(n)) = read(o, ARCHIVE_PERIOD, 0x0003) {
+            p.archive_period = Some(n);
+        }
+        if let Some(PropValue::SysTime(t)) = read(o, ARCHIVE_DATE, 0x0040) {
+            p.archive_date = from_filetime(t);
         }
         p
     }
@@ -135,6 +157,18 @@ impl RetentionProps {
         match self.flags {
             Some(n) => set.push(blob(RETENTION_FLAGS, PropValue::I32(n))),
             None => del.push(RETENTION_FLAGS),
+        }
+        match self.archive_tag {
+            Some(g) => set.push(blob(ARCHIVE_TAG, PropValue::Binary(guid_bytes(g)))),
+            None => del.push(ARCHIVE_TAG),
+        }
+        match self.archive_period {
+            Some(n) => set.push(blob(ARCHIVE_PERIOD, PropValue::I32(n))),
+            None => del.push(ARCHIVE_PERIOD),
+        }
+        match self.archive_date {
+            Some(d) => set.push(blob(ARCHIVE_DATE, PropValue::SysTime(filetime(d)))),
+            None => del.push(ARCHIVE_DATE),
         }
         (set, del)
     }
@@ -574,6 +608,9 @@ mod tests {
             start_date_etc: Some((0, DateTime::from_timestamp(1_700_000_000, 0))),
             retention_date: DateTime::from_timestamp(1_702_592_000, 0),
             flags: Some(flags::EXPLICIT_TAG | flags::PERSONAL_TAG),
+            archive_tag: Some(Uuid::from_u128(1)),
+            archive_period: Some(365),
+            archive_date: DateTime::from_timestamp(1_731_536_000, 0),
         };
         let (set, del) = p.to_overlay();
         assert!(del.is_empty());
@@ -581,6 +618,6 @@ mod tests {
         // The tag is the .NET byte order of the GUID.
         assert_eq!(guid_bytes(Uuid::parse_str("00112233-4455-6677-8899-aabbccddeeff").unwrap())[..4], [0x33, 0x22, 0x11, 0x00]);
         let (_, del) = RetentionProps::default().to_overlay();
-        assert_eq!(del.len(), 5);
+        assert_eq!(del.len(), 8);
     }
 }

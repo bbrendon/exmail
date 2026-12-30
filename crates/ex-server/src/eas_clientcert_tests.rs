@@ -19,6 +19,8 @@ const ASKING: &str = "texch.contoso.com";
 const PLAIN: &str = "autodiscover.contoso.com";
 const UPN_OID: [u64; 9] = [1, 3, 6, 1, 4, 1, 311, 20, 2];
 
+const SERIAL: [u8; 2] = [0x12, 0x34];
+
 struct Ca {
     cert: rcgen::Certificate,
     params: CertificateParams,
@@ -43,6 +45,7 @@ fn client(ca: &Ca, upn: &str, from: i64, to: i64) -> (CertificateDer<'static>, P
     p.subject_alt_names = vec![SanType::OtherName((oid, OtherNameValue::Utf8String(upn.into())))];
     p.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
     let now = time::OffsetDateTime::now_utc();
+    p.serial_number = Some(SERIAL.to_vec().into());
     p.not_before = now + time::Duration::days(from);
     p.not_after = now + time::Duration::days(to);
     let key = KeyPair::generate().unwrap();
@@ -68,6 +71,8 @@ impl ResolvesClientCert for Offer {
 }
 
 struct Env {
+    certs: Arc<tls::CertStore>,
+    ca_auth: Option<Arc<tls::CertAuth>>,
     store: Store,
     addr: std::net::SocketAddr,
     server_cert: CertificateDer<'static>,
@@ -75,10 +80,19 @@ struct Env {
 }
 
 async fn env(ca_cert: &Ca) -> Env {
+    env_with(ca_cert, None).await
+}
+
+/// `crl`: the revocation list to configure (`crl.pem`).
+async fn env_with(ca_cert: &Ca, crl: Option<String>) -> Env {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("ca.pem"), ca_cert.cert.pem()).unwrap();
+    let crl_line = crl.map_or(String::new(), |pem| {
+        std::fs::write(dir.path().join("crl.pem"), pem).unwrap();
+        format!("crl = [{:?}]\n", dir.path().join("crl.pem"))
+    });
     let config = Config::from_toml(&format!(
-        "hostname = \"texch.contoso.com\"\ndomains = [\"contoso.com\"]\ndata_dir = {:?}\n[eas_client_cert]\nsni = [\"{ASKING}\"]\nca = {:?}\n",
+        "hostname = \"texch.contoso.com\"\ndomains = [\"contoso.com\"]\ndata_dir = {:?}\n[eas_client_cert]\nsni = [\"{ASKING}\"]\nca = {:?}\n{crl_line}",
         dir.path(),
         dir.path().join("ca.pem")
     ))
@@ -91,8 +105,8 @@ async fn env(ca_cert: &Ca) -> Env {
     let app = Router::new().fallback(dispatch).with_state(state);
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = l.local_addr().unwrap();
-    tokio::spawn(tls::serve_http_with(l, Some(acceptor), ca_auth, app, None));
-    Env { store, addr, server_cert, _dir: dir }
+    tokio::spawn(tls::serve_http_with(l, Some(acceptor), ca_auth.clone(), app, None));
+    Env { certs, ca_auth, store, addr, server_cert, _dir: dir }
 }
 
 impl Env {
@@ -186,6 +200,54 @@ async fn required_refuses_without_a_valid_certificate() {
     assert_eq!(e.request(ASKING, Some(&client(&ca, "bob@contoso.com", 1, 30)), Some(BOB)).await.0, 403);
     // A certificate that is valid but names nobody: the other methods still decide.
     assert_eq!(e.request(ASKING, Some(&client(&ca, "nobody@contoso.com", -1, 30)), Some(BOB)).await.0, 200);
+}
+
+/// A revocation list of `ca` that revokes the serial numbers given.
+fn crl(ca: &Ca, revoked: &[&[u8]]) -> String {
+    let now = time::OffsetDateTime::now_utc();
+    rcgen::CertificateRevocationListParams {
+        this_update: now - time::Duration::hours(1),
+        next_update: now + time::Duration::days(7),
+        crl_number: vec![1].into(),
+        issuing_distribution_point: None,
+        revoked_certs: revoked
+            .iter()
+            .map(|s| rcgen::RevokedCertParams { serial_number: s.to_vec().into(), revocation_time: now - time::Duration::hours(1), reason_code: None, invalidity_date: None })
+            .collect(),
+        key_identifier_method: rcgen::KeyIdMethod::Sha256,
+    }
+    .signed_by(&Issuer::new(ca.params.clone(), &ca.key))
+    .unwrap()
+    .pem()
+    .unwrap()
+}
+
+/// A phone that is lost: its certificate is revoked while the server runs.
+#[tokio::test]
+async fn a_changed_revocation_list_takes_effect_without_a_restart() {
+    let ca = ca("Phone CA");
+    let e = env_with(&ca, Some(crl(&ca, &[]))).await;
+    e.user("bob@contoso.com").await;
+    e.mode("Required").await;
+    let phone = client(&ca, "bob@contoso.com", -1, 30);
+    assert_eq!(e.request(ASKING, Some(&phone), None).await.0, 200);
+    let watcher = tokio::spawn(tls::watch(e.certs.clone(), e.ca_auth.clone(), std::time::Duration::from_millis(50)));
+    let file = e._dir.path().join("crl.pem");
+    // A list that cannot be read leaves the old one in force.
+    std::fs::write(&file, "-----BEGIN X509 CRL-----\nAAAA\n-----END X509 CRL-----\n").unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    assert_eq!(e.request(ASKING, Some(&phone), None).await.0, 200);
+    std::fs::write(&file, crl(&ca, &[&SERIAL])).unwrap();
+    let mut last = 0;
+    for _ in 0..100 {
+        last = e.request(ASKING, Some(&phone), None).await.0;
+        if last == 403 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(last, 403);
+    watcher.abort();
 }
 
 fn ca_named() -> Ca {

@@ -176,6 +176,7 @@ async fn start_source() -> Server {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path()).await.unwrap();
     store.create_account(ADDR, "Alice Example", Some(&ex_auth::hash_password(PW))).await.unwrap();
+    crate::grant_impersonation(&store, ADDR).await;
     let fake: Shared = Default::default();
     let url = serve(store.clone(), dir.path(), "example.test", Some(fake.clone())).await;
     Server { store, fake, url, _dir: dir }

@@ -550,7 +550,7 @@ async fn serve(config: Config, store: Store) -> anyhow::Result<()> {
     }
     // SIGHUP (systemctl reload exmail) and changed files reload the certificate for every TLS listener.
     tasks.spawn(async move {
-        tls::watch(certs, tls::POLL_INTERVAL).await;
+        tls::watch(certs, cert_auth, tls::POLL_INTERVAL).await;
         Ok(())
     });
     tasks.spawn(collect_garbage(state.store.clone()));

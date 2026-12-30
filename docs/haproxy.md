@@ -145,6 +145,7 @@ frontend https
 # Autodiscover (autodiscover.example.com and /autodiscover): short requests.
 backend exmail_autodiscover
     mode http
+    http-reuse never
     option forwardfor
     timeout server 60s
     option httpchk
@@ -156,6 +157,7 @@ backend exmail_autodiscover
 # `compression` or `filter` lines here: MAPI/HTTP streams its PENDING keep-alives).
 backend exmail_long
     mode http
+    http-reuse never
     option forwardfor
     timeout server 3600s
     timeout tunnel 3600s
@@ -167,6 +169,7 @@ backend exmail_long
 # Everything else (OAB, root, ...).
 backend exmail_web
     mode http
+    http-reuse never
     option forwardfor
     timeout server 60s
     option httpchk
@@ -260,6 +263,12 @@ Notes:
 
 * `option forwardfor` appends the client address to `X-Forwarded-For`; the `del-header` in the frontend removes whatever
   a client sent first (exmail would ignore forged entries anyway, see above).
+* **`http-reuse never`** gives every client connection its own connection to exmail. NTLM and Kerberos sign in a
+  *connection*, not a request (Outlook relies on it): a proxy that sends another client's request over a connection
+  that is already signed in would have it served as the first user. The same holds for any other proxy in front of
+  exmail: turn upstream connection pooling off (nginx: no `keepalive` in the `upstream` block, or `ntlm` with NGINX
+  Plus). As a second line of defence exmail drops the sign-in of a connection when the client address the proxy
+  reports changes, but two clients behind one NAT address look the same to it.
 * `http-request set-timeout client` raises the client timeout only for the long-poll paths. The server timeout of the
   backend must be at least as long as the longest hold: ActiveSync's `HeartbeatInterval` is at most 59 minutes (3540 s).
   Autodiscover, OAB and the rest keep the short timeouts. The server timeout does not apply to the health check.
@@ -289,7 +298,8 @@ STARTTLS/STLS on 25/587/143/110. Use **one certificate for both** with `mail.exa
   `TLS certificate NOT reloaded; keeping the previous one` at error level and goes on with the old certificate.
   As a safety net exmail also checks the two files once a minute and reloads when their size or modification time
   changed, so a replacement without the reload is picked up within a minute; a half-finished renewal (new certificate, old
-  key) is refused until the key arrives.
+  key) is refused until the key arrives. The CA and revocation list files of `[eas_client_cert]` are reloaded in the same
+  way (`client certificate CA and revocation lists reloaded`).
 
 Installing a certificate your administrator or CA gave you (`fullchain.pem`: the certificate followed by its
 intermediates, `privkey.pem`: its key), as root; run it again for every renewed certificate:

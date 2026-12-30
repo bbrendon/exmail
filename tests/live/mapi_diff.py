@@ -72,7 +72,9 @@ class Target:
 
 
 def lab_target(index=0):
-    lines = [l.rstrip("\n").split("\t") for l in open(os.path.join(ROOT, "analysis/raw/lab-credentials.txt")) if "\t" in l]
+    # A worktree has no analysis/raw (git-ignored): EX_RAW_DIR names the one of the main checkout.
+    raw = os.environ.get("EX_RAW_DIR", os.path.join(ROOT, "analysis/raw"))
+    lines = [l.rstrip("\n").split("\t") for l in open(os.path.join(raw, "lab-credentials.txt")) if "\t" in l]
     user, pw = lines[index]
     t = Target("lab", LAB_BASE, user, pw, "ntlm")
     t.autodiscover()
@@ -795,7 +797,8 @@ def categories(s, out, n):
         seed_for_tables(s, fslot, fid)
         NS = tag(0x0E1D, PT_UNICODE)
         row_type, depth, ccount, cunread, inum, mid_t = tag(0x0FF5, PT_I4), tag(0x3005, PT_I4), tag(0x3602, PT_I4), tag(0x3603, PT_I4), tag(0x674E, PT_I4), tag(0x674D, PT_I8)
-        cols = [T["PR_SUBJECT"], T["PR_MESSAGE_CLASS"], T["PR_IMPORTANCE"], row_type, depth, ccount, cunread, inum, mid_t]
+        fids = [tag(0x6748, PT_I8), tag(0x6749, PT_I8)]
+        cols = [T["PR_SUBJECT"], T["PR_MESSAGE_CLASS"], T["PR_IMPORTANCE"], row_type, depth, ccount, cunread, inum, mid_t, *fids]
 
         def fresh():
             t = s.slot()
@@ -803,11 +806,13 @@ def categories(s, out, n):
             s.run(rop_set_columns(t, cols)).skip_status(0x12)
             return t
 
-        def fmt(row):
+        def fmt(row, restricted=False):
             vals = []
             for t, v in row:
                 if t == mid_t:
                     vals.append("instid:%s" % ("err" if isinstance(v, tuple) else "set"))
+                elif t in fids:
+                    vals.append("fid:%s" % ("err" if isinstance(v, tuple) else "view" if restricted or v & (1 << 64) - 1 == fid & (1 << 64) - 1 else "other"))
                 elif isinstance(v, tuple):
                     vals.append(n.value(t, v).replace("ERR ", ""))
                 else:
@@ -821,7 +826,9 @@ def categories(s, out, n):
                 return []
             out("%s -> %d rows" % (label, len(d["rows"])))
             for r in d["rows"]:
-                out("   " + fmt(r))
+                # Exchange answers a restricted grouped view from a search folder of its own, whose id its headers carry
+                # (MapiViewMessage: the materialized restriction).
+                out("   " + fmt(r, "restricted" in label))
             return d["rows"]
 
         def header_ids(rows):

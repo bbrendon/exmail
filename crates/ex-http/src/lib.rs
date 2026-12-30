@@ -59,11 +59,19 @@ impl AppState {
 
     /// The account, and whether it logged on with a password (Basic, NTLM, Negotiate) rather than a token.
     async fn authenticate_inner(&self, headers: &HeaderMap) -> Result<(Account, bool), Response> {
-        let Some(value) = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) else {
+        let Some(value) = headers.get(header::AUTHORIZATION) else {
             // No credentials in this request: an NTLM-authenticated connection speaks for itself (IIS keeps the
             // identity for the life of the connection).
-            if let Some(id) = ntlm::connection_account() {
-                return match self.store.account(id).await {
+            if let Some(id) = ntlm::connection_identity() {
+                match ex_auth::still_proven(&self.store, id.account, id.proof, via()).await {
+                    Ok(true) => {}
+                    Ok(false) => return Err(self.challenge()),
+                    Err(e) => {
+                        tracing::error!(error = %e, "store error during authentication");
+                        return Err(StatusCode::INTERNAL_SERVER_ERROR.into_response());
+                    }
+                }
+                return match self.store.account(id.account).await {
                     // Disabled or gone in AD since the handshake: the connection's identity no longer signs in.
                     Ok(a) => match self.store.account_sign_in_refused(a.id).await {
                         Ok(false) => Ok((a, true)),
@@ -82,6 +90,8 @@ impl AppState {
             }
             return Err(self.challenge());
         };
+        // Credentials that cannot be read are wrong ones, not none: the connection does not speak for them.
+        let Ok(value) = value.to_str() else { return Err(self.challenge()) };
         if let Some(token) = oauth::bearer_token(value)
             && let Some(r) = self.bearer(token, headers).await
         {
@@ -96,7 +106,7 @@ impl AppState {
             };
         }
         let creds = Credentials::from_basic_header(value).map_err(|_| self.challenge())?;
-        match ex_auth::authenticate_as(&self.store, &creds, self.default_domain().as_deref(), ex_auth::Via { protocol: ntlm::current_protocol().and_then(app_protocol), ip: proxy::current_client() }).await {
+        match ex_auth::authenticate_as(&self.store, &creds, self.default_domain().as_deref(), via()).await {
             Ok(a) => Ok((a, true)),
             Err(AuthError::Store(e)) => {
                 tracing::error!(error = %e, "store error during authentication");
@@ -151,6 +161,11 @@ impl AppState {
         }
         r
     }
+}
+
+/// How the current request came in.
+fn via() -> ex_auth::Via {
+    ex_auth::Via { protocol: ntlm::current_protocol().and_then(app_protocol), ip: proxy::current_client() }
 }
 
 /// The app password protocol of a virtual directory (OAB downloads and RPC over HTTP belong to Outlook's MAPI).

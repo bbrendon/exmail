@@ -54,7 +54,11 @@ pub async fn handle(state: &AppState, parts: Parts, body: Body, rest: &str) -> R
         Err(e) => return store_error(e),
     };
     let account = match state.store.account(s.account_id).await {
-        Ok(a) if !refused && session::password_tag(a.password_hash.as_deref()) == s.password_tag => a,
+        Ok(a) => session::current_tag(&state.store, &a).await.map(|t| (a, t)),
+        Err(e) => Err(e),
+    };
+    let account = match account {
+        Ok((a, tag)) if !refused && tag == s.password_tag => a,
         Ok(_) | Err(ex_store::Error::NotFound) => {
             sessions.remove(&token).await;
             return unauthenticated();
@@ -342,7 +346,10 @@ async fn login(state: &AppState, headers: &HeaderMap, body: Body) -> Response {
         Ok(acct) => {
             // Only after the password was right.
             tri!(crate::access::require(state, acct.id).await);
-            let tag = session::password_tag(acct.password_hash.as_deref());
+            let tag = match session::current_tag(store, &acct).await {
+                Ok(t) => t,
+                Err(e) => return store_error(e),
+            };
             let Some((token, csrf)) = session::sessions(&state.config.data_dir).create(acct.id, tag).await else {
                 tracing::error!("no random numbers for a web mail session");
                 return error(StatusCode::INTERNAL_SERVER_ERROR, "InternalServerError", "Internal error.");

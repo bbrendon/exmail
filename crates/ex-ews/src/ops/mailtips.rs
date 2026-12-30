@@ -17,12 +17,10 @@ use ex_pim::{Oof, OofState};
 const MAX_RECIPIENTS: usize = 50;
 /// `MailTipsConfiguration.MailTipsLargeAudienceCap`.
 const LARGE_AUDIENCE_CAP: u32 = 1000;
-/// The size a mailbox accepts (the SMTP receive limit, `ex_smtp::Limits::default`), reported by
-/// `GetServiceConfiguration` from the organization's transport settings.
-const MAX_MESSAGE_SIZE: usize = 37_748_736;
-/// The lab mailbox's own `MaxReceiveSize` (`RecipientData.MaxReceiveSize`), which `GetMailTips` reports for the
-/// recipient instead of the organization value.
-const MAILBOX_MAX_MESSAGE_SIZE: usize = 10_485_760;
+/// A size limit as a MailTip carries it: bytes, `Int32.MaxValue` when unlimited.
+pub fn tip_size(limit: Option<u64>) -> u64 {
+    limit.map_or(i32::MAX as u64, |n| n.min(i32::MAX as u64))
+}
 
 // `MailTipTypes` flags.
 const OUT_OF_OFFICE: u32 = 0x2;
@@ -276,12 +274,13 @@ async fn write_mail_tips(ctx: &Ctx, snap: &Snapshot, sender: SenderContext, rcpt
         o.el("t:ExternalMemberCount", &n.to_string());
     }
     if want & MAX_SIZE != 0 && !matches!(target, Target::External | Target::Invalid) && !restricted {
-        // `RecipientData.MaxReceiveSize`: the mailbox's own comes first.
+        // The organization's `MaxReceiveSize`, the recipient's own first.
         let own = match &target {
             Target::Mailbox(a) => snap.mailbox_limits(a.id).max_receive,
             _ => None,
         };
-        o.el("t:MaxMessageSize", &own.unwrap_or(MAILBOX_MAX_MESSAGE_SIZE as u64).to_string());
+        let size = own.or(ex_directory::transport::config::load(ctx.store()).await.ok().and_then(|c| c.max_receive_size));
+        o.el("t:MaxMessageSize", &tip_size(size).to_string());
     }
     if want & DELIVERY_RESTRICTED != 0 && internal {
         // The recipient's delivery restrictions (accept / reject lists, require sender authentication).
@@ -474,7 +473,10 @@ pub async fn get_service_configuration(ctx: &Ctx, req: &Node) -> R<String> {
             let org = ctx.store().mailtips_org().await.map_err(|e| EwsError::msg("ErrorInternalServerError", e.to_string()))?;
             o.bool_el("t:MailTipsEnabled", org.all_tips_enabled);
             o.el("t:MaxRecipientsPerGetMailTipsRequest", &MAX_RECIPIENTS.to_string());
-            o.el("t:MaxMessageSize", &MAX_MESSAGE_SIZE.to_string());
+            // The organization's `MaxSendSize`, the sender's own first.
+            let own = ctx.snapshot().await?.mailbox_limits(ctx.caller.id).max_send;
+            let size = own.or(ex_directory::transport::config::load(ctx.store()).await?.max_send_size);
+            o.el("t:MaxMessageSize", &tip_size(size).to_string());
             o.el("t:LargeAudienceThreshold", &org.large_audience_threshold.to_string());
             o.bool_el("t:ShowExternalRecipientCount", org.external_recipients_tips_enabled);
             domains(&mut o, ctx, None);

@@ -159,6 +159,10 @@ pub mod attrs {
     pub const X500_ADDRESSES: &str = "x500_addresses";
     /// The AD `objectSid` of a synchronised user in its string form (`S-1-5-21-...`).
     pub const OBJECT_SID: &str = "object_sid";
+    /// The AD `sAMAccountName` of a synchronised user, the name in its Kerberos tickets.
+    pub const SAM_ACCOUNT_NAME: &str = "sam_account_name";
+    /// The AD `pwdLastSet` of a synchronised user (an opaque number here): a new value means a new password.
+    pub const PWD_LAST_SET: &str = "pwd_last_set";
     /// Largest `x500_addresses` value in bytes (every other attribute: 1024). Exchange's `proxyAddresses` has no practical
     /// limit, and a mailbox migrated across versions carries many x500 values; the bound is for untrusted input.
     pub const MAX_X500_VALUE: usize = 64 * 1024;
@@ -1122,6 +1126,40 @@ impl Store {
         .fetch_optional(self.pool())
         .await?;
         Ok(r.is_some_and(|r| r.0))
+    }
+
+    /// The mailboxes whose AD user has this logon name (`sAMAccountName`, case-insensitive), as the AD sync last read it. The
+    /// name is unique in a domain, so more than one means the synchronised users come from several.
+    pub async fn accounts_by_ad_logon_name(&self, name: &str) -> Result<Vec<Account>> {
+        Ok(sqlx::query_as(
+            "SELECT id, primary_address, display_name, password_hash, modseq FROM account WHERE id IN (SELECT account_id \
+             FROM account_attr WHERE name = 'sam_account_name' AND source = 'ad' AND value = ? COLLATE NOCASE)",
+        )
+        .bind(name)
+        .fetch_all(self.pool())
+        .await?)
+    }
+
+    /// The logon name of the mailbox's AD user, when the AD sync has read it.
+    pub async fn ad_logon_name(&self, id: i64) -> Result<Option<String>> {
+        self.ad_attr(id, attrs::SAM_ACCOUNT_NAME).await
+    }
+
+    /// What changes when the account's password does: the stored hash and, for an AD user (whose password only AD has), the
+    /// `pwdLastSet` the sync last read. The web clients bind their sessions to it.
+    pub async fn password_version(&self, account: &Account) -> Result<Option<String>> {
+        Ok(match self.ad_attr(account.id, attrs::PWD_LAST_SET).await? {
+            Some(set) => Some(format!("{}|{set}", account.password_hash.as_deref().unwrap_or(""))),
+            None => account.password_hash.clone(),
+        })
+    }
+
+    async fn ad_attr(&self, id: i64, name: &str) -> Result<Option<String>> {
+        Ok(sqlx::query_scalar("SELECT value FROM account_attr WHERE account_id = ? AND name = ? AND source = 'ad'")
+            .bind(id)
+            .bind(name)
+            .fetch_optional(self.pool())
+            .await?)
     }
 
     /// Removes a mailbox with all its mail, folders, calendar and contact items, addresses, permissions and group

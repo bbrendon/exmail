@@ -159,6 +159,38 @@ async fn refused_tickets_get_the_plain_challenge() {
     }
 }
 
+/// The ticket's name is an AD logon name: it opens that user's mailbox, not one that merely has the name in an address.
+#[tokio::test]
+async fn the_logon_name_decides_the_mailbox_not_an_address() {
+    let srv = server().await;
+    let sam = |id: i64, name: &'static str| {
+        let st = srv.store.clone();
+        async move { st.set_attr(id, ex_store::attrs::SAM_ACCOUNT_NAME, name, ex_store::Source::Ad).await.unwrap() }
+    };
+    let domains = ["contoso.com".to_owned()];
+    let who = |name: &'static str| {
+        let (st, domains) = (srv.store.clone(), &domains);
+        async move { krb::account_for(&st, name, "AD.CONTOSO.COM", domains, Some("contoso.com")).await.ok().map(|a| a.id) }
+    };
+    let john = srv.user("john.smith@contoso.com", "unused").await;
+    let jane = srv.user("jsmith@contoso.com", "unused").await;
+    let bob = srv.user("bob@contoso.com", "unused").await;
+    srv.store.add_address(bob, "robert@contoso.com").await.unwrap();
+    // Not synchronised: the primary address only, never an alias.
+    assert_eq!((who("bob").await, who("robert").await), (Some(bob), None));
+    // `jsmith` is John's logon name and Jane's address.
+    sam(jane, "janes").await;
+    assert_eq!(who("jsmith").await, None, "known to be another user's mailbox");
+    sam(john, "JSmith").await;
+    assert_eq!((who("jsmith").await, who("janes").await, who("john.smith").await), (Some(john), Some(jane), None));
+    let r = get(&mut srv.connect().await, Some(&negotiate(&spec("jsmith")))).await;
+    assert_eq!(r.status, 200, "{:?}", r.headers);
+    assert_plain_challenge(&get(&mut srv.connect().await, Some(&negotiate(&spec("robert")))).await);
+    // The same logon name in two domains is nobody's.
+    sam(bob, "jsmith").await;
+    assert_eq!(who("jsmith").await, None);
+}
+
 #[tokio::test]
 async fn a_replayed_ap_req_is_refused() {
     let srv = server().await;

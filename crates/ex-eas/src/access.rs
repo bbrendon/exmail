@@ -59,6 +59,16 @@ impl Dev {
         Ok(previous)
     }
 
+    /// The store id of the quarantine mail in the Inbox, the one item a device in quarantine may fetch.
+    pub(crate) async fn abq_item(&self) -> Result<Option<i64>, Fail> {
+        Ok(sqlx::query_scalar("SELECT abq_item FROM device WHERE account_id = ? AND device_id = ?").bind(self.account_id).bind(&self.device_id).fetch_optional(self.pool()).await?.flatten())
+    }
+
+    pub(crate) async fn set_abq_item(&self, item: i64) -> Result<(), sqlx::Error> {
+        sqlx::query("UPDATE device SET abq_item = ? WHERE account_id = ? AND device_id = ?").bind(item).bind(self.account_id).bind(&self.device_id).execute(self.pool()).await?;
+        Ok(())
+    }
+
     /// Adds an entry to the mailbox log and drops the oldest ones beyond the limits.
     pub(crate) async fn log_entry(&self, entry: &str) {
         let r = async {

@@ -126,6 +126,7 @@ async fn start(domain: &str, accounts: &[(&str, &str)], password: &str) -> Serve
     let store = Store::open(dir.path()).await.unwrap();
     for (addr, name) in accounts {
         store.create_account(addr, name, Some(&ex_auth::hash_password(password))).await.unwrap();
+        crate::grant_impersonation(&store, addr).await;
     }
     let fake: Shared = Default::default();
     let state = AppState { config: Arc::new(config), store: store.clone(), tls: None };

@@ -55,6 +55,7 @@ async fn start_source() -> Server {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path()).await.unwrap();
     store.create_account(ADDR, "Alice Example", Some(&ex_auth::hash_password(PW))).await.unwrap();
+    crate::grant_impersonation(&store, ADDR).await;
     let url = serve_ews(&store, dir.path(), "example.test").await;
     Server { store, url, _dir: dir }
 }
@@ -168,6 +169,7 @@ async fn rules_are_imported_kept_in_step_never_duplicated_and_run_at_delivery() 
     let json = std::fs::read_to_string(ex_migrate::migrate::mailbox_dir(state_dir.path(), ADDR).join("inbox-rules.json")).unwrap();
     assert!(json.contains("Odd one") && json.contains("Invoices"));
     // Outlook on the web reads the rules through EWS: every imported rule shows, none as IsNotSupported.
+    crate::grant_impersonation(&target, "alice@new.test").await;
     let ews = client(serve_ews(&target, target_dir.path(), "new.test").await, "alice@new.test", "newpw");
     let shown = ews.inbox_rules("alice@new.test").await.unwrap();
     let shown = ex_migrate::rules::source_rules(&shown);

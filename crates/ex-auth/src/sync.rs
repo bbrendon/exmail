@@ -956,6 +956,10 @@ fn user_rec(e: &Entry, map: &BTreeMap<String, String>) -> UserRec {
         values.insert(name.clone(), v);
     }
     values.insert(attrs::OBJECT_SID.to_owned(), e.sid_str());
+    for name in [attrs::SAM_ACCOUNT_NAME, attrs::PWD_LAST_SET] {
+        let ldap = if name == attrs::PWD_LAST_SET { "pwdlastset" } else { "samaccountname" };
+        values.insert(name.to_owned(), e.first(ldap).map(|v| v.chars().take(256).collect()));
+    }
     let x500 = x500_addresses(e, primary.as_deref());
     values.insert(
         attrs::X500_ADDRESSES.to_owned(),
@@ -1036,6 +1040,9 @@ fn external_address(e: &Entry) -> Option<String> {
 fn contact_rec(e: &Entry, map: &BTreeMap<String, String>, mail_user: bool) -> Option<ContactRec> {
     let address = external_address(e)?;
     let mut r = user_rec(e, map);
+    // Only a mailbox signs in here.
+    r.values.remove(attrs::SAM_ACCOUNT_NAME);
+    r.values.remove(attrs::PWD_LAST_SET);
     for (name, attr) in [(attrs::ALIAS, "mailnickname"), (attrs::NAME, "cn")] {
         r.values.insert(
             name.to_owned(),
@@ -1168,6 +1175,8 @@ async fn fetch(auth: &LdapAuth, sync: &LdapSync) -> Result<Fetched, String> {
             "memberOf",
             "msExchRecipientTypeDetails",
             "objectSid",
+            "sAMAccountName",
+            "pwdLastSet",
             "primaryGroupID",
             "userAccountControl",
             "legacyExchangeDN",

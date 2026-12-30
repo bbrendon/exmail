@@ -26,6 +26,33 @@ impl MailboxLimits {
     }
 }
 
+/// The store never takes a larger message.
+pub const STORE_MAX_MESSAGE_SIZE: u64 = 1 << 30;
+
+/// What one mailbox may send and receive, in bytes: its own limit, else the organization's, never more than the
+/// store's 1 GB (so never unlimited).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MessageSizes {
+    pub send: u64,
+    pub receive: u64,
+}
+
+impl MessageSizes {
+    pub fn new(own: MailboxLimits, org: &crate::transport::config::TransportConfig) -> Self {
+        let clamp = |own: Option<u64>, org: Option<u64>| own.or(org).unwrap_or(STORE_MAX_MESSAGE_SIZE).min(STORE_MAX_MESSAGE_SIZE);
+        Self { send: clamp(own.max_send, org.max_send_size), receive: clamp(own.max_receive, org.max_receive_size) }
+    }
+
+    /// `MailboxInfo.MaxMessageSize`, what a message saved in the mailbox may have: the larger of the two.
+    pub fn message(self) -> u64 {
+        self.send.max(self.receive)
+    }
+
+    pub async fn load(store: &ex_store::Store, own: MailboxLimits) -> ex_store::Result<Self> {
+        Ok(Self::new(own, &crate::transport::config::load(store).await?))
+    }
+}
+
 impl crate::Snapshot {
     /// The limits of a mailbox; all `None` for an unknown one.
     pub fn mailbox_limits(&self, account: i64) -> MailboxLimits {

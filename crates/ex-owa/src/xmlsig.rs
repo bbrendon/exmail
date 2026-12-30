@@ -11,6 +11,8 @@
 //!   a `KeyValue` is never used and a certificate is never trusted for being in the message;
 //! * exactly one `Reference`, whose `URI` is `#` + the ID of the assertion the signature is a direct child of; only the
 //!   enveloped-signature and exclusive canonicalization transforms; IDs are unique in the document;
+//! * the signature of `SignedInfo` is checked before the assertion is canonicalized and digested, so a message that no
+//!   trusted key signed costs little more than reading it;
 //! * the caller reads the claims from the canonical bytes that were digested ([`Verified::canonical`]), never from the
 //!   original tree, so what is read is exactly what was signed.
 
@@ -31,6 +33,9 @@ const MAX_ATTRS: usize = 64;
 /// Most namespace bindings in scope at one element (a response has a dozen): the scope is copied for every element that
 /// declares one, and 20 000 elements with thousands of bindings in scope cost seconds of CPU.
 const MAX_NS_SCOPE: usize = 128;
+/// Most prefixes in an `InclusiveNamespaces PrefixList` (AD FS sends none, others a handful): every one is looked up again
+/// for every element that is canonicalized.
+const MAX_PREFIX_LIST: usize = 32;
 
 /// What is wrong with the XML or the signature; the text goes to the `X-AdfsError` header.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -265,18 +270,19 @@ impl Doc {
         used.dedup();
         // `xml` is always bound and never rendered.
         used.retain(|p| p != "xml");
-        let mut rendered = rendered_in.clone();
+        // Copied only for an element that declares something: most declare nothing.
+        let mut rendered = std::borrow::Cow::Borrowed(rendered_in);
         let mut decls: Vec<(String, String)> = Vec::new();
         for p in used {
             let uri = scope.get(&p).cloned().unwrap_or_default();
             if p.is_empty() && uri.is_empty() {
                 if rendered.get("").is_some_and(|u| !u.is_empty()) {
                     decls.push((String::new(), String::new()));
-                    rendered.insert(String::new(), String::new());
+                    rendered.to_mut().insert(String::new(), String::new());
                 }
             } else if rendered.get(&p) != Some(&uri) {
                 decls.push((p.clone(), uri.clone()));
-                rendered.insert(p, uri);
+                rendered.to_mut().insert(p, uri);
             }
         }
         out.push(b'<');
@@ -399,7 +405,10 @@ fn exc_c14n_prefixes(doc: &Doc, method: usize) -> Result<Vec<String>, XmlError> 
         let n = doc.node(c);
         if n.ns == NS_EXC_C14N && n.local == "InclusiveNamespaces" {
             if let Some(p) = doc.attr(c, "PrefixList") {
-                list.extend(p.split_ascii_whitespace().map(str::to_owned));
+                list.extend(p.split_ascii_whitespace().take(MAX_PREFIX_LIST + 1).map(str::to_owned));
+                if list.len() > MAX_PREFIX_LIST {
+                    return err("too many prefixes in InclusiveNamespaces");
+                }
             }
         } else {
             return err("unexpected element in a canonicalization method");
@@ -517,12 +526,6 @@ pub fn verify_enveloped(doc: &Doc, signed: usize, id: &str, trusted: &[String], 
     let ref_prefixes = exc_c14n_prefixes(doc, ts[1])?;
     let dig_uri = doc.attr(dm, "Algorithm").unwrap_or_default();
     let Some(dalg) = digest_alg(dig_uri) else { return err(format!("unsupported digest algorithm '{dig_uri}'")) };
-    let canonical = doc.c14n(signed, Some(sig), &ref_prefixes);
-    let computed = digest::digest(dalg, &canonical);
-    let claimed = b64(&doc.text(dv))?;
-    if !constant_time_eq(computed.as_ref(), &claimed) {
-        return err("the digest of the assertion does not match the signature (the assertion was altered)");
-    }
     // The key: an X509Certificate of the KeyInfo whose thumbprint is configured.
     let Some(ki) = key_info else { return err("the signature has no KeyInfo; the signing certificate cannot be resolved") };
     let trusted: Vec<String> = trusted.iter().map(|t| normalize_thumbprint(t)).filter(|t| !t.is_empty()).collect();
@@ -558,6 +561,13 @@ pub fn verify_enveloped(doc: &Doc, signed: usize, id: &str, trusted: &[String], 
     let signed_bytes = doc.c14n(signed_info, None, &si_prefixes);
     let sig_bytes = b64(&doc.text(sig_value))?;
     signature::UnparsedPublicKey::new(alg, &pk).verify(&signed_bytes, &sig_bytes).map_err(|_| XmlError("the signature verification failed".into()))?;
+    // The assertion last: it is the large part, and up to here nothing of it was worked on for a sender without the key.
+    let canonical = doc.c14n(signed, Some(sig), &ref_prefixes);
+    let computed = digest::digest(dalg, &canonical);
+    let claimed = b64(&doc.text(dv))?;
+    if !constant_time_eq(computed.as_ref(), &claimed) {
+        return err("the digest of the assertion does not match the signature (the assertion was altered)");
+    }
     Ok(Verified { canonical, thumbprint: tp })
 }
 

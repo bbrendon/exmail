@@ -709,6 +709,18 @@ fn rename_calendar_members(v: &mut Value) {
     }
 }
 
+/// `FolderChange.FolderId` is typed by its `__type`: the client names a default folder (the "Assign policy" menu of
+/// Drafts) by `DistinguishedFolderId`, which in EWS XML is its own element.
+fn name_changed_folders(body: &mut Value) {
+    let Some(changes) = body.get_mut("FolderChanges").and_then(Value::as_array_mut) else { return };
+    for change in changes.iter_mut().filter_map(Value::as_object_mut) {
+        let distinguished = change.get("FolderId").and_then(|f| f.get("__type")).and_then(Value::as_str).is_some_and(|t| t.starts_with("DistinguishedFolderId:"));
+        if distinguished && let Some(id) = change.remove("FolderId") {
+            change.insert("DistinguishedFolderId".into(), id);
+        }
+    }
+}
+
 /// The client writes `ConversationAction.RetentionPolicyType` as the number of the enum (`RetentionType`: Delete, Archive),
 /// which the data contract takes and the EWS schema does not.
 fn name_retention_types(body: &mut Value) {
@@ -738,6 +750,9 @@ pub fn owa_members_to_ews(action: &str, body: &mut Value) {
     rename_calendar_members(body);
     if action == "ApplyConversationAction" {
         name_retention_types(body);
+    }
+    if action == "UpdateFolder" {
+        name_changed_folders(body);
     }
     let Some(o) = body.as_object_mut() else { return };
     if let Some(Value::Object(p)) = o.remove("Paging") {

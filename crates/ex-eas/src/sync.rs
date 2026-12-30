@@ -1077,6 +1077,36 @@ async fn mailbox_quota(ctx: &Ctx) -> Result<(), Fail> {
     }
 }
 
+/// The answer to a client command a device in quarantine may not run (nothing is changed, read or sent); `None`: it runs.
+// Every command but Fetch is Status 6
+// (`BlockClientCommandOnQuarantine` is on: ActiveSync.settings.ini in Microsoft.Exchange.AirSync.Common.dll) - and
+// CheckAndBlockClientFetchOnQuarantine - a Fetch of an item that is there, but is not the quarantine mail, is Status 9.
+// The original lets the Fetch through while there is no quarantine mail (the device discovery period of a new device,
+// which knows no item yet); here it is refused then too, since exmail has no mail when the texts for it are missing.
+async fn quarantine_block(ctx: &Ctx, short: &str, folder: &Folder, cmd: &ClientCmd) -> Result<Option<Element>, Fail> {
+    if !ctx.quarantined {
+        return Ok(None);
+    }
+    let refused = |tag: ex_wbxml::Tag, server_id: &str, instance: &Option<DateTime<Utc>>| {
+        let mut r = Element::new(tag).with(Element::text(a::SERVER_ID, server_id));
+        if let Some(at) = instance {
+            r.push(Element::text(ab::INSTANCE_ID, crate::compact_date(*at)));
+        }
+        r.with(Element::text(a::STATUS, 6))
+    };
+    Ok(match cmd {
+        ClientCmd::Add { client_id, .. } => Some(Element::new(a::ADD).with(Element::text(a::CLIENT_ID, client_id)).with(Element::text(a::STATUS, 6))),
+        ClientCmd::Change { server_id, instance, .. } => Some(refused(a::CHANGE, server_id, instance)),
+        ClientCmd::Delete { server_id, instance } => Some(refused(a::DELETE, server_id, instance)),
+        ClientCmd::Fetch { server_id } => match resolve_item(ctx, short, folder, server_id).await? {
+            Some(item) if ctx.dev.abq_item().await? != Some(item.id) => {
+                Some(Element::new(a::FETCH).with(Element::text(a::SERVER_ID, server_id)).with(Element::text(a::STATUS, 9)))
+            }
+            _ => None,
+        },
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn apply_command(
     ctx: &Ctx,
@@ -1091,6 +1121,10 @@ async fn apply_command(
 ) -> Result<(), Fail> {
     let short = c.id.as_str();
     let account = ctx.aid();
+    if let Some(refusal) = quarantine_block(ctx, short, folder, cmd).await? {
+        responses.push(refusal);
+        return Ok(());
+    }
     match cmd {
         ClientCmd::Add { client_id, data } => {
             let mut resp = Element::new(a::ADD).with(Element::text(a::CLIENT_ID, client_id));

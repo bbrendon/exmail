@@ -15,6 +15,8 @@ mod message_category;
 mod mobile_policy;
 mod moderation;
 mod mrm;
+mod mrm_archive_run;
+mod mrm_archive_tags;
 mod mrm_never;
 mod mrm_optin;
 mod opath;

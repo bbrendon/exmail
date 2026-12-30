@@ -154,7 +154,7 @@ impl NotifyShared {
         {
             v.push(folder);
         }
-        self.mark(Some(folder));
+        self.still_pending();
     }
 
     /// A spooler told the store about new mail: registrations for new-mail events hear about it, whoever raised it.
@@ -309,17 +309,56 @@ pub async fn collect(env: &Env, regs: &[Registration], objects: &mut HashMap<u32
     }
     let mut events = 0usize;
 
-    // Search folders that finished populating.
+    // Search folders that finished populating. The folder is modified when the criteria are set, when the population starts
+    // and when it ends (the lab's order; no counts, which a client would take for the number of hits), and a table that shows
+    // the folder changes if messages were found: Outlook shows hits only after that.
     for f in &searched {
-        for r in regs.iter().filter(|r| wants(r, FNEV_SEARCH_COMPLETE) && matches!(r.scope, Scope::Store) || matches!(r.scope, Scope::Folder(x) if x == *f) && wants(r, FNEV_SEARCH_COMPLETE)) {
-            if full(out, events, budget) {
-                break;
+        work.remove(f);
+        let fid = fid_for_folder_row(*f).to_wire();
+        let hears = |r: &Registration, ty: u16| wants(r, ty) && (matches!(r.scope, Scope::Store) || matches!(r.scope, Scope::Folder(x) if x == *f));
+        let mut body = Writer::new();
+        let mut count = 0usize;
+        for step in 0..4 {
+            if step == 2 {
+                for r in regs.iter().filter(|r| wants(r, FNEV_TABLE_MODIFIED)) {
+                    let handle = match r.scope {
+                        Scope::Table { handle, folder } if folder == *f => handle,
+                        Scope::Rows => r.handle,
+                        _ => continue,
+                    };
+                    let Some(Obj::Table(t)) = objects.get_mut(&handle) else { continue };
+                    if t.columns_set && matches!(t.source, Source::Contents { folder, .. } if folder == *f) {
+                        t.refresh(env).await;
+                        // Later changes are told against these rows.
+                        t.take_notified();
+                        if !t.visible_keys().is_empty() {
+                            count += 1;
+                            header(&mut body, handle, r.logon_id);
+                            body.u16(FNEV_TABLE_MODIFIED).u16(TABLE_CHANGED);
+                        }
+                    }
+                }
             }
-            events += 1;
-            header(out, r.handle, r.logon_id);
-            out.u16(FNEV_SEARCH_COMPLETE);
-            out.bytes(&fid_for_folder_row(*f).to_wire());
+            for r in regs.iter().filter(|r| step < 3 && hears(r, FNEV_OBJECT_MODIFIED)) {
+                count += 1;
+                header(&mut body, r.handle, r.logon_id);
+                body.u16(FNEV_OBJECT_MODIFIED).bytes(&fid).u16(0);
+            }
+            for r in regs.iter().filter(|r| step == 3 && hears(r, FNEV_SEARCH_COMPLETE)) {
+                count += 1;
+                header(&mut body, r.handle, r.logon_id);
+                body.u16(FNEV_SEARCH_COMPLETE).bytes(&fid);
+            }
         }
+        if events + count > MAX_EVENTS || out.len() + body.len() + EVENT_MARGIN > budget {
+            // Not half of it: the next collection has the room (unless no response could hold it).
+            if count <= MAX_EVENTS {
+                shared.search_complete(*f);
+            }
+            continue;
+        }
+        events += count;
+        out.bytes(body.as_slice());
     }
 
     // `RopTransportNewMail`: the NewMail event carries the class and flags the spooler named. Exchange's advisors
@@ -505,7 +544,17 @@ pub async fn collect(env: &Env, regs: &[Registration], objects: &mut HashMap<u32
             }
         }
         // The folder itself: counts changed (with the change that marked it, as before).
-        if marked && let Ok(c) = store.folder_counts(account, folder).await {
+        // A search folder holds no messages itself, so the store would count none.
+        if marked && env.folders.search(folder).is_some() {
+            for r in regs.iter().filter(|r| wants(r, FNEV_OBJECT_MODIFIED) && (matches!(r.scope, Scope::Store) || matches!(r.scope, Scope::Folder(f) if f == folder))) {
+                if full(out, events, budget) {
+                    break;
+                }
+                events += 1;
+                header(out, r.handle, r.logon_id);
+                out.u16(FNEV_OBJECT_MODIFIED).bytes(&fid.to_wire()).u16(0);
+            }
+        } else if marked && let Ok(c) = store.folder_counts(account, folder).await {
             for r in regs.iter().filter(|r| matches!(r.scope, Scope::Store) || matches!(r.scope, Scope::Folder(f) if f == folder)) {
                 if full(out, events, budget) {
                     break;

@@ -289,6 +289,20 @@ async fn a_password_change_ends_the_session() {
     assert_eq!(send(&env, Method::GET, "/mail/api/v1/me", &c, "").await.status, StatusCode::UNAUTHORIZED);
 }
 
+/// An AD user's password is in AD only: the session ends when the AD sync has read a new `pwdLastSet`.
+#[tokio::test]
+async fn an_ad_password_change_ends_the_session() {
+    let env = enabled().await;
+    let alice = env.store.account_by_address("alice@example.com").await.unwrap().unwrap();
+    let set = |v: &'static str| env.store.set_attr(alice.id, ex_store::attrs::PWD_LAST_SET, v, ex_store::Source::Ad);
+    set("133800000000000000").await.unwrap();
+    let (cookie, _) = login(&env, "alice@example.com", "alice-pw").await;
+    let c = [("cookie", cookie.as_str())];
+    assert_eq!(send(&env, Method::GET, "/mail/api/v1/me", &c, "").await.status, StatusCode::OK);
+    set("133900000000000000").await.unwrap();
+    assert_eq!(send(&env, Method::GET, "/mail/api/v1/me", &c, "").await.status, StatusCode::UNAUTHORIZED);
+}
+
 #[tokio::test]
 async fn the_app_page_is_served_for_client_routes() {
     let env = enabled().await;

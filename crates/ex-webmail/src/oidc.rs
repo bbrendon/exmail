@@ -2,9 +2,9 @@
 //! Not part of Exchange. The protocol logic (discovery, PKCE, ID token validation, claim to mailbox mapping) is
 //! `ex_http::oidc`, shared with OWA's `/owa/oidc` sign-in; this file keeps what is specific to `/mail/`.
 //!
-//! * `GET /mail/auth/login[?dest=/mail/...]`: redirects to the provider. `state`, `nonce` and the PKCE verifier are
-//!   kept in memory, keyed by a random id that travels in a short-lived cookie (so a callback can only complete in
-//!   the browser that started the login).
+//! * `GET /mail/auth/login[?dest=/mail/...]`: redirects to the provider. `state`, `nonce` and the PKCE verifier travel in
+//!   a short-lived signed cookie, as in OWA's sign-in (so a callback can only complete in the browser that started the
+//!   login, and starting logins costs the server no memory).
 //! * `GET /mail/auth/callback`: checks the state, exchanges the code, validates the ID token, finds the mailbox and
 //!   starts the normal web mail session (cookie and CSRF token as the password sign-in does), then goes to `dest`.
 //!   The answer is a small page that moves on by itself, not a redirect: the session cookie is `SameSite=Strict`
@@ -33,23 +33,43 @@ const COOKIE: &str = "exmail_webmail_oidc";
 const COOKIE_PATH: &str = "/mail/auth/";
 /// How long a login may take.
 const TTL: Duration = Duration::from_secs(600);
-/// Logins in flight at once (an unauthenticated client can start them).
-const MAX_PENDING: usize = 5000;
+/// Used logins remembered until they expire, so that none is used twice. Beyond this the oldest is forgotten; the provider
+/// takes each code once anyway.
+const MAX_USED: usize = 5000;
 const MAX_PARAM_LEN: usize = 2048;
 const MAX_DEST_LEN: usize = 1024;
 
+const SEAL: &str = "webmail-oidc-state";
+
 struct Pending {
-    data_dir: std::path::PathBuf,
+    expires: u64,
     state: String,
     nonce: String,
     verifier: String,
     dest: String,
-    at: Instant,
 }
 
-fn pending() -> &'static Mutex<HashMap<String, Pending>> {
-    static P: OnceLock<Mutex<HashMap<String, Pending>>> = OnceLock::new();
-    P.get_or_init(Default::default)
+impl Pending {
+    fn seal(&self, state: &AppState) -> String {
+        let text = format!("{}|{}|{}|{}|{}", self.expires, self.state, self.nonce, self.verifier, self.dest);
+        ex_owa::shared::seal(&ex_owa::shared::key(state), SEAL, &text)
+    }
+
+    /// The login of a cookie this server signed. It is used up by this, whatever becomes of it: `None` the second time.
+    fn take(state: &AppState, cookie: &str) -> Option<Pending> {
+        let text = ex_owa::shared::open(&ex_owa::shared::key(state), SEAL, cookie)?;
+        let mut it = text.splitn(5, '|').map(str::to_owned);
+        let p = Pending { expires: it.next()?.parse().ok()?, state: it.next()?, nonce: it.next()?, verifier: it.next()?, dest: it.next()? };
+        static USED: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+        let mut used = USED.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+        used.retain(|_, at| at.elapsed() < TTL);
+        if used.len() >= MAX_USED
+            && let Some(oldest) = used.iter().min_by_key(|(_, at)| **at).map(|(k, _)| k.clone())
+        {
+            used.remove(&oldest);
+        }
+        used.insert(p.state.clone(), Instant::now()).is_none().then_some(p)
+    }
 }
 
 /// True when the sign-in page offers the identity provider.
@@ -160,25 +180,15 @@ async fn start(state: &AppState, parts: &Parts) -> Response {
     };
     let (st, nonce, verifier) = shared::new_login();
     let url = shared::authorization_url(cfg, &m, &redirect_uri(state, parts), &st, &nonce, &verifier);
-    let id = shared::random_token(24);
     let dest = safe_dest(&query(parts, "dest").unwrap_or_default());
-    {
-        let mut p = pending().lock().unwrap_or_else(|e| e.into_inner());
-        let now = Instant::now();
-        p.retain(|_, v| now.duration_since(v.at) < TTL);
-        while p.len() >= MAX_PENDING {
-            let Some(oldest) = p.iter().min_by_key(|(_, v)| v.at).map(|(k, _)| k.clone()) else { break };
-            p.remove(&oldest);
-        }
-        p.insert(id.clone(), Pending { data_dir: state.config.data_dir.clone(), state: st, nonce, verifier, dest, at: now });
-    }
+    let token = Pending { expires: unix_now() + TTL.as_secs(), state: st, nonce, verifier, dest }.seal(state);
     let mut r = Response::new(Body::empty());
     *r.status_mut() = StatusCode::FOUND;
     match HeaderValue::from_str(&url) {
         Ok(v) => r.headers_mut().insert(header::LOCATION, v),
         Err(_) => return page(StatusCode::BAD_GATEWAY, MSG_FAILED),
     };
-    set_cookie(&mut r, &format!("{COOKIE}={id}; Path={COOKIE_PATH}; Max-Age={}; HttpOnly; Secure; SameSite=Lax", TTL.as_secs()));
+    set_cookie(&mut r, &format!("{COOKIE}={token}; Path={COOKIE_PATH}; Max-Age={}; HttpOnly; Secure; SameSite=Lax", TTL.as_secs()));
     r.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     r
 }
@@ -186,7 +196,7 @@ async fn start(state: &AppState, parts: &Parts) -> Response {
 async fn callback(state: &AppState, parts: &Parts) -> Response {
     let Some(cfg) = state.config.oidc.as_ref() else { return page(StatusCode::NOT_FOUND, MSG_FAILED) };
     // The pending login is used once, whatever the outcome.
-    let saved = cookie(parts, COOKIE).filter(|c| c.len() <= 128).and_then(|id| pending().lock().unwrap_or_else(|e| e.into_inner()).remove(&id));
+    let saved = cookie(parts, COOKIE).filter(|c| c.len() <= 4096).and_then(|c| Pending::take(state, &c));
     if let Some(e) = query(parts, "error") {
         tracing::warn!(error = %e.chars().take(64).collect::<String>(), "OIDC provider returned an error (web mail)");
         return failure(StatusCode::FORBIDDEN, MSG_FAILED);
@@ -197,11 +207,11 @@ async fn callback(state: &AppState, parts: &Parts) -> Response {
     if code.is_empty() || code.len() > MAX_PARAM_LEN || got_state.len() > MAX_PARAM_LEN {
         return failure(StatusCode::BAD_REQUEST, MSG_FAILED);
     }
-    let Some(saved) = saved.filter(|p| p.data_dir == state.config.data_dir) else {
+    let Some(saved) = saved else {
         tracing::info!("web mail OIDC callback without a pending login");
         return failure(StatusCode::BAD_REQUEST, MSG_FAILED);
     };
-    if saved.at.elapsed() >= TTL {
+    if saved.expires <= unix_now() {
         tracing::info!("web mail OIDC callback after the login expired");
         return failure(StatusCode::BAD_REQUEST, MSG_FAILED);
     }
@@ -241,7 +251,13 @@ async fn callback(state: &AppState, parts: &Parts) -> Response {
             return failure(StatusCode::INTERNAL_SERVER_ERROR, MSG_FAILED);
         }
     }
-    let tag = session::password_tag(account.password_hash.as_deref());
+    let tag = match session::current_tag(&state.store, &account).await {
+        Ok(t) => t,
+        Err(e) => {
+            tracing::error!(error = %e, "store error in the web mail OIDC sign-in");
+            return failure(StatusCode::INTERNAL_SERVER_ERROR, MSG_FAILED);
+        }
+    };
     let Some((token, _csrf)) = session::sessions(&state.config.data_dir).create_oidc(account.id, tag).await else {
         tracing::error!("no random numbers for a web mail session");
         return failure(StatusCode::INTERNAL_SERVER_ERROR, MSG_FAILED);

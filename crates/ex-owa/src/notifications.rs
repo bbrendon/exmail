@@ -398,6 +398,34 @@ fn script(s: &str) -> String {
     format!("<script></script>\r\n<script>{esc}</script>\r\n<script></script>\r\n")
 }
 
+/// The block for a browser that cannot run the chunks of an XMLHttpRequest (`ecnsq=1`): the notification as a string for the
+/// parent page's `pR`. The payload holds text of incoming mail, so nothing in it may end the string or the script block.
+fn parent_script(s: &str) -> String {
+    format!("<script>var y=parent;if(y){{var x=y.pR;if(x) x(\"{}\");}}</script>\r\n", javascript_encode(s))
+}
+
+fn javascript_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + s.len() / 4);
+    for c in s.chars() {
+        match c {
+            '!' | '"' | '\'' | '/' | '<' | '>' | '\\' => {
+                out.push('\\');
+                out.push(c);
+            }
+            '\r' => out.push_str("\\r"),
+            '\n' => out.push_str("\\n"),
+            c if c.is_ascii() => out.push(c),
+            c => {
+                let mut b = [0u16; 2];
+                for u in c.encode_utf16(&mut b) {
+                    out.push_str(&format!("\\u{u:04x}"));
+                }
+            }
+        }
+    }
+    out
+}
+
 fn bad_request() -> Response {
     let mut r = Response::new(Body::empty());
     *r.status_mut() = StatusCode::BAD_REQUEST;
@@ -487,7 +515,7 @@ pub fn pending_get(r: &Req, acct: &Account) -> Response {
             let tx = tx.clone();
             async move { tx.send(Bytes::from(s)).await.is_ok() }
         };
-        let write = |s: &str| if ecnsq { format!("<script>var y=parent;if(y){{var x=y.pR;if(x) x(\"{}\");}}</script>\r\n", s.replace('\\', "\\\\").replace('"', "\\\"")) } else { script(s) };
+        let write = |s: &str| if ecnsq { parent_script(s) } else { script(s) };
         let mut mark: u64 = 0;
         let mut ok = send(format!("{PADDING}{}<script></script>\r\n", if chrome { PADDING } else { "" })).await;
         // `WriteIsRequestAlive(true)`, then the subscription check (no hierarchy subscription: the client subscribes again).
@@ -566,6 +594,15 @@ mod tests {
         assert!(s.is_ascii());
         assert_eq!(s.matches("</script>").count(), 3, "{s}");
         assert!(s.contains("\\u00fc"));
+    }
+
+    /// A subject that closes the script block stays inside the string of the `ecnsq` form.
+    #[test]
+    fn mail_text_cannot_leave_the_parent_script() {
+        let s = parent_script("[{\"Subject\":\"</script><script>alert('ü')</script>\\\\\"}]");
+        assert_eq!((s.matches("</script").count(), s.matches("<script>").count()), (1, 1), "{s}");
+        assert!(s.is_ascii() && s.ends_with("\");}</script>\r\n"), "{s}");
+        assert_eq!(javascript_encode("a!\"'/<>\\\r\nü"), r#"a\!\"\'\/\<\>\\\r\n\u00fc"#);
     }
 
     #[test]

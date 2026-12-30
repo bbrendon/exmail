@@ -73,6 +73,7 @@ async fn env() -> Env {
         kerberos: None,
         webmail: Default::default(),
         logging: Default::default(),
+        activesync: Default::default(),
         eas_client_cert: Default::default(),
     };
     let state = AppState { config: Arc::new(config), store: store.clone(), tls: None };

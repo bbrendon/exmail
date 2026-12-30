@@ -305,11 +305,24 @@ async fn an_ad_synced_account_is_found_by_its_real_object_sid() {
 }
 
 #[tokio::test]
-async fn impersonating_oneself_needs_no_role_and_is_unchanged() {
+async fn impersonating_oneself_needs_the_role_too() {
     let w = world().await;
     put(&w, w.alice.id, "Alice's mail").await;
+    for h in [primary("alice@example.test"), imp("<t:PrincipalName>alice@example.test</t:PrincipalName>")] {
+        let d = call_imp(&w, "alice@example.test", &h, FIND_INBOX).await;
+        assert_eq!(code(&d), "ErrorImpersonateUserDenied", "{d:?}");
+    }
+    // with the role it is a request like any other
+    cmd(&w, "New-ManagementRoleAssignment -Role ApplicationImpersonation -User alice@example.test").await.unwrap();
     let d = call_imp(&w, "alice@example.test", &primary("alice@example.test"), FIND_INBOX).await;
     assert_eq!(subjects(&d), vec!["Alice's mail"], "{d:?}");
-    let d = call_imp(&w, "alice@example.test", &primary("bob@example.test"), FIND_INBOX).await;
-    assert_eq!(code(&d), "ErrorImpersonateUserDenied");
+}
+
+// A mailbox with EWS disabled cannot get in by naming itself in the header.
+#[tokio::test]
+async fn a_mailbox_with_ews_disabled_cannot_impersonate_itself() {
+    let w = world().await;
+    cmd(&w, "Set-CASMailbox alice@example.test -EwsEnabled $false").await.unwrap();
+    let d = call_imp(&w, "alice@example.test", &primary("alice@example.test"), FIND_INBOX).await;
+    assert_eq!(code(&d), "ErrorImpersonateUserDenied", "{d:?}");
 }

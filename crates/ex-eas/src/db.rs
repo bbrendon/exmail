@@ -215,6 +215,8 @@ impl EasDb {
             // GlobalInfo.LastPolicyXMLHash (a stable hash of the document the device was last given) and DevicePolicyApplied.
             "ALTER TABLE device ADD COLUMN last_policy_hash INTEGER",
             "ALTER TABLE device ADD COLUMN policy_applied TEXT",
+            // GlobalInfo.ABQMailId: the quarantine mail in the Inbox, the one item a quarantined device may fetch.
+            "ALTER TABLE device ADD COLUMN abq_item INTEGER",
         ] {
             let _ = sqlx::query(sql).execute(&pool).await;
         }

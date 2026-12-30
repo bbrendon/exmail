@@ -162,7 +162,14 @@ impl AppState {
         if protocol == Protocol::Owa {
             return None;
         }
-        let policy = oauth::policy_for(&self.store, account.id).await;
+        let policy = match oauth::policy_for(&self.store, account.id).await {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::error!(error = %e, user = %account.primary_address, "the authentication policy cannot be read");
+                crate::ntlm::note_module_answer();
+                return Some(StatusCode::INTERNAL_SERVER_ERROR.into_response());
+            }
+        };
         if oauth::is_legacy_auth_allowed(policy.as_ref(), protocol) {
             return None;
         }

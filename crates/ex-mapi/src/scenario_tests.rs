@@ -2786,3 +2786,48 @@ async fn never_delete_as_outlook_writes_it_keeps_messages() {
         assert_eq!(store.item_retention(acct, item).await.unwrap().policy_tag, Some(keep));
     }
 }
+
+/// The personal archive tags as a client writes them over MAPI (PidTagArchiveTag 0x3018, PidTagArchivePeriod 0x301E,
+/// PidTagRetentionFlags with the explicit archive bit on a folder) are what the assistant moves by.
+#[tokio::test]
+async fn archive_tags_written_over_mapi_move_messages() {
+    let e = env().await;
+    let acct = account_id(&e, ALICE).await;
+    let store = &e.state.store;
+    let shell = ex_directory::shell::Env {
+        hostname: e.state.config.hostname.clone(),
+        domains: e.state.config.domains.clone(),
+        hash_password: Box::new(ex_auth::hash_password),
+        nt_hash: Box::new(ex_auth::nt_hash),
+        data_dir: e.state.config.data_dir.clone(),
+        devices: None,
+        inbox_rules: None,
+    };
+    for args in [&["Enable-Mailbox", "alice", "-Archive"][..], &["Set-Mailbox", "alice", "-RetentionPolicy", "Default MRM Policy"]] {
+        let args: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
+        ex_directory::shell::run(store, &shell, &args, &mut Vec::new(), &mut Vec::new()).await.unwrap();
+    }
+    let ids = seed_inbox(&e, acct).await;
+    let inbox = inbox_row(&e, acct).await;
+    let never = store.create_folder(acct, inbox, "Stay", "IPF.Note").await.unwrap().id;
+    let raw = mail("Carol <carol@example.test>", "alice@example.test", "in the folder", "x");
+    let inside = store.append_message(acct, never, &raw, Flags::default(), &[], Some(delivery(2023, 1, 2))).await.unwrap().id;
+    let guid = |g: &str| PropValue::Binary(uuid::Uuid::parse_str(g).unwrap().to_bytes_le().to_vec());
+    let tag = |g: &str| (PropTag::new(0x3018, pt::BINARY), guid(g));
+    let period = |d: i32| (PropTag::new(0x301E, pt::LONG), PropValue::I32(d));
+    let explicit = (PropTag::new(0x301D, pt::LONG), PropValue::I32(0x10));
+
+    let mut ol = Ol::start(&e, ALICE).await;
+    let mut req = open_folder(0, 1, ol.inbox());
+    req.extend(open_message_mode(0, 2, ol.inbox(), mid_for_item_row(ids[0]), 1));
+    req.extend(set_props(2, &[tag("c6c9ad12-9e46-4b29-a053-e1ea189ab0cc"), period(0)]));
+    req.extend(save_changes(2, 2));
+    req.extend(open_folder(0, 3, StoreId::from_wire(crate::ids::fid_for_folder_row(never).to_wire())));
+    req.extend(set_props(3, &[tag("c6c9ad12-9e46-4b29-a053-e1ea189ab0cc"), period(0), explicit]));
+    ol.exec(req).await;
+
+    ex_directory::mrm::run_mailbox(store, acct, Utc::now()).await.unwrap();
+    let left = |f: i64| async move { store.items(acct, f).await.unwrap().iter().map(|i| i.id).collect::<Vec<_>>() };
+    assert_eq!(left(inbox).await, [ids[0]], "only the message tagged never stays in the Inbox");
+    assert_eq!(left(never).await, [inside]);
+}

@@ -25,6 +25,7 @@ pub mod query;
 pub mod approval;
 pub mod respond;
 pub mod rules;
+pub mod search;
 pub mod sharing;
 pub mod reminders;
 pub mod sync;
@@ -163,6 +164,10 @@ fn dispatch_op<'a>(ctx: &'a Ctx, op: &'a Node) -> OpFuture<'a> {
         "SyncFolderHierarchy" => op_future!(sync::sync_folder_hierarchy(ctx, op)),
         "SyncFolderItems" => op_future!(sync::sync_folder_items(ctx, op)),
         "GetItem" => op_future!(items::get_item(ctx, op)),
+        "StartSearchSession" => op_future!(search::start_search_session(ctx, op)),
+        "GetSearchSuggestions" => op_future!(search::get_search_suggestions(ctx, op)),
+        "ExecuteSearch" => op_future!(search::execute_search(ctx, op)),
+        "EndSearchSession" => op_future!(search::end_search_session(ctx, op)),
         "FindItem" => op_future!(query::find_item(ctx, op)),
         "FindConversation" => op_future!(conversation::find_conversation(ctx, op)),
         "ApplyConversationAction" => op_future!(conversation_action::apply_conversation_action(ctx, op)),

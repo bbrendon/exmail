@@ -982,6 +982,7 @@ pub fn embedded_view(account_id: i64, folder_id: i64, received_at: chrono::DateT
         conv_index: None,
     };
     let mut v = ItemView::new(item, PropMap::new());
+    v.embedded = true;
     v.set_doc(Arc::new(doc));
     v.set_ics(IcsMeta { change_cn: 1, ..Default::default() });
     v

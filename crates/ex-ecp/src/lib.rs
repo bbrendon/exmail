@@ -512,14 +512,12 @@ async fn webform_page(c: &Ctx<'_>, authed: &ex_owa::shared::Authed) -> Option<Re
             b
         };
         let env = webforms::Env { client_dir: &dir, strings: &strings, roles: &roles, build: errorpage::BUILD, culture: "en-US", path: &path, query: &query, user_name: &user, canary: &canary, random: &random, preload: &preload };
-        if let Some(rel) = path.strip_prefix("/ecp/") {
-            let rel = match rel.strip_suffix(".slab").or_else(|| rel.strip_suffix(".SLAB")) {
-                Some(r) => format!("{r}.slab"),
-                None => rel.to_owned(),
-            };
-            if !rel.is_empty() && !webforms::url_allowed(&dir, &roles, &rel) {
-                return Err(webforms::Unsupported(NO_ROLES.to_owned()));
-            }
+        // The path matches without regard to case, as on IIS (`/ECP/...` is the same page).
+        if let Some(rel) = path.get(..5).filter(|p| p.eq_ignore_ascii_case("/ecp/")).and(path.get(5..))
+            && !rel.is_empty()
+            && !webforms::url_allowed(&dir, &roles, rel)
+        {
+            return Err(webforms::Unsupported(NO_ROLES.to_owned()));
         }
         if browser.unsupported() {
             return Err(webforms::Unsupported(OLD_BROWSER.to_owned()));

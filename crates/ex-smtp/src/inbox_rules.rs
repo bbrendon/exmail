@@ -707,7 +707,7 @@ fn rule_stamp(job: &Job, original: &[u8], forwards: bool) -> delivery::InboxRule
 
 /// The time zone of the mailbox: the one its OWA options name, else the server's.
 // Not ported: the zone Outlook stored (`TryFindOutlookTimeZone`).
-async fn mailbox_zone(state: &AppState, account: i64) -> ex_cal::Zone {
+pub async fn mailbox_zone(state: &AppState, account: i64) -> ex_cal::Zone {
     let option = async {
         let root = state.store.folder_by_role(account, FolderRole::Root).await.ok()?;
         let v = state.store.get_config(account, &format!("userconfig.{}.OWA.UserOptions", root.id)).await.ok()??;

@@ -221,6 +221,8 @@ What is read and where it goes:
 | `objectGUID`, DN of a user | `account.ad_guid`, `account.ad_dn`, `source` = `ad` (the mailbox now follows AD: display name, hidden) |
 | `altRecipient` (DN), `msExchGenericForwardingAddress` (`smtp:x@y`), `deliverAndRedirect` (`TRUE`) of a user whose mailbox follows AD | `ForwardingAddress`, `ForwardingSmtpAddress`, `DeliverToMailboxAndForward` of the mailbox (`Get-Mailbox`; mail delivery forwards on them). `altRecipient` is resolved like a group member to the synchronised user, contact or group it names; when it names nothing exmail has (yet), the stored ForwardingAddress stays as it is and the next run tries again (counted as "unresolved forwarding targets"). A `msExchGenericForwardingAddress` that is not an SMTP address is ignored (logged), as only an SMTP address can be a ForwardingSmtpAddress. Cleared in AD: cleared here. A value set locally (`Set-Mailbox -ForwardingAddress` ...) stays |
 | `userAccountControl` of a user (bit 0x2 ACCOUNTDISABLE) | `account.ad_disabled`: while set, the mailbox's app passwords are refused like a wrong password (AD already refuses the user's own password and Kerberos). Re-enabled in AD: cleared at the next sync. A missing value leaves it as it was. The mailbox is not touched otherwise and keeps receiving mail. |
+| `sAMAccountName` of a user | `sam_account_name`: the mailbox a Kerberos ticket opens (docs/kerberos.md) |
+| `pwdLastSet` of a user | `pwd_last_set`: a new value ends the user's `/owa/`, `/ecp/` and `/mail/` sessions, at the first sync after the password change. Someone who signed in with the new password before that sync signs in once more |
 
 Rules:
 

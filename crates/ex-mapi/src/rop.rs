@@ -1051,7 +1051,7 @@ pub fn write_logon_time(w: &mut Writer, t: chrono::DateTime<chrono::Utc>) {
 /// references it besides its definition; the lab prints `StorageLimitStatus` empty above and below the limits), so it is not found.
 pub async fn store_usage_property(env: &Env, tag: PropTag) -> Option<PropValue> {
     let id = tag.id();
-    if !matches!(id, 0x0E08 | 0x6640 | 0x669B | 0x669C | 0x3FF5 | 0x666A | 0x666E | 0x3430 | 0x3431) {
+    if !matches!(id, 0x0E08 | 0x6640 | 0x669B | 0x669C | 0x3FF5 | 0x666A | 0x666D | 0x666E | 0x682D | 0x3430 | 0x3431) {
         return None;
     }
     let store = env.store();
@@ -1075,7 +1075,21 @@ pub async fn store_usage_property(env: &Env, tag: PropTag) -> Option<PropValue> 
         0x6640 if matches!(tag.ptype(), pt::LONG | pt::UNSPECIFIED) => Some(PropValue::I32(i32::try_from(store.usage(env.account()).await.ok()?.deleted_items).unwrap_or(i32::MAX))),
         0x3FF5 => kb(store.effective_quotas(env.account()).await.ok()?.issue_warning),
         0x666A => kb(store.effective_quotas(env.account()).await.ok()?.prohibit_send_receive),
-        0x666E => kb(store.effective_quotas(env.account()).await.ok()?.prohibit_send),
+        // The send quota, never above the one that stops receiving too.
+        0x666E => {
+            let q = store.effective_quotas(env.account()).await.ok()?;
+            kb(ex_store::Limit(match (q.prohibit_send.0, q.prohibit_send_receive.0) {
+                (Some(send), Some(all)) => Some(send.min(all)),
+                (send, all) => send.or(all),
+            }))
+        }
+        // PidTagMaxMessageSize (0x682D) MailboxInfo.MaxMessageSize, both in KB.
+        0x666D | 0x682D if matches!(tag.ptype(), pt::LONG | pt::UNSPECIFIED) => {
+            let own = ex_http::directory(&env.state).snapshot().await.ok()?.mailbox_limits(env.account());
+            let sizes = ex_directory::mailboxlimits::MessageSizes::load(store, own).await.ok()?;
+            let bytes = if id == 0x666D { sizes.send } else { sizes.message() };
+            Some(PropValue::I32(i32::try_from(bytes / 1024).unwrap_or(i32::MAX)))
+        }
         _ => None,
     }
 }
@@ -1105,7 +1119,6 @@ pub fn store_property(identity: &MailboxIdentity, cpid: u32, tag: PropTag) -> Ce
         // PidTagMailboxDSGuid (a mailbox property, the GUID of the mailbox in the directory).
         0x6707 => PropValue::Binary(id.mailbox_guid.to_bytes_le().to_vec()),
         0x0E5C => PropValue::Bool(true),
-        0x666D => PropValue::I32(35 * 1024), // max submit message size, KB
         _ => return Cell::not_found(),
     };
     // The caller may ask for the 8-bit variant of a string property.

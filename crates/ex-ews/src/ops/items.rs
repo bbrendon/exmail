@@ -339,6 +339,9 @@ pub async fn create_item(ctx: &Ctx, req: &Node) -> R<String> {
                         Some(_) => "SendOnly",
                     };
                     let nm = new_message(ctx, n, disp != "SaveOnly")?;
+                    if disp != "SaveOnly" && n.t("MimeContent").is_some() {
+                        send::check_imported_size(ctx, &nm.raw).await?;
+                    }
                     // The ExtendedProperty children of the item are set on the saved object
                     // (`ExtendedPropertyProperty.Set`, `CreateItem` property update list).
                     let ext_changes = crate::extprops::changes_of_container(n)?;
@@ -346,6 +349,10 @@ pub async fn create_item(ctx: &Ctx, req: &Node) -> R<String> {
                     // deletes nothing here (`SetPolicyTagForDeleteOnNewItem`), and the folder's or default tag would then take
                     // the item over; exmail stamps it like an existing item, so that "never delete" holds.
                     let policy_tag = match n.t("PolicyTag") {
+                        Some(t) => super::retention_tag::explicit_tag(t)?,
+                        None => None,
+                    };
+                    let archive_tag = match n.t("ArchiveTag") {
                         Some(t) => super::retention_tag::explicit_tag(t)?,
                         None => None,
                     };
@@ -362,6 +369,9 @@ pub async fn create_item(ctx: &Ctx, req: &Node) -> R<String> {
                             send::check_write_quota(&tctx).await?;
                             if let Some(tag) = policy_tag {
                                 super::retention_tag::check(tctx.store(), tctx.aid(), tag).await?;
+                            }
+                            if let Some(tag) = archive_tag {
+                                super::retention_tag::check_archive(tctx.store(), tctx.aid(), tag).await?;
                             }
                             let mut item = tctx.store().append_message(tctx.aid(), folder.id, &nm.raw, flags_for_new(&folder, &nm), &nm.keywords, nm.ext.delivery_time).await?;
                             // Lab: a message imported from MIME carries no delivery-report property, one written as item XML does.
@@ -386,6 +396,10 @@ pub async fn create_item(ctx: &Ctx, req: &Node) -> R<String> {
                             }
                             if let Some(tag) = policy_tag {
                                 ex_directory::mrm::assign_item_tag(tctx.store(), tctx.aid(), item.id, Some(tag)).await?;
+                                item = tctx.store().item(tctx.aid(), item.id).await?;
+                            }
+                            if let Some(tag) = archive_tag {
+                                ex_directory::mrm::assign_item_archive_tag(tctx.store(), tctx.aid(), item.id, Some(tag)).await?;
                                 item = tctx.store().item(tctx.aid(), item.id).await?;
                             }
                             Ok(item_ref_xml(&tctx, &item))
@@ -415,6 +429,12 @@ pub async fn create_item(ctx: &Ctx, req: &Node) -> R<String> {
                                 let cctx = dest.as_ref().map_or_else(|| ctx.own(), |(c, _)| c.clone());
                                 super::retention_tag::check(cctx.store(), cctx.aid(), tag).await?;
                             }
+                            if disp == "SendAndSaveCopy"
+                                && let Some(tag) = archive_tag
+                            {
+                                let cctx = dest.as_ref().map_or_else(|| ctx.own(), |(c, _)| c.clone());
+                                super::retention_tag::check_archive(cctx.store(), cctx.aid(), tag).await?;
+                            }
                             // The properties set on the item go with it (TNEF): a reply carrying `PidLidVerbResponse`
                             // and `PidTagReportTag` is a vote.
                             let sent = send::submit_with_vote(ctx, &nm.raw, send::vote_of_changes(&ext_changes)).await?;
@@ -434,6 +454,9 @@ pub async fn create_item(ctx: &Ctx, req: &Node) -> R<String> {
                                 }
                                 if let Some(tag) = policy_tag {
                                     ex_directory::mrm::assign_item_tag(cctx.store(), cctx.aid(), copy.id, Some(tag)).await?;
+                                }
+                                if let Some(tag) = archive_tag {
+                                    ex_directory::mrm::assign_item_archive_tag(cctx.store(), cctx.aid(), copy.id, Some(tag)).await?;
                                 }
                             }
                             Ok("<m:Items/>".to_owned())
@@ -642,6 +665,8 @@ pub async fn update_item(ctx: &Ctx, req: &Node) -> R<String> {
             let mut ext_changes = Vec::new();
             // `item:PolicyTag`: `Some(Some(tag))` sets, `Some(None)` clears ("use folder policy").
             let mut policy_tag = None;
+            // `item:ArchiveTag`, the same way.
+            let mut archive_tag = None;
             for u in typed_children(ch.t("Updates")) {
                 crate::propcheck::check_item_update(&item.item_class, u)?;
                 if field_name(u).is_some_and(|(n, ext)| !ext && n == "PolicyTag") {
@@ -654,6 +679,16 @@ pub async fn update_item(ctx: &Ctx, req: &Node) -> R<String> {
                         policy_tag = Some(Some(tag));
                     }
                 }
+                if field_name(u).is_some_and(|(n, ext)| !ext && n == "ArchiveTag") {
+                    if u.name == "DeleteItemField" {
+                        archive_tag = Some(None);
+                    } else if let Some(t) = container_of(u).and_then(|c| c.t("ArchiveTag"))
+                        && let Some(tag) = super::retention_tag::explicit_tag(t)?
+                    {
+                        super::retention_tag::check_archive(ctx.store(), ctx.aid(), tag).await?;
+                        archive_tag = Some(Some(tag));
+                    }
+                }
                 // ExtendedFieldURI updates go to the property overlay (`ExtendedPropertyProperty.SetUpdate` /
                 // `DeleteUpdate`). Built-in tags (flags, size) are handled with the item's own fields below.
                 if let Some(c) = crate::extprops::change_of_update(u)? {
@@ -663,6 +698,12 @@ pub async fn update_item(ctx: &Ctx, req: &Node) -> R<String> {
             // `ItemPolicyTagProperty` opens the item on its own and saves it.
             if let Some(tag) = policy_tag {
                 ex_directory::mrm::assign_item_tag(ctx.store(), ctx.aid(), item.id, tag).await?;
+                if series.is_none() {
+                    item = ctx.store().item(ctx.aid(), item.id).await?;
+                }
+            }
+            if let Some(tag) = archive_tag {
+                ex_directory::mrm::assign_item_archive_tag(ctx.store(), ctx.aid(), item.id, tag).await?;
                 if series.is_none() {
                     item = ctx.store().item(ctx.aid(), item.id).await?;
                 }
@@ -693,7 +734,7 @@ pub async fn update_item(ctx: &Ctx, req: &Node) -> R<String> {
                 }
                 let el = container.and_then(|c| c.children.iter().find(|x| x.name == name));
                 match name.as_str() {
-                    "PolicyTag" => continue,
+                    "PolicyTag" | "ArchiveTag" => continue,
                     "IsRead" if kind == ItemKind::Message => {
                         let v = el.map(|e| e.trimmed() == "true").unwrap_or(false) && !is_delete;
                         flags = if v { flags.with(Flags::SEEN) } else { flags.without(Flags::SEEN) };

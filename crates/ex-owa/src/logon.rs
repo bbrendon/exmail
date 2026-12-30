@@ -187,18 +187,22 @@ fn plain_page(r: &Req) -> Response {
     resp
 }
 
-/// `FbaModule.CheckPostDestination`: a path, or an absolute URL whose host is the request's host.
+/// `FbaModule.CheckPostDestination`: a path, or an absolute URL, whose host is the request's host.
+///
+/// The host is the one a URL parser finds, as in the original (`Uri.TryCreate`, `Uri.Host`), never one cut out of the text: the
+/// browser follows the redirect, and it reads `https://evil\@host/`, `/\evil`, `//evil/?://host/` and `http:/evil?://host/` as
+/// the host `evil`. Tabs and line breaks, which a browser drops from a URL, are refused.
 pub(crate) fn destination_ok(dest: &str, r: &Req) -> Option<String> {
-    if dest.is_empty() {
+    if dest.is_empty() || dest.chars().any(char::is_control) {
         return None;
     }
-    if dest.starts_with('/') && !dest.starts_with("//") {
-        return Some(format!("{}://{}{}", r.scheme, r.host, dest));
+    let own = url::Url::parse(&format!("{}://{}/", r.scheme, r.host)).ok()?;
+    let path = dest.starts_with('/');
+    let target = if path { own.join(dest) } else { url::Url::parse(dest) }.ok()?;
+    if !matches!(target.scheme(), "http" | "https") || target.host_str() != own.host_str() {
+        return None;
     }
-    let (_, rest) = dest.split_once("://")?;
-    let auth = rest.split(['/', '?', '#']).next()?;
-    let host_of = |a: &str| a.rsplit_once('@').map_or(a, |x| x.1).split(':').next().unwrap_or("").to_ascii_lowercase();
-    (!auth.is_empty() && host_of(auth) == host_of(&r.host)).then(|| dest.to_owned())
+    Some(if path { format!("{}://{}{}", r.scheme, r.host, dest) } else { dest.to_owned() })
 }
 
 /// `POST /owa/auth.owa`.
@@ -228,9 +232,16 @@ pub async fn post(r: &Req, body: &[u8], federated_only_oidc: bool) -> Response {
     match ex_auth::authenticate_as(&r.state.store, &creds, r.state.default_domain().as_deref(), ex_auth::Via::new(ex_auth::AppProtocol::Owa, ex_http::proxy::current_client())).await {
         Ok(acct) => {
             let key = session::key(&r.state.config.data_dir);
+            let tag = match session::current_tag(&r.state.store, &acct).await {
+                Ok(t) => t,
+                Err(e) => {
+                    tracing::error!(error = %e, "store error during OWA logon");
+                    return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                }
+            };
             let life = session::lifetime_secs(flags, r.state.config.owa.private_timeout_minutes, r.state.config.owa.public_timeout_minutes, false);
             let mut resp = redirect(StatusCode::FOUND, &dest.replace('\n', "%0A"));
-            for (n, v) in session::issue(&key, acct.id, &session::password_tag(acct.password_hash.as_deref()), flags, life) {
+            for (n, v) in session::issue(&key, acct.id, &tag, flags, life) {
                 add_cookie(&mut resp, &format!("{n}={v}; path=/; secure; HttpOnly"));
             }
             resp

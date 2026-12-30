@@ -238,8 +238,13 @@ pub(crate) async fn notify(state: &AppState, account: &Account, dev: &Dev, previ
         state.store.append_message(account.id, inbox.id, raw.as_bytes(), ex_store::Flags::default(), &[], None).await
     }
     .await;
-    if let Err(e) = stored {
-        tracing::warn!(error = %e, "the quarantine notification mail could not be stored");
+    match stored {
+        Ok(item) => {
+            if let Err(e) = dev.set_abq_item(item.id).await {
+                tracing::warn!(error = %e, "the quarantine notification mail could not be recorded");
+            }
+        }
+        Err(e) => tracing::warn!(error = %e, "the quarantine notification mail could not be stored"),
     }
     if v.state != AccessState::Quarantined {
         return;

@@ -4,9 +4,10 @@
 //! (`TagProvisioner`, `MrmFaiFormatter.Serialize`), stamps the retention properties on folders
 //! (`FolderPropertySynchronizer`) and items (`ItemPropertySynchronizer`, start dates by `ItemStartDateCalculator`) and
 //! enforces the Delete actions (`ExpirationTagEnforcer`, `TagExpirationExecutor`: `DeleteAndAllowRecovery` is a soft
-//! delete into Recoverable Items, `PermanentlyDelete` a hard delete). The default archive tag (`MoveToArchive` on a type All
-//! tag) moves old items into the mailbox's In-Place Archive (`CollectItemsToMoveByDefault`, `LocalArchiveProcessor.MoveToArchive`);
-//! a mailbox without an archive is left alone. Personal archive tags are provisioned but not stamped on items.
+//! delete into Recoverable Items, `PermanentlyDelete` a hard delete). Archive tags move items into the mailbox's In-Place
+//! Archive: an item with a personal archive tag (its own, or the one of its folder) on its `ArchiveDate`
+//! (`CollectItemsMarkedForMove`), every other item by the default archive tag's age (`CollectItemsToMoveByDefault`,
+//! `LocalArchiveProcessor.MoveToArchive`). A mailbox without an archive keeps everything; its items are stamped all the same.
 
 use chrono::{DateTime, Duration, TimeZone, Utc};
 use ex_store::mrm::{MrmConfig, RetentionProps, StoreContent, StoreTag, flags};
@@ -26,7 +27,7 @@ pub const LAST_RUN_ATTR: &str = "retention.mrm_last_run";
 pub const WORK_CYCLE: Duration = Duration::days(1);
 
 /// What one pass did.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Stats {
     pub config_written: bool,
     pub folders_tagged: usize,
@@ -37,6 +38,8 @@ pub struct Stats {
     pub items_skipped: usize,
     /// Items moved to the In-Place Archive.
     pub items_archived: usize,
+    /// What the pass did in the archive mailbox.
+    pub archive: Option<Box<Stats>>,
 }
 
 /// The tags of a mailbox's policy, resolved.
@@ -55,6 +58,14 @@ impl PolicyTags {
         let t = self.by_id(id)?;
         let secs = t.age_secs.filter(|_| t.retention_enabled)?;
         Some(((secs / 86_400).min(i64::from(i32::MAX)) as i32, t.action.as_str()))
+    }
+
+    /// The days after which an item with this archive tag moves; 0 for "never" (`ItemPropertySynchronizer.GetRetentionPeriod`).
+    fn archive_days(&self, id: Uuid) -> i32 {
+        match self.setting(id) {
+            Some((days, "MoveToArchive")) => days,
+            _ => 0,
+        }
     }
 
     /// `ElcUserTagInformation.DefaultAdTag` / `DefaultVmAdTag`: the default (type All) tag that deletes, for a message class.
@@ -190,11 +201,30 @@ fn parent_tag(folder: &RetentionProps, pt: &PolicyTags, class: &str) -> Option<U
     pt.default_delete_tag(class.to_ascii_lowercase().starts_with("ipm.note.microsoft.voicemail")).map(Tag::retention_uuid)
 }
 
+/// `ItemPropertySynchronizer.UpdateArchiveTag`: which archive tag an item carries. A tag set on the item (it has an
+/// `ArchivePeriod`) stays as long as it exists; otherwise the folder's tag is put on it, and a tag no folder gives goes.
+/// Returns whether the tag changed.
+fn synchronize_archive_tag(cur: &RetentionProps, new: &mut RetentionProps, inherited: Option<Uuid>, pt: &PolicyTags) -> bool {
+    let flag = cur.archive_tag.is_some();
+    let own = cur.archive_period.is_some();
+    let known = cur.archive_tag.is_some_and(|g| pt.by_id(g).is_some());
+    if known && own {
+        return false;
+    }
+    match inherited {
+        Some(g) if !flag || !own || !known => new.archive_tag = Some(g),
+        _ if flag => new.archive_tag = None,
+        _ => {}
+    }
+    new.archive_tag != cur.archive_tag
+}
+
 /// What the assistant makes of one item: the retention properties it should carry.
 fn synchronize_item(
     item: &Item,
     cur: &RetentionProps,
     folder: &RetentionProps,
+    folder_archive: Option<Uuid>,
     folder_role: Option<FolderRole>,
     pt: &PolicyTags,
     now: DateTime<Utc>,
@@ -227,8 +257,12 @@ fn synchronize_item(
             new.period = None;
         }
     }
+    let archive_changed = synchronize_archive_tag(cur, &mut new, folder_archive, pt);
+    let archive = new.archive_tag;
     let val_known = val.is_some();
-    if val_known {
+    // The date the retention and archive periods count from.
+    let mut start = None;
+    if val_known || archive.is_some() {
         // `UpdateStartDateEtc`.
         let existing = cur.start_date_etc;
         let mut sd = existing;
@@ -249,13 +283,16 @@ fn synchronize_item(
             s.0 = default_days;
         }
         new.start_date_etc = sd;
+        start = sd.and_then(|s| s.1);
+    }
+    if val_known {
+        let default_days = new.start_date_etc.map_or(0, |s| s.0);
         // `UpdateContentSettingProperties`: the retention period of the tag and the date it expires.
         let g = val.unwrap_or_default();
         let period = match pt.by_id(g) {
             Some(t) if t.kind != "All" => pt.setting(g).map_or(0, |s| s.0),
             _ => default_days,
         };
-        let start = sd.and_then(|s| s.1);
         let date = retention_date(start, period);
         if cur.period.is_some() && new.period.is_some() && cur.period != Some(period) {
             new.period = Some(period);
@@ -267,10 +304,24 @@ fn synchronize_item(
         // The tag went away: so do its date and period (`UpdateContentSettingProperties` with an empty tag).
         new.retention_date = None;
         new.period = None;
-        new.start_date_etc = cur.start_date_etc;
         if cur.flags.is_some() {
-            new.flags = Some(0);
+            // `UpdateRetentionFlags`: with an archive tag the property goes, else it is cleared.
+            new.flags = if archive.is_some() { None } else { Some(0) };
         }
+    }
+    // `UpdateArchiveContentSettingProperties`.
+    if let Some(g) = archive {
+        let days = pt.archive_days(g);
+        let date = retention_date(start, days);
+        if cur.archive_period.is_some() && cur.archive_period != Some(days) {
+            new.archive_period = Some(days);
+        }
+        if !slushy_equal(date, cur.archive_date) {
+            new.archive_date = date;
+        }
+    } else if archive_changed {
+        new.archive_period = None;
+        new.archive_date = None;
     }
     // `UpdateRetentionFlags`: a personal parent tag clears the auto-tag flag.
     if let Some(f) = new.flags
@@ -500,16 +551,12 @@ async fn synchronize_folder(
         let want = pt.folder_type_tag(kind).map(Tag::retention_uuid);
         if want != cur.policy_tag {
             new.policy_tag = want;
-            match want.and_then(|g| pt.setting(g)) {
-                Some((days, _)) => {
-                    new.period = Some(days);
-                    new.flags = Some(cur.flags.unwrap_or(0) | flags::EXPLICIT_TAG);
-                }
-                None => {
-                    new.period = None;
-                    new.flags = cur.flags.map(|f| f & !flags::EXPLICIT_TAG);
-                }
-            }
+            new.period = want.and_then(|g| pt.setting(g)).map(|s| s.0);
+            // `UpdateSystemFolder`: `SetTagProperties(tag, explicitBit: true)`, with or without a content setting.
+            new.flags = match want {
+                Some(_) => Some(cur.flags.unwrap_or(0) | flags::EXPLICIT_TAG),
+                None => cur.flags.map(|f| f & !flags::EXPLICIT_TAG),
+            };
         }
     } else {
         let explicit = cur.flags.is_some_and(|f| f & flags::EXPLICIT_TAG != 0);
@@ -524,6 +571,22 @@ async fn synchronize_folder(
             }
         }
     }
+    // `FolderPropertySynchronizer.UpdateArchiveSettings`: a folder carries only an archive tag set on it; its subfolders
+    // and items take it from there. A tag that no longer exists is removed.
+    match cur.archive_tag.filter(|g| pt.by_id(*g).is_some()) {
+        Some(g) => {
+            if let Some((days, "MoveToArchive")) = pt.setting(g) {
+                new.archive_period = Some(days);
+            }
+        }
+        None => {
+            if cur.archive_tag.is_some() {
+                new.archive_tag = None;
+                new.archive_period = None;
+            }
+            new.flags = new.flags.map(|f| f & !(flags::EXPLICIT_ARCHIVE_TAG | flags::KEEP_IN_PLACE));
+        }
+    }
     if new != cur {
         store.set_folder_retention(account_id, f.id, &new).await?;
         stats.folders_tagged += 1;
@@ -531,16 +594,89 @@ async fn synchronize_folder(
     Ok(new)
 }
 
-/// One pass of the Managed Folder Assistant over a mailbox.
+/// The tags of a folder as the archive's folder of the same path gets them (`FolderTuple.AssignTagPropsToFolder`: the
+/// source's `PolicyTag`, `RetentionPeriod`, `RetentionFlags`, `ArchiveTag` and `ArchivePeriod` are set, those it lacks are
+/// deleted).
+fn archive_folder_tags(source: &Folder, props: &RetentionProps, target: &RetentionProps) -> RetentionProps {
+    let mut new = target.clone();
+    new.policy_tag = props.policy_tag;
+    new.period = props.period;
+    new.flags = props.flags;
+    // A system folder's tag is explicit, so that the archive's plain folder of that name keeps it (folders stamped by an
+    // earlier build lack the bit).
+    if props.policy_tag.is_some() && elc_type(source.role.0).is_some() {
+        new.flags = Some(new.flags.unwrap_or(0) | flags::EXPLICIT_TAG);
+    }
+    new.archive_tag = props.archive_tag;
+    new.archive_period = props.archive_period;
+    new
+}
+
+/// `FolderArchiver.SyncHierarchies` / `FolderHelper.SyncFolders`, on every pass over a mailbox with an archive: from the IPM
+/// root down, each archive folder whose path matches a folder of the primary by name (`LooseStringComparer`) takes that
+/// folder's tags, also when that removes a tag set in the archive. Other archive folders keep their own.
+async fn sync_archive_folders(
+    store: &Store,
+    account_id: i64,
+    archive_id: i64,
+    ordered: &[&Folder],
+    props: &std::collections::HashMap<i64, RetentionProps>,
+) -> ex_store::Result<()> {
+    let root = store.folder_by_role(account_id, FolderRole::MsgFolderRoot).await?;
+    let archive_root = store.folder_by_role(archive_id, FolderRole::MsgFolderRoot).await?;
+    let targets = store.folders(archive_id).await?;
+    let mut matched: std::collections::HashMap<i64, i64> = std::collections::HashMap::from([(root.id, archive_root.id)]);
+    for f in ordered {
+        let Some(parent) = f.parent_id.and_then(|p| matched.get(&p).copied()) else { continue };
+        let Some(t) = targets.iter().find(|t| t.parent_id == Some(parent) && !t.hidden && loose_eq(&t.display_name, &f.display_name)) else { continue };
+        matched.insert(f.id, t.id);
+        let cur = store.folder_retention(archive_id, t.id).await?;
+        let new = archive_folder_tags(f, &props.get(&f.id).cloned().unwrap_or_default(), &cur);
+        if new != cur {
+            store.set_folder_retention(archive_id, t.id, &new).await?;
+        }
+    }
+    Ok(())
+}
+
+/// The retention hold of a mailbox now: whether it suspends expiry and moves, its comment and URL.
+async fn retention_hold(store: &Store, account_id: i64, now: DateTime<Utc>) -> ex_store::Result<(bool, String, String)> {
+    let attrs = store.attrs(account_id).await?;
+    let get = |n: &str| attrs.iter().find(|a| a.name == n).map(|a| a.value.as_str());
+    let date = |n: &str| get(n).and_then(|v| DateTime::parse_from_rfc3339(v).ok()).map(|d| d.with_timezone(&Utc));
+    let held = get(retention::HOLD_ATTR) == Some("true")
+        && date(retention::HOLD_START_ATTR).is_none_or(|d| now >= d)
+        && date(retention::HOLD_END_ATTR).is_none_or(|d| now <= d);
+    let text = |n: &str| get(n).unwrap_or_default().to_owned();
+    Ok((held, text(retention::COMMENT_ATTR), text(retention::URL_ATTR)))
+}
+
+/// One run of the Managed Folder Assistant over a user's mailbox and then over his archive.
+// ELCAssistantType (`MailboxType.Archive` is a mailbox of its own, processed with the owner's AD settings).
 pub async fn run_mailbox(store: &Store, account_id: i64, now: DateTime<Utc>) -> ex_store::Result<Stats> {
+    // An archive is processed with its owner. A disabled archive and the archive of a disconnected mailbox are not
+    // reached from any mailbox.
+    if store.archive_owner(account_id).await?.is_some() {
+        return Ok(Stats::default());
+    }
+    let mut stats = run_pass(store, account_id, account_id, now).await?;
+    if let Some(link) = store.archive_of(account_id).await? {
+        stats.archive = Some(Box::new(run_pass(store, link.archive_id, account_id, now).await?));
+    }
+    Ok(stats)
+}
+
+/// One pass over one mailbox: `owner` is `account_id` itself, or the user whose archive `account_id` is. The policy, the
+/// opted-in tags and the holds are the owner's.
+async fn run_pass(store: &Store, account_id: i64, owner: i64, now: DateTime<Utc>) -> ex_store::Result<Stats> {
     let mut stats = Stats::default();
     // `ElcTagSubAssistant.CheckForPolicy`: a mailbox without a policy has no `MRM` configuration.
-    let Some(policy) = retention::mailbox_policy(store, account_id).await? else {
+    let Some(policy) = retention::mailbox_policy(store, owner).await? else {
         stats.config_written = store.clear_mrm_config(account_id).await?;
         return Ok(stats);
     };
     let all = retention::load_tags(store).await?;
-    let opted = match opted_in(store, account_id).await {
+    let opted = match opted_in(store, owner).await {
         Ok(o) => o,
         Err(e) => {
             // Nothing of the mailbox is stamped or expired in this pass.
@@ -555,20 +691,24 @@ pub async fn run_mailbox(store: &Store, account_id: i64, now: DateTime<Utc>) -> 
     // link it (any more); it is not replaced by the default tag (lab: "1 Week", "6 Month" and "Never Delete" unlinked).
     let adrift: Vec<Tag> = all
         .iter()
-        .filter(|t| t.kind == "Personal" && !t.is_archive() && pt.by_id(t.retention_uuid()).is_none())
+        .filter(|t| t.kind == "Personal" && pt.by_id(t.retention_uuid()).is_none())
         .cloned()
         .collect();
     pt.tags.extend(adrift);
     // Provision the tag list.
     let prev = store.mrm_config(account_id).await?;
-    let cfg = build_config(&policy, &all, prev.as_ref(), &opted);
+    let mut cfg = build_config(&policy, &all, prev.as_ref(), &opted);
+    // `ElcUserTagInformation.SaveConfigItem`: `RetentionHoldData(SuspendExpiration, RetentionComment, RetentionUrl)`.
+    let (suspended, comment, url) = retention_hold(store, owner, now).await?;
+    (cfg.hold_enabled, cfg.hold_comment, cfg.hold_url) = (suspended, comment, url);
     stats.config_written = store.set_mrm_config(account_id, &cfg).await?;
 
     let folders = pass_folders(store, account_id).await?;
     let mut folder_props: std::collections::HashMap<i64, RetentionProps> = std::collections::HashMap::new();
-    // Parents before children: folder ids grow with creation, a parent exists before its subfolders.
+    // Parents before children (a folder may have been moved below a newer one).
+    let by_id: std::collections::HashMap<i64, &Folder> = folders.iter().map(|f| (f.id, f)).collect();
     let mut ordered: Vec<&Folder> = folders.iter().collect();
-    ordered.sort_by_key(|f| f.id);
+    ordered.sort_by_cached_key(|f| (ancestors(f, &by_id).count(), f.id));
     for f in &ordered {
         let parent = f.parent_id.and_then(|p| folder_props.get(&p));
         let props = synchronize_folder(store, account_id, f, parent, &pt, &mut stats).await?;
@@ -579,13 +719,18 @@ pub async fn run_mailbox(store: &Store, account_id: i64, now: DateTime<Utc>) -> 
     let day_start = day_floor(now);
     let mut soft: Vec<i64> = Vec::new();
     let mut hard: Vec<i64> = Vec::new();
-    // `ExpirationTagEnforcer`: archiving runs only when the mailbox has an archive (and is not one) and a default archive tag.
+    // `ExpirationTagEnforcer`: archiving runs only when the mailbox has an archive (and is not one).
     let archive = store.archive_of(account_id).await?;
-    let default_archive = pt.default_archive_age_days().filter(|_| archive.is_some());
+    // `ElcTagSubAssistant.MapPolicyForArchive`, before anything expires or moves.
+    if let Some(link) = &archive {
+        sync_archive_folders(store, account_id, link.archive_id, &ordered, &folder_props).await?;
+    }
+    let default_archive = pt.default_archive_age_days();
     let mut to_archive: Vec<(i64, i64)> = Vec::new();
-    let by_id: std::collections::HashMap<i64, &Folder> = ordered.iter().map(|f| (f.id, *f)).collect();
     for f in &ordered {
         let fprops = folder_props.get(&f.id).cloned().unwrap_or_default();
+        // `FolderPropertySynchronizer.GetArchiveGuid`: the folder's own archive tag, else the nearest parent's.
+        let farchive = ancestors(f, &by_id).find_map(|x| folder_props.get(&x.id).and_then(|p| p.archive_tag));
         let items = store.items(account_id, f.id).await?;
         for item in items.into_iter().take(MAX_ITEMS_PER_FOLDER) {
             if !retainable(&item.item_class) {
@@ -593,7 +738,7 @@ pub async fn run_mailbox(store: &Store, account_id: i64, now: DateTime<Utc>) -> 
             }
             let overlay = store.item_overlay(account_id, item.id).await?;
             let cur = RetentionProps::from_overlay(&overlay);
-            let new = synchronize_item(&item, &cur, &fprops, f.role.0, &pt, now);
+            let new = synchronize_item(&item, &cur, &fprops, farchive, f.role.0, &pt, now);
             if new != cur {
                 match store.set_item_retention(account_id, item.id, &new).await {
                     Ok(()) => stats.items_updated += 1,
@@ -604,15 +749,24 @@ pub async fn run_mailbox(store: &Store, account_id: i64, now: DateTime<Utc>) -> 
                     Err(e) => return Err(e),
                 }
             }
+            // `ExpirationTagEnforcer.IsEnabled`: under a retention hold nothing expires and nothing moves.
+            if suspended {
+                continue;
+            }
             let expired = new.retention_date.is_some_and(|d| d <= day_start) && new.policy_tag.is_some();
-            // `CollectItemsToMoveByDefault`: an item the retention date has not claimed, older than the default archive tag's age.
-            if let Some(days) = default_archive
+            // `CollectItemsMarkedForMove` (the item's `ArchiveDate` is today or earlier) and `CollectItemsToMoveByDefault`
+            // (no archive tag, older than the default archive tag's age); an item whose retention date has passed expires
+            // instead. Calendar items and tasks stay but in Deleted Items (`IsConflictableItem`).
+            let movable = archive.is_some()
                 && !expired
-                && !conflictable(&item.item_class)
-                && archivable_folder(f, &by_id)
                 && item.size < i64::from(i32::MAX)
-                && now - item.received_at > Duration::days(i64::from(days))
-            {
+                && (!conflictable(&item.item_class) || f.role.0 == Some(FolderRole::DeletedItems));
+            let due = movable
+                && match new.archive_tag {
+                    Some(g) => new.archive_date.is_some_and(|d| d <= day_start) && pt.archive_days(g) > 0,
+                    None => default_archive.is_some_and(|days| now - item.received_at > Duration::days(i64::from(days))),
+                };
+            if due {
                 to_archive.push((item.id, f.id));
             }
             // `ExpirationTagEnforcer.EnlistItem`: a tagged item whose retention date is today or earlier, and a tag with an
@@ -631,7 +785,7 @@ pub async fn run_mailbox(store: &Store, account_id: i64, now: DateTime<Utc>) -> 
         }
     }
     if let Some(link) = archive {
-        move_to_archive(store, account_id, link.archive_id, &by_id, &to_archive, &mut stats).await?;
+        move_to_archive(store, account_id, link.archive_id, &by_id, &folder_props, &to_archive, &mut stats).await?;
     }
     // Under a hold `purge_item` keeps what a permanent delete would destroy, in Recoverable Items\\Purges.
     let held = store.hold(account_id).await?.any();
@@ -656,49 +810,23 @@ pub async fn run_mailbox(store: &Store, account_id: i64, now: DateTime<Utc>) -> 
     Ok(stats)
 }
 
-/// `UserRetentionPolicyCache.typeFoldersToSkip`: no archive tag is applied to these folders, nor to anything below them.
-fn archive_skips(role: Option<FolderRole>) -> bool {
-    matches!(
-        role,
-        Some(
-            FolderRole::Drafts
-                | FolderRole::Calendar
-                | FolderRole::Tasks
-                | FolderRole::Contacts
-                | FolderRole::DeletedItems
-                | FolderRole::JunkEmail
-                | FolderRole::Outbox
-                | FolderRole::SentItems
-        )
-    )
-}
-
-/// `TagAssistantHelper.IsRetainableItem` walks up the parents: a folder below a skipped one is skipped as well.
-fn archivable_folder(f: &Folder, by_id: &std::collections::HashMap<i64, &Folder>) -> bool {
-    let mut cur = Some(f);
-    let mut hops = 0;
-    while let Some(x) = cur {
-        if archive_skips(x.role.0) {
-            return false;
-        }
-        hops += 1;
-        if hops > 256 {
-            return false;
-        }
-        cur = x.parent_id.and_then(|p| by_id.get(&p).copied());
-    }
-    true
+/// A folder and its parents, itself first.
+fn ancestors<'a>(f: &'a Folder, by_id: &'a std::collections::HashMap<i64, &'a Folder>) -> impl Iterator<Item = &'a Folder> {
+    std::iter::successors(Some(f), |x| x.parent_id.and_then(|p| by_id.get(&p).copied())).take(256)
 }
 
 /// `LocalArchiveProcessor.MoveToArchive`: the source folder's path below the IPM root is looked up in the archive's IPM root by
 /// display name (`FolderHelper.GetTargetFolder`, `LooseStringComparer`), missing folders are created as plain folders
 /// (`CreateAndUpdateFolderInArchive`), the item is copied (`CopyItems`: a new item with the same content) and then hard
 /// deleted from the source (`DeleteItemFlags.HardDelete`: no Deleted Items, no dumpster). A failed copy keeps the source.
+/// A hold does not keep a copy in the source: the original deletes with `COWSession.Settings.TemporaryDisableHold`, the
+/// item is in the archive, which the hold covers.
 async fn move_to_archive(
     store: &Store,
     _account_id: i64,
     archive_id: i64,
     by_id: &std::collections::HashMap<i64, &Folder>,
+    props: &std::collections::HashMap<i64, RetentionProps>,
     items: &[(i64, i64)],
     stats: &mut Stats,
 ) -> ex_store::Result<()> {
@@ -709,7 +837,7 @@ async fn move_to_archive(
             let target = match targets.get(folder_id) {
                 Some(t) => *t,
                 None => {
-                    let t = archive_folder_for(store, archive_id, ipm.id, *folder_id, by_id).await?;
+                    let t = archive_folder_for(store, archive_id, ipm.id, *folder_id, by_id, props).await?;
                     targets.insert(*folder_id, t);
                     t
                 }
@@ -738,6 +866,7 @@ async fn archive_folder_for(
     ipm_id: i64,
     source: i64,
     by_id: &std::collections::HashMap<i64, &Folder>,
+    props: &std::collections::HashMap<i64, RetentionProps>,
 ) -> ex_store::Result<i64> {
     // The names from the folder up to (not including) the IPM root.
     let mut path: Vec<&Folder> = Vec::new();
@@ -757,7 +886,16 @@ async fn archive_folder_for(
         parent = match found {
             Some(c) => c.id,
             // A created folder is a plain folder; the container class is copied from the source.
-            None => store.create_folder(archive_id, parent, &src.display_name, &src.folder_class).await?.id,
+            None => {
+                let id = store.create_folder(archive_id, parent, &src.display_name, &src.folder_class).await?.id;
+                // `LocalArchiveProcessor.CreateAndUpdateFolderInArchive`: with the source's tags.
+                let cur = store.folder_retention(archive_id, id).await?;
+                let new = archive_folder_tags(src, &props.get(&src.id).cloned().unwrap_or_default(), &cur);
+                if new != cur {
+                    store.set_folder_retention(archive_id, id, &new).await?;
+                }
+                id
+            }
         };
     }
     Ok(parent)
@@ -817,13 +955,13 @@ impl From<ex_store::Error> for AssignError {
     }
 }
 
-/// `RetentionTagPropertyBase.SetProperty`: the tag a user may apply for deletion is in the mailbox's tag list
-/// (`MailboxSession.GetPolicyTagList`), visible, and not an archive tag.
-async fn user_tag(store: &Store, account_id: i64, id: Uuid) -> Result<StoreTag, AssignError> {
+/// `RetentionTagPropertyBase.SetProperty`: the tag a user may apply is in the mailbox's tag list for that use
+/// (`MailboxSession.GetPolicyTagList`: the delete tags, or with `archive` the archive tags) and visible.
+async fn user_tag(store: &Store, account_id: i64, id: Uuid, archive: bool) -> Result<StoreTag, AssignError> {
     let cfg = store.mrm_config(account_id).await?.ok_or(AssignError::UnknownTag)?;
     // A list without the tag answers as a tag of the other kind does (`GetPolicyTagList(action).TryGetValue`; lab).
     let t = cfg.tags.into_iter().find(|t| t.retention_id == id).ok_or(AssignError::TypeMismatch)?;
-    if t.is_archive {
+    if t.is_archive != archive {
         return Err(AssignError::TypeMismatch);
     }
     if !t.is_visible {
@@ -834,7 +972,12 @@ async fn user_tag(store: &Store, account_id: i64, id: Uuid) -> Result<StoreTag, 
 
 /// Whether a user may apply the tag `id` for deletion in this mailbox (checked before a request changes anything).
 pub async fn check_delete_tag(store: &Store, account_id: i64, id: Uuid) -> Result<(), AssignError> {
-    user_tag(store, account_id, id).await.map(|_| ())
+    user_tag(store, account_id, id, false).await.map(|_| ())
+}
+
+/// Whether a user may apply the tag `id` for archiving in this mailbox.
+pub async fn check_archive_tag(store: &Store, account_id: i64, id: Uuid) -> Result<(), AssignError> {
+    user_tag(store, account_id, id, true).await.map(|_| ())
 }
 
 /// `TimeSpanForRetention` of a tag: the age of its content setting, in whole days.
@@ -858,7 +1001,7 @@ pub async fn assign_item_tag(store: &Store, account_id: i64, item_id: i64, tag: 
             new.flags = cur.flags.map(|f| f & !EVENT_PROCESSED);
         }
         Some(id) => {
-            let t = user_tag(store, account_id, id).await?;
+            let t = user_tag(store, account_id, id, false).await?;
             // A tag that deletes nothing (retention disabled) is put on the item like any other, with a period of 0, which
             // holds against the folder's and the default tag. (`SetPolicyTagForDeleteOnItem` skips `HasNoRetentionAction`
             // only, which a compliance label of the unified policy has, not a tag of a retention policy.)
@@ -892,10 +1035,66 @@ pub async fn assign_folder_tag(store: &Store, account_id: i64, folder_id: i64, t
             new.flags = cur.flags.map(|f| f & !(flags::EXPLICIT_TAG | flags::PERSONAL_TAG));
         }
         Some(id) => {
-            let t = user_tag(store, account_id, id).await?;
+            let t = user_tag(store, account_id, id, false).await?;
             new.policy_tag = Some(id);
             new.period = Some(tag_days(&t));
             new.flags = Some(cur.flags.unwrap_or(0) | flags::EXPLICIT_TAG | flags::PERSONAL_TAG);
+        }
+    }
+    store.set_folder_retention(account_id, folder_id, &new).await?;
+    Ok(())
+}
+
+/// Applies the personal archive tag `tag` to an item, or `None` for "Use parent folder policy".
+// The original writes no `ArchivePeriod` for a tag without an
+// age ("never move"), and its assistant then takes the tag off again (lab): here it gets a period of 0, as the delete tags
+// do, so that the choice holds: the owner's decision, a deliberate difference from Exchange.
+pub async fn assign_item_archive_tag(store: &Store, account_id: i64, item_id: i64, tag: Option<Uuid>) -> Result<(), AssignError> {
+    let item = store.item(account_id, item_id).await?;
+    let cur = store.item_retention(account_id, item_id).await?;
+    let mut new = cur.clone();
+    match tag {
+        None => {
+            new.archive_tag = None;
+            new.archive_period = None;
+            new.archive_date = None;
+            new.flags = cur.flags.map(|f| f & !flags::KEEP_IN_PLACE);
+        }
+        Some(id) => {
+            let t = user_tag(store, account_id, id, true).await?;
+            let days = tag_days(&t);
+            new.archive_tag = Some(id);
+            new.flags = Some(cur.flags.map_or(0, |f| f & !flags::KEEP_IN_PLACE));
+            let start = match new.start_date_etc {
+                Some((_, s)) => s,
+                None => {
+                    new.start_date_etc = Some((days, Some(item.received_at)));
+                    Some(item.received_at)
+                }
+            };
+            new.archive_period = Some(days);
+            new.archive_date = retention_date(start, days);
+        }
+    }
+    store.set_item_retention(account_id, item_id, &new).await?;
+    Ok(())
+}
+
+/// Applies the personal archive tag `tag` to a folder, or `None` for "Use parent folder policy".
+pub async fn assign_folder_archive_tag(store: &Store, account_id: i64, folder_id: i64, tag: Option<Uuid>) -> Result<(), AssignError> {
+    let cur = store.folder_retention(account_id, folder_id).await?;
+    let mut new = cur.clone();
+    match tag {
+        None => {
+            new.archive_tag = None;
+            new.archive_period = None;
+            new.flags = cur.flags.map(|f| f & !flags::EXPLICIT_ARCHIVE_TAG);
+        }
+        Some(id) => {
+            let t = user_tag(store, account_id, id, true).await?;
+            new.archive_tag = Some(id);
+            new.archive_period = Some(tag_days(&t));
+            new.flags = Some(cur.flags.unwrap_or(0) | flags::EXPLICIT_ARCHIVE_TAG);
         }
     }
     store.set_folder_retention(account_id, folder_id, &new).await?;

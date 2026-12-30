@@ -29,9 +29,13 @@ pub(crate) struct Server {
 }
 
 pub(crate) async fn server() -> Server {
+    server_with("").await
+}
+
+async fn server_with(extra: &str) -> Server {
     let dir = tempfile::tempdir().unwrap();
     let config = Config::from_toml(&format!(
-        "hostname = \"texch.contoso.com\"\ndomains = [\"contoso.com\"]\ndata_dir = {:?}\n",
+        "hostname = \"texch.contoso.com\"\ndomains = [\"contoso.com\"]\ndata_dir = {:?}\n{extra}",
         dir.path()
     ))
     .unwrap();
@@ -218,6 +222,44 @@ async fn ntlm_on_mapi_http_reuses_the_authenticated_connection() {
     assert_eq!(c.send("GET", MAPI, None, b"").await.status, 200);
     let mut other = srv.connect().await;
     assert_eq!(other.send("GET", MAPI, None, b"").await.status, 401);
+}
+
+/// A proxy that shares one connection to us between its clients: the sign-in is the client's, not the connection's.
+#[tokio::test]
+async fn a_signed_in_connection_does_not_serve_another_client() {
+    let srv = server_with("[proxy]\ntrusted = [\"127.0.0.1\"]\n").await;
+    srv.user("bob@contoso.com", "Secret1!").await;
+    let (bob, eve) = ([("X-Forwarded-For", "192.0.2.1")], [("X-Forwarded-For", "192.0.2.2")]);
+    let t1 = client::negotiate(WINDOWS_FLAGS);
+    let hello = format!("NTLM {}", B64.encode(&t1));
+    let mut c = srv.connect().await;
+    let answer = |r: &Reply| format!("NTLM {}", B64.encode(client::authenticate(&token_of(r, "NTLM"), &opts("bob@contoso.com", "", "Secret1!", &t1)).0));
+    let r = c.send_with("GET", MAPI, &[bob[0], ("Authorization", &hello)], b"").await;
+    let t3 = answer(&r);
+    assert_eq!(c.send_with("GET", MAPI, &[bob[0], ("Authorization", &t3)], b"").await.status, 200);
+    assert_eq!(c.send_with("GET", MAPI, &bob, b"").await.status, 200);
+    // Another client over the same connection is nobody, and afterwards so is the first one until he signs in again.
+    assert_eq!(c.send_with("GET", MAPI, &eve, b"").await.status, 401);
+    assert_eq!(c.send_with("GET", MAPI, &bob, b"").await.status, 401);
+    // A handshake that one client began is not finished by another.
+    let r = c.send_with("GET", MAPI, &[bob[0], ("Authorization", &hello)], b"").await;
+    let t3 = answer(&r);
+    assert_eq!(c.send_with("GET", MAPI, &[eve[0], ("Authorization", &t3)], b"").await.status, 401);
+}
+
+/// A check that fails is a 500, not a pass.
+#[tokio::test]
+async fn an_unreadable_authentication_policy_refuses_password_sign_ins() {
+    let srv = server().await;
+    srv.user("bob@contoso.com", "Secret1!").await;
+    let basic = format!("Basic {}", B64.encode("bob@contoso.com:Secret1!"));
+    let mut c = srv.connect().await;
+    assert_eq!(c.send("GET", MAPI, Some(&basic), b"").await.status, 200);
+    srv.store.set_dir_meta("oauth.auth_policies", Some("{not json")).await.unwrap();
+    assert_eq!(c.send("GET", MAPI, Some(&basic), b"").await.status, 500);
+    assert_eq!(c.send("GET", MAPI, Some("Basic Ym9iOng="), b"").await.status, 401, "a wrong password is still just that");
+    srv.store.set_dir_meta("oauth.auth_policies", None).await.unwrap();
+    assert_eq!(c.send("GET", MAPI, Some(&basic), b"").await.status, 200);
 }
 
 #[tokio::test]

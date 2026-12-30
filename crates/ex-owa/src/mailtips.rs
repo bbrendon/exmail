@@ -14,8 +14,6 @@ const M: &str = "http://schemas.microsoft.com/exchange/services/2006/messages";
 const SCOPE_INTERNAL: u32 = 2;
 const SCOPE_EXTERNAL: u32 = 20;
 
-/// The size a mailbox of exmail accepts (the SMTP receive limit, 36 MiB, `ex_smtp::Limits::default`); the lab's mailbox has 10 MiB.
-const MAX_MESSAGE_SIZE: u64 = 37_748_736;
 
 fn esc(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
@@ -37,7 +35,7 @@ enum Kind {
 
 /// One recipient's `MailTips` element. `requested` is the request's `MailTipsRequested`: 0 asks for no tip (only the address
 /// and `PendingMailTips` are written), any other value for all of them (1 is `All`).
-fn mail_tips(address: &str, kind: Kind, requested: i64, custom: Option<&str>, org: &ex_store::MailTipsOrg) -> String {
+fn mail_tips(address: &str, kind: Kind, requested: i64, custom: Option<&str>, org: &ex_store::MailTipsOrg, max_size: u64) -> String {
     let mut x = format!(
         "<m:MailTips xmlns:m=\"{M}\"><t:RecipientAddress xmlns:t=\"{T}\"><t:Name /><t:EmailAddress>{}</t:EmailAddress><t:RoutingType>smtp</t:RoutingType></t:RecipientAddress>",
         esc(address)
@@ -57,7 +55,7 @@ fn mail_tips(address: &str, kind: Kind, requested: i64, custom: Option<&str>, or
         }
         x.push_str(&tip("TotalMemberCount", "1"));
         if mailbox {
-            x.push_str(&tip("MaxMessageSize", &MAX_MESSAGE_SIZE.to_string()));
+            x.push_str(&tip("MaxMessageSize", &max_size.to_string()));
         }
         if internal {
             x.push_str(&tip("DeliveryRestricted", "false"));
@@ -109,13 +107,20 @@ pub async fn get_mail_tips(state: &AppState, acct: &ex_store::Account, req: &Val
             "Body": {"ResponseCode": "ErrorMailTipsDisabled", "ResponseClass": "Error", "MessageText": "MailTips aren't available for your organization."}
         }));
     }
+    let org_receive = ex_directory::transport::config::load(&state.store).await.ok()?.max_receive_size;
     let culture = state.store.get_config(acct.id, "owa.culture").await.ok().flatten().and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default();
     let messages: Vec<Value> = recipients
         .iter()
         .map(|r| {
             let addr = r.get("EmailAddress").and_then(Value::as_str).unwrap_or("");
             let custom = if requested == 0 { None } else { custom_of(&snap, addr, &culture) };
-            json!({"MessageText": mail_tips(addr, kind_of(state, &snap, addr), requested, custom.as_deref(), &org), "ResponseCode": "NoError", "ResponseClass": "Success"})
+            // The recipient's `MaxReceiveSize`, else the organization's.
+            let own = match snap.resolve(addr) {
+                Some(Recipient::Mailbox(a)) => snap.mailbox_limits(a.id).max_receive,
+                _ => None,
+            };
+            let max_size = ex_ews::tip_size(own.or(org_receive));
+            json!({"MessageText": mail_tips(addr, kind_of(state, &snap, addr), requested, custom.as_deref(), &org, max_size), "ResponseCode": "NoError", "ResponseClass": "Success"})
         })
         .collect();
     Some(json!({
@@ -130,20 +135,20 @@ mod tests {
 
     #[test]
     fn tips_follow_the_recorded_order() {
-        let x = mail_tips("a@b.test", Kind::Mailbox, 1, Some(""), &ex_store::MailTipsOrg::default());
+        let x = mail_tips("a@b.test", Kind::Mailbox, 1, Some(""), &ex_store::MailTipsOrg::default(), 0);
         let order = [
             "PendingMailTips", "OutOfOffice", "MailboxFull", "CustomMailTip", "TotalMemberCount", "MaxMessageSize", "DeliveryRestricted", "IsModerated",
             "InvalidRecipient", "Scope", "PreferAccessibleContent",
         ];
         let pos: Vec<usize> = order.iter().map(|n| x.find(&format!("<t:{n} ")).unwrap_or_else(|| panic!("{n} missing"))).collect();
         assert!(pos.windows(2).all(|w| w[0] < w[1]), "{x}");
-        assert!(mail_tips("x@y.test", Kind::External, 1, None, &ex_store::MailTipsOrg::default()).contains(">20</t:Scope>"));
-        assert!(mail_tips("x@y.test", Kind::Invalid, 1, None, &ex_store::MailTipsOrg::default()).contains(">true</t:InvalidRecipient>"));
-        assert!(!mail_tips("x@y.test", Kind::Mailbox, 0, None, &ex_store::MailTipsOrg::default()).contains("Scope"));
+        assert!(mail_tips("x@y.test", Kind::External, 1, None, &ex_store::MailTipsOrg::default(), 0).contains(">20</t:Scope>"));
+        assert!(mail_tips("x@y.test", Kind::Invalid, 1, None, &ex_store::MailTipsOrg::default(), 0).contains(">true</t:InvalidRecipient>"));
+        assert!(!mail_tips("x@y.test", Kind::Mailbox, 0, None, &ex_store::MailTipsOrg::default(), 0).contains("Scope"));
     }
 
     #[test]
     fn addresses_are_escaped() {
-        assert!(mail_tips("a<b>&c@d", Kind::External, 0, None, &ex_store::MailTipsOrg::default()).contains("a&lt;b&gt;&amp;c@d"));
+        assert!(mail_tips("a<b>&c@d", Kind::External, 0, None, &ex_store::MailTipsOrg::default(), 0).contains("a&lt;b&gt;&amp;c@d"));
     }
 }

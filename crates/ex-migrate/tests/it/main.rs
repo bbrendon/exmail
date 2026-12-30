@@ -16,3 +16,18 @@ mod rules_fai;
 mod settings;
 mod tls_backend;
 mod views;
+
+/// Gives a mailbox of the source server the `ApplicationImpersonation` role, as docs/migration.md asks for the migration
+/// account: the tests copy a mailbox by impersonating it, also where the account is that mailbox itself.
+/// (`New-ManagementRoleAssignment -Role ApplicationImpersonation -User <address>`)
+async fn grant_impersonation(store: &ex_store::Store, address: &str) {
+    const KEY: &str = "rbac_role_assignments";
+    let id = store.account_by_address(address).await.unwrap().unwrap().id;
+    let mut all: Vec<serde_json::Value> = store.dir_meta(KEY).await.unwrap().map_or_else(Vec::new, |j| serde_json::from_str(&j).unwrap());
+    all.push(serde_json::json!({
+        "name": format!("ApplicationImpersonation-{id}"), "role": "ApplicationImpersonation", "assignee": {"User": id},
+        "delegation": "Regular", "enabled": true, "scope": "Organization", "custom_scope": null,
+        "guid": format!("00000000-0000-0000-0000-{id:012}"), "created": 0, "changed": 0
+    }));
+    store.set_dir_meta(KEY, Some(&serde_json::to_string(&all).unwrap())).await.unwrap();
+}

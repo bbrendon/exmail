@@ -134,7 +134,7 @@ async fn categorized_view_has_header_rows_that_expand_and_collapse() {
     let e = env().await;
     let acct = account_id(&e, ALICE).await;
     seed_inbox(&e, acct).await;
-    let cols = [t::SUBJECT, ROW_TYPE, COUNT, INST_ID];
+    let cols = [t::SUBJECT, ROW_TYPE, COUNT, INST_ID, t::PARENT_FOLDER_ID, PropTag::new(0x6748, pt::I8)];
     let mut ol = open_inbox_table(&e, &cols).await;
     // One category (the sender), collapsed.
     let keys = [(t::SENDER_NAME, 0u8), (t::NORMALIZED_SUBJECT, 0)];
@@ -144,6 +144,9 @@ async fn categorized_view_has_header_rows_that_expand_and_collapse() {
     assert_eq!(rows.len(), 1, "only the header");
     assert_eq!(val(&rows[0][1]), &PropValue::I32(4), "collapsed header");
     assert_eq!(val(&rows[0][2]), &PropValue::I32(5), "five messages below");
+    // The view's folder.
+    let inbox = PropValue::I64(crate::ids::fid_for_folder_row(crate::scenario_tests::inbox_row(&e, acct).await).raw() as i64);
+    assert_eq!((val(&rows[0][4]), val(&rows[0][5])), (&inbox, &inbox));
     let PropValue::I64(cat) = *val(&rows[0][3]) else { panic!() };
     // Expand: five rows appear.
     let mut w = Writer::new();

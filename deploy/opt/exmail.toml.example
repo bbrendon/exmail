@@ -104,6 +104,11 @@ synchronous = "full"
 # phrase = "lottery winner"
 # influence = "BadWord"                 # BadWord: SCL 9; GoodWord: SCL 0
 
+# ActiveSync. The largest request a phone may send, in KB, so also the largest mail (web.config `maxRequestLength`, 10240 as
+# Exchange ships it). A mailbox's MaxSendSize applies besides it.
+# [activesync]
+# max_request_length = 10240
+
 # Exchange admin center (/ecp). Also not part of exmail: copy `V15/ClientAccess/ecp` from your own Exchange installation (the whole
 # folder: pages, DDI/*.xaml, App_Themes and bin/ with the control panel assemblies) and name the directory here.
 # Texts that Exchange reads from libraries outside that folder are looked up in `<client_dir>/bin` when the install layout

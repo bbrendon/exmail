@@ -236,6 +236,9 @@ impl Restriction {
             Self::Or(v) => v.iter().any(|c| c.eval(src, cx, in_recipient)),
             Self::Not(c) => !c.eval(src, cx, in_recipient),
             Self::Content { fuzzy, tag, value } => {
+                if let Some(text) = src.full_text(*tag) {
+                    return full_text_match(text, value, *fuzzy);
+                }
                 let hit = content_match_with(src.get(*tag), value, *fuzzy, cx.opts.rules);
                 // A sender search key that does not match is searched as text in
                 // the sender's SMTP address (PidTagSenderSmtpAddress), substring, ignoring case.
@@ -309,8 +312,8 @@ impl Restriction {
                 src.sub_objects(object).iter().any(|s| inner.eval(s.as_ref(), cx, object == 0x0E12))
             }
             Self::Comment { inner } => inner.as_ref().is_none_or(|c| c.eval(src, cx, in_recipient)),
-            Self::Count { inner, .. } if cx.opts.rules => inner.eval(src, cx, in_recipient),
-            Self::Count { .. } | Self::Unsupported(_) => false,
+            Self::Count { inner, .. } => inner.eval(src, cx, in_recipient),
+            Self::Unsupported(_) => false,
         }
     }
 
@@ -514,10 +517,48 @@ pub fn compare_addresses_with(message_key: &[u8], rule_key: &[u8], directory: Op
     }
 }
 
+/// The words of a content restriction on a full-text property. `prefix`: each is the start of a word somewhere in the text;
+/// otherwise they are a phrase.
+// With Prefix (2), PrefixOnAnyWord (0x10) or SubString (1,
+// `BigFunnelTreatSubStringAsPrefix`) every token is `token*` under Op.and, else the tokens are one Op.searchPhrase.
+pub struct FullTextQuery {
+    pub words: Vec<String>,
+    pub prefix: bool,
+}
+
+pub fn full_text_query(value: &PropValue, fuzzy: u32) -> Option<FullTextQuery> {
+    let s = match value {
+        PropValue::Unicode(s) => std::borrow::Cow::Borrowed(s.as_str()),
+        PropValue::Str8(b) => String::from_utf8_lossy(b),
+        _ => return None,
+    };
+    let words = s.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_owned).collect();
+    let q = FullTextQuery { words, prefix: fuzzy & 0x13 != 0 };
+    // PhraseMatch (0x20) together with one of those finds nothing (seen on the lab, one word or several).
+    (!q.prefix || fuzzy & 0x20 == 0).then_some(q)
+}
+
+/// Whether `text` holds what a content restriction asks for.
+pub fn full_text_match(text: &str, value: &PropValue, fuzzy: u32) -> bool {
+    let Some(q) = full_text_query(value, fuzzy).filter(|q| !q.words.is_empty()) else { return false };
+    let text = text.to_lowercase();
+    let have: Vec<&str> = text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    if q.prefix {
+        q.words.iter().all(|w| have.iter().any(|h| h.starts_with(w.as_str())))
+    } else {
+        have.windows(q.words.len()).any(|w| w.iter().zip(&q.words).all(|(a, b)| a == b))
+    }
+}
+
 /// Where restrictions find property values.
 pub trait PropSource {
     /// The value of a property; a tag of type PtypUnspecified matches any type of that id.
     fn get(&self, tag: PropTag) -> Option<PropValue>;
+    /// The text behind a property that exists only in the full-text index (`PidTagSearchAllIndexedProps`, ...); a content
+    /// restriction on it looks for words ([`full_text_match`]).
+    fn full_text(&self, _tag: PropTag) -> Option<&str> {
+        None
+    }
     /// Sub-objects (recipients 0x0E12, attachments 0x0E13) as property sources.
     fn sub_objects(&self, _object: u32) -> Vec<Box<dyn PropSource>> {
         Vec::new()
@@ -745,10 +786,13 @@ fn content_match_with(have: Option<PropValue>, want: &PropValue, fuzzy: u32, rul
         let hit = match (scalar(&h), scalar(want)) {
             (Some(Cmp::Text(a)), Some(Cmp::Text(b))) => {
                 let (a, b) = (fold(&a, ic, inon), fold(&b, ic, inon));
-                match level {
+                // The word bits (0x10, 0x20) do not count here, Prefix only
+                // alone, SubString also with others. Outlook's "Find more on the server" sends 3 for the message classes.
+                match if rules { level } else { level & !0x30 } {
                     0 => a == b,
-                    1 => a.contains(&b),
                     2 => a.starts_with(&b),
+                    1 => a.contains(&b),
+                    l if !rules && l & 1 != 0 => a.contains(&b),
                     _ => false,
                 }
             }
@@ -884,7 +928,11 @@ mod tests {
         assert!(content_match(have.clone(), &want("ünï"), prefix | ignore_case));
         assert!(content_match(have.clone(), &want("GAMMA"), substring | loose));
         // Case matters without IgnoreCase.
-        assert!(!content_match(have, &want("gamma"), substring));
+        assert!(!content_match(have.clone(), &want("gamma"), substring));
+        // Prefix and substring together is substring; the word bits change nothing; an unknown level matches nothing.
+        for (text, level, hit) in [("gamma", 3, true), ("delta", 3, false), ("gamma", 0x11, true), ("gamma", 0x12, false), ("gamma", 0x20, false), ("ünïcode gamma", 0x20, true), ("ünïcode", 4, false)] {
+            assert_eq!(content_match(have.clone(), &want(text), level | ignore_case), hit, "{text} {level:X}");
+        }
     }
     #[test]
     fn address_comparison_reads_search_keys_and_flags_invalid_rule_addresses() {
@@ -1058,7 +1106,7 @@ mod tests {
         let inner = Restriction::Exist(tag(0x0037, pt::UNICODE));
         let count = Restriction::Count { count: 1, inner: Box::new(inner) };
         assert!(rule_hit(&count, &[(tag(0x0037, pt::UNICODE), PropValue::Unicode("x".into()))]) && !rule_hit(&count, &[]));
-        assert!(!count.matches(&MapSource(&[(tag(0x0037, pt::UNICODE), PropValue::Unicode("x".into()))])));
+        assert!(count.matches(&MapSource(&[(tag(0x0037, pt::UNICODE), PropValue::Unicode("x".into()))])));
         let attach = Restriction::Bitmask { nez: true, tag: tag(0x0E07, pt::LONG), mask: 0x10 };
         assert!(rule_hit(&attach, &[(tag(0x0E07, pt::LONG), PropValue::I32(0x11))]));
         assert!(!rule_hit(&attach, &[(tag(0x0E07, pt::LONG), PropValue::Bool(true))]));

@@ -364,3 +364,42 @@ async fn a_mailbox_whose_ad_user_is_gone_gets_no_session_from_the_provider() {
     assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
     assert!(session_cookie(&r).is_none_or(|c| c.starts_with("exmail_webmail=;")), "no session");
 }
+
+/// Anyone can start logins; starting many must not end the one a user is in the middle of.
+#[tokio::test]
+async fn a_flood_of_started_logins_does_not_end_another() {
+    let idp = Idp::start().await;
+    let e = on(&idp).await;
+    let r = send(&e, Method::GET, "/mail/auth/login", &[], "").await;
+    let cookie = set_cookies(&r).join("; ");
+    let (code, state) = idp.authorize(r.headers["location"].to_str().unwrap());
+    for _ in 0..5100 {
+        assert_eq!(send(&e, Method::GET, "/mail/auth/login", &[], "").await.status, StatusCode::FOUND);
+    }
+    let url = format!("/mail/auth/callback?code={code}&state={}", urlenc(&state));
+    // A cookie this server did not sign is no login.
+    let forged = format!("{}x", cookie);
+    assert_eq!(send(&e, Method::GET, &url, &[("cookie", &forged)], "").await.status, StatusCode::BAD_REQUEST);
+    assert_eq!(send(&e, Method::GET, &url, &[("cookie", &cookie)], "").await.status, StatusCode::OK);
+}
+
+/// While the provider is away the sign-ins fail at once, not each after a timeout of its own.
+#[tokio::test]
+async fn a_provider_that_is_away_is_not_asked_by_every_sign_in() {
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let n = hits.clone();
+    let app = Router::new().fallback(move || {
+        n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        async { StatusCode::SERVICE_UNAVAILABLE }
+    });
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let mut idp = Idp::start().await;
+    idp.base = base;
+    let e = on(&idp).await;
+    for _ in 0..5 {
+        assert_eq!(send(&e, Method::GET, "/mail/auth/login", &[], "").await.status, StatusCode::SERVICE_UNAVAILABLE);
+    }
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+}

@@ -59,10 +59,21 @@ pub async fn submit_with_vote(ctx: &Ctx, raw: &[u8], vote: Option<ex_smtp::Vote>
             SubmitError::NoRecipients => EwsError::msg("ErrorInvalidRecipients", "At least one recipient isn't valid., A message can't be sent because it contains no recipients."),
             SubmitError::InvalidRecipient(_) => EwsError::new("ErrorInvalidRecipients"),
             SubmitError::InvalidMessage(_) => EwsError::new("ErrorMimeContentInvalid"),
-            SubmitError::MessageTooLarge => EwsError::new("ErrorMessageSizeExceeded"),
+            // Lab: a message with an attachment over the send limit.
+            SubmitError::MessageTooLarge => EwsError::msg("ErrorMessageSizeExceeded", "The message exceeds the maximum supported size., Cannot save changes made to an item to store."),
             SubmitError::Temporary(_) => EwsError::new("ErrorInternalServerError"),
         }
     })
+}
+
+/// A MIME message that is over what the mailbox may hold at all fails in the import, before the submission.
+pub async fn check_imported_size(ctx: &Ctx, raw: &[u8]) -> R<()> {
+    let own = ctx.snapshot().await?.mailbox_limits(ctx.caller.id);
+    let sizes = ex_directory::mailboxlimits::MessageSizes::load(ctx.store(), own).await?;
+    if ex_smtp::store_size(raw) as u64 > sizes.message() {
+        return Err(EwsError::new("ErrorMimeContentInvalid"));
+    }
+    Ok(())
 }
 
 /// A new message needs the mailbox to be under its ProhibitSendReceive limit (`Quota.CheckForOverQuota(StorageShutoff)`

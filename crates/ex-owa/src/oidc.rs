@@ -176,6 +176,13 @@ pub(crate) async fn callback(r: &Req) -> Response {
         Mapped::StoreError => return failure(StatusCode::INTERNAL_SERVER_ERROR, MSG_FAILED),
         Mapped::NoMailbox => return failure(StatusCode::FORBIDDEN, MSG_NO_MAILBOX),
     };
+    let tag = match session::current_tag(&r.state.store, &account).await {
+        Ok(t) => t,
+        Err(e) => {
+            tracing::error!(error = %e, "store error in the OIDC sign-in");
+            return failure(StatusCode::INTERNAL_SERVER_ERROR, MSG_FAILED);
+        }
+    };
     tracing::info!(user = %account.primary_address, "OIDC sign-in");
     // Same session as the forms logon of a private computer.
     let flags = session::FLAG_PRIVATE | session::FLAG_OIDC;
@@ -183,7 +190,7 @@ pub(crate) async fn callback(r: &Req) -> Response {
     let life = session::lifetime_secs(flags, o.private_timeout_minutes, o.public_timeout_minutes, false);
     let target = format!("{}{}", ex_http::oauth::trusted_base(&r.state.config, &r.state.accepted_domains().names(), Some(&r.host)), safe_dest(dest));
     let mut resp = redirect(StatusCode::FOUND, &target.replace('\n', "%0A"));
-    for (n, v) in session::issue(&key, account.id, &session::password_tag(account.password_hash.as_deref()), flags, life) {
+    for (n, v) in session::issue(&key, account.id, &tag, flags, life) {
         logon::add_cookie(&mut resp, &format!("{n}={v}; path=/; secure; HttpOnly"));
     }
     clear_state_cookie(&mut resp);

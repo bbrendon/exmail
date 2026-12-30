@@ -12,7 +12,7 @@ use crate::meetmsg;
 use crate::pim;
 use crate::props::{Cell, PropTag, PropValue, Style, decode_string8, ec, pt, read_row, write_row};
 use crate::pv::{self, PropMap};
-use crate::rop::{EC_ACCESS_DENIED, EC_ERROR, EC_NOT_FOUND, EC_NULL_OBJECT, EC_TOO_BIG, EmsmdbSession, fail, ok};
+use crate::rop::{EC_ACCESS_DENIED, EC_ERROR, EC_NOT_FOUND, EC_NULL_OBJECT, EmsmdbSession, fail, ok};
 use crate::rights::sd;
 use crate::rop_prop::is_computed;
 use crate::ropids as id;
@@ -28,7 +28,8 @@ const EC_SEND_AS_DENIED: u32 = 0x0000_04DC;
 /// `ecQuotaExceeded` (1241) and `ecShutoffQuotaExceeded` (1245): Exchange `ErrorCodeValue`, same numbers on the wire.
 const EC_QUOTA_EXCEEDED: u32 = 0x0000_04D9;
 const EC_SHUTOFF_QUOTA_EXCEEDED: u32 = 0x0000_04DD;
-/// `ecMaxSubmissionExceeded` (1242): a message over the public folder's `MaxItemSize`.
+/// `ecMaxSubmissionExceeded` (1242): a message over the public folder's `MaxItemSize`, or submitted over the send limit
+/// (MapiMessage.EnforceMaxSaveSize).
 const EC_MAX_SUBMISSION_EXCEEDED: u32 = 0x0000_04DA;
 
 
@@ -550,7 +551,9 @@ impl EmsmdbSession {
             let overlay = pim::exception_overlay(&item, original, &env.named);
             m.atts = pim::file_attachments(&item.item_class, &item.props, 0);
             m.next_attach = m.atts.len() as u32;
-            m.item = Some(ItemView::new(item, overlay));
+            let mut view = ItemView::new(item, overlay);
+            view.embedded = true;
+            m.item = Some(view);
             m.class = pim::EXCEPTION_CLASS.to_owned();
         } else if let Some(saved) = p.embedded.get(&num) {
             m.pending = saved.clone();
@@ -1288,7 +1291,7 @@ impl EmsmdbSession {
             match e {
                 ex_smtp::SubmitError::SendAsDenied => EC_SEND_AS_DENIED,
                 ex_smtp::SubmitError::NoRecipients => EC_NO_RECIPIENTS,
-                ex_smtp::SubmitError::MessageTooLarge => EC_TOO_BIG,
+                ex_smtp::SubmitError::MessageTooLarge => EC_MAX_SUBMISSION_EXCEEDED,
                 ex_smtp::SubmitError::InvalidRecipient(_) => ec::INVALID_PARAMETER,
                 _ => EC_ERROR,
             }

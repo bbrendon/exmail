@@ -260,7 +260,8 @@ const OOF: &str = "/ecp/Organize/AutomaticReplies.svc";
 #[tokio::test]
 async fn automatic_replies_service_answers_match_the_lab_bodies() {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data");
-    let lab = |n: &str| std::fs::read_to_string(dir.join(n)).unwrap_or_else(|e| panic!("{n}: {e}"));
+    // The recorded window (December 2026) is moved to 2099: an end time in the past is refused.
+    let lab = |n: &str| std::fs::read_to_string(dir.join(n)).unwrap_or_else(|e| panic!("{n}: {e}")).replace("2026\\/12\\/2", "2099\\/12\\/2");
     let norm = |b: &str, window: bool| {
         let Some(i) = b.find("\"RawIdentity\":\"").map(|i| i + 15) else { return b.to_owned() };
         let mut s = format!("{}<guid>{}", &b[..i], &b[i + 36..]);
@@ -284,10 +285,10 @@ async fn automatic_replies_service_answers_match_the_lab_bodies() {
     assert_eq!(norm(&ask("GetObject", "{\"identity\":null}").await, true), norm(&lab("opt-oof-get1.json"), true));
     let set1 = "{\"identity\":null,\"properties\":{\"__type\":\"SetAutoReplyConfiguration:ECP\",\"AutoReplyStateDisabled\":\"false\",\"AutoReplyStateScheduled\":false,\"InternalMessage\":\"<p>I am away</p>\",\"ExternalAudience\":true,\"ExternalAudienceKnownOnly\":\"false\",\"ExternalMessage\":\"<b>external</b> text\"}}";
     assert_eq!(norm(&ask("SetObject", set1).await, true), norm(&lab("opt-oof-set1.json"), true));
-    let set2 = "{\"identity\":null,\"properties\":{\"AutoReplyStateDisabled\":\"false\",\"AutoReplyStateScheduled\":true,\"StartTime\":\"2026/12/24 08:00:00\",\"EndTime\":\"2026/12/26 17:00:00\"}}";
+    let set2 = "{\"identity\":null,\"properties\":{\"AutoReplyStateDisabled\":\"false\",\"AutoReplyStateScheduled\":true,\"StartTime\":\"2099/12/24 08:00:00\",\"EndTime\":\"2099/12/26 17:00:00\"}}";
     assert_eq!(norm(&ask("SetObject", set2).await, false), norm(&lab("opt-oof-set2.json"), false));
     assert_eq!(norm(&ask("SetObject", "{\"identity\":null,\"properties\":{\"AutoReplyStateDisabled\":\"true\"}}").await, true), norm(&lab("opt-oof-set3.json"), true));
-    let bad = "{\"identity\":null,\"properties\":{\"AutoReplyStateDisabled\":\"false\",\"AutoReplyStateScheduled\":true,\"StartTime\":\"2026/12/26 08:00:00\",\"EndTime\":\"2026/12/24 17:00:00\"}}";
+    let bad = "{\"identity\":null,\"properties\":{\"AutoReplyStateDisabled\":\"false\",\"AutoReplyStateScheduled\":true,\"StartTime\":\"2099/12/26 08:00:00\",\"EndTime\":\"2099/12/24 17:00:00\"}}";
     let got = ask("SetObject", bad).await;
     let want = lab("opt-oof-set-bad.json");
     // the lab's error record also carries the help link of the exception (`e=ms.exch.err.ExAF7A27`)

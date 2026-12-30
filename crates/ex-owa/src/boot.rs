@@ -147,13 +147,12 @@ async fn build_user_configuration(state: &AppState, acct: &Account, public: bool
 /// `RetentionPolicyTags`, what the "Assign policy" menus and the retention hint of the reading pane list: the source of
 /// `GetUserRetentionPolicyTags`, its enums as numbers (the JSON contract).
 ///
-/// Known difference from Exchange (analysis/125): the archive tags are left out, also for a mailbox with an archive,
-/// because exmail does not apply a personal archive tag yet and the menu must not offer what fails.
+/// Archive tags included, with or without an archive: Exchange filters nothing here, and the client draws its "Archive
+/// Policy" section only when `HasArchive` is set and lists the visible tags itself (`boot.2.mouse.js`).
 async fn retention_policy_tags(state: &AppState, acct: &Account) -> Vec<Value> {
     // A configuration that cannot be read costs the menu, not the sign-in (`TryInitConfiguration`).
     let tags = ex_ews::retention_policy_tags(&state.store, acct.id).await.unwrap_or_default();
     tags.iter()
-        .filter(|t| !t.archive)
         .map(|t| {
             json!({"DisplayName": t.name, "RetentionId": t.id.to_string(), "RetentionPeriod": t.days,
                 "Type": elc_folder_type(&t.kind), "RetentionAction": retention_action(&t.action),
@@ -182,12 +181,8 @@ fn retention_action(name: &str) -> u8 {
 
 /// `SessionSettings.MaxMessageSizeInKb`: the mailbox's submission limit, against which the client checks attachments.
 async fn max_message_size_kb(state: &AppState, acct: &Account) -> u64 {
-    let own = ex_http::directory(state).snapshot().await.ok().and_then(|s| s.mailbox_limits(acct.id).max_send);
-    let limit = match own {
-        Some(n) => Some(n),
-        None => ex_directory::transport::config::load(&state.store).await.ok().and_then(|c| c.max_send_size),
-    };
-    limit.map_or(5120, |bytes| (bytes / 1024).min(i32::MAX as u64))
+    let own = ex_http::directory(state).snapshot().await.ok().map(|s| s.mailbox_limits(acct.id)).unwrap_or_default();
+    ex_directory::mailboxlimits::MessageSizes::load(&state.store, own).await.map_or(5120, |s| s.send / 1024)
 }
 
 /// Puts the entries of a user configuration of the root folder over the members of the same name. The client saves its

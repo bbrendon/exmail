@@ -298,6 +298,7 @@ pub const OTHER_TELEPHONE_NUMBER: PropTag = PropTag::new(0x3A1F, pt::UNICODE);
 pub const OUT_OF_OFFICE_STATE: PropTag = PropTag::new(0x661D, pt::BOOLEAN);
 pub const OWNER_APPOINTMENT_ID: PropTag = PropTag::new(0x0062, pt::LONG);
 pub const PAGER_TELEPHONE_NUMBER: PropTag = PropTag::new(0x3A21, pt::UNICODE);
+pub const PARENT_DISPLAY: PropTag = PropTag::new(0x0E05, pt::UNICODE);
 pub const PARENT_ENTRY_ID: PropTag = PropTag::new(0x0E09, pt::BINARY);
 pub const PARENT_FOLDER_ID: PropTag = PropTag::new(0x6749, pt::I8);
 pub const PARENT_KEY: PropTag = PropTag::new(0x0025, pt::BINARY);

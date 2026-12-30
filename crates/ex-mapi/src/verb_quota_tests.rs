@@ -98,3 +98,25 @@ async fn logon_sends_the_quota_warning() {
     let _ol = Ol::start(&e, ALICE).await;
     assert_eq!(s.items(acct, inbox).await.unwrap().len(), before + 1);
 }
+
+/// The logon object's size limits are the mailbox's: its `MaxSendSize` / `MaxReceiveSize`, else the organization's, in KB
+#[tokio::test]
+async fn the_logon_reports_the_mailbox_s_size_limits() {
+    use ex_directory::mailboxlimits::{MAX_RECEIVE, MAX_SEND};
+    let e = env().await;
+    let acct = account_id(&e, ALICE).await;
+    let tags = [t::MAXIMUM_SUBMIT_MESSAGE_SIZE, crate::props::PropTag::new(0x682D, crate::props::pt::LONG)];
+    let sizes = || async {
+        let mut ol = Ol::start(&e, ALICE).await;
+        let out = ol.exec(get_props(0, &tags)).await;
+        let mut r = Reader::new(&out);
+        let mut b = Rsp::next(&mut r, id::GET_PROPERTIES_SPECIFIC).r;
+        read_row(&mut b, &tags, Style::Rop).unwrap()
+    };
+    let kb = |row: &[Cell]| row.iter().map(|c| val(c).clone()).collect::<Vec<_>>();
+    // The organization's 10 MB.
+    assert_eq!(kb(&sizes().await), [PropValue::I32(10240), PropValue::I32(10240)]);
+    e.state.store.set_attr(acct, MAX_SEND, "2097152", ex_store::Source::Local).await.unwrap();
+    e.state.store.set_attr(acct, MAX_RECEIVE, "52428800", ex_store::Source::Local).await.unwrap();
+    assert_eq!(kb(&sizes().await), [PropValue::I32(2048), PropValue::I32(51200)]);
+}

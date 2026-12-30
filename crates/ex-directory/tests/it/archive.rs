@@ -165,9 +165,16 @@ async fn mailbox_statistics_archive() {
     assert!(w.contains("hasn't logged on to mailbox"), "{w}");
     let id = l.id("ann@contoso.com").await;
     l.store.archive_mark_active(id).await.unwrap();
+    let archive = l.store.archive_of(id).await.unwrap().unwrap().archive_id;
+    l.store.record_logon(archive).await.unwrap();
     let o = sq(&l.ok("Get-MailboxStatistics ann -Archive --fl ItemCount,IsArchiveMailbox,DisplayName").await);
     assert!(sq(&l.ok("Get-Mailbox ann --fl ArchiveStatus").await).contains("ArchiveStatus : None"), "lab: None even in use");
     assert!(o.contains("ItemCount : 0") && o.contains("IsArchiveMailbox : True") && o.contains("DisplayName : In-Place Archive -"), "{o}");
+    // A disabled archive that comes back is still one that was opened (`DisableMailbox` clears `ArchiveStatus`, the store keeps its row).
+    l.ok("Disable-Mailbox ann -Archive").await;
+    l.ok("Enable-Mailbox ann -Archive").await;
+    let (_, w) = l.try_run("Get-MailboxStatistics ann -Archive").await.unwrap();
+    assert!(!w.contains("hasn't logged on"), "{w}");
 }
 
 /// Splits like a shell: spaces separate, single and double quotes group.
@@ -225,10 +232,10 @@ async fn assistant_moves_old_items_to_the_archive() {
     assert_eq!(count(&l, ann, inbox.id).await, 2);
     l.ok("Enable-Mailbox ann -Archive").await;
     let s = ex_directory::mrm::run_mailbox(&l.store, ann, chrono::Utc::now()).await.unwrap();
-    assert_eq!(s.items_archived, 2, "{s:?}");
+    assert_eq!(s.items_archived, 3, "{s:?}");
     // The source copies are gone for good (hard delete: nothing in Recoverable Items).
     assert_eq!(count(&l, ann, inbox.id).await, 1);
-    assert_eq!(count(&l, ann, sent.id).await, 1, "Sent Items is on the skip list");
+    assert_eq!(count(&l, ann, sent.id).await, 0, "the lab moves Sent Items too");
     assert_eq!(count(&l, ann, q1.id).await, 0);
     assert_eq!(l.store.usage(ann).await.unwrap().deleted_items, 0);
     // The archive has the folder path below its IPM root, plain folders, the items copied.

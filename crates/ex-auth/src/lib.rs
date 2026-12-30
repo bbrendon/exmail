@@ -17,6 +17,7 @@ use std::{
 };
 
 pub mod app_password;
+mod argon;
 mod ldap;
 pub mod kerberos;
 pub mod ntlm;
@@ -178,6 +179,11 @@ pub async fn find_login(
         .account_by_address(&addr)
         .await?
         .ok_or(AuthError::BadCredentials)?;
+    may_login(store, account).await
+}
+
+/// `account`, if that kind of mailbox can log in.
+async fn may_login(store: &Store, account: Account) -> Result<Account, AuthError> {
     // Shared, room and equipment mailboxes (and the public folder store) are opened through
     // permissions granted to users, never by logging in as them, even if a password was set.
     let kind = store.account_profile(account.id).await?.kind;
@@ -321,7 +327,7 @@ async fn check_password(
         // The mailbox's own password does not work here. Spend what a real check would, so the time does not
         // say that this mailbox is federated.
         let (pw, h) = (password.to_owned(), dummy_hash());
-        let _ = tokio::task::spawn_blocking(move || verify_password(&pw, &h)).await;
+        argon::run(move || verify_password(&pw, &h)).await?;
         tracing::info!(user = %account.primary_address, "login refused: federated mailbox, own password not accepted here");
         return Err(AuthError::BadCredentials);
     }
@@ -355,16 +361,13 @@ async fn authenticate_local(
     let key = cache::Key {
         account: account.id,
         source: AuthSource::Local,
-        app: false,
+        secret: cache::Secret::Main,
     };
     if cache::hit(key, hash, password) {
         return Ok(account);
     }
-    // Argon2 is deliberately slow (~tens of ms); keep it off the async worker threads.
     let (pw, stored) = (password.to_owned(), hash.to_owned());
-    let ok = tokio::task::spawn_blocking(move || verify_password(&pw, &stored))
-        .await
-        .unwrap_or(false);
+    let ok = argon::run(move || verify_password(&pw, &stored)).await?;
     if ok {
         cache::insert(key, hash, password, cache::TTL);
         // A mailbox whose password predates NTLM support (or was set by a path that only knew the Argon2
@@ -474,6 +477,30 @@ pub async fn ntlm_candidates(
     Ok((account, out))
 }
 
+/// Whether a connection that signed in with `proof` may go on without credentials, for a request that comes in over `via`. What
+/// limits the secret is asked again: an app password may have been revoked and has its protocols, a federated mailbox's own
+/// password has those its marker names. A changed main password does not end a connection (nor does it in IIS, where the
+/// connection keeps the token of its handshake).
+pub async fn still_proven(store: &Store, account_id: i64, proof: Proof, via: Via) -> Result<bool, AuthError> {
+    Ok(match proof {
+        Proof::Kerberos => true,
+        Proof::MainPassword => app_password::federated(store, account_id).await?.is_none_or(|f| f.allows_main(via.protocol)),
+        Proof::AppPassword(id) => {
+            let rows = store.active_app_passwords(account_id).await?;
+            rows.iter().any(|r| r.id == id && via.protocol.is_some_and(|p| r.allows(p)))
+        }
+    })
+}
+
+/// What a connection signed in with (see [`still_proven`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Proof {
+    Kerberos,
+    MainPassword,
+    /// The app password with this id.
+    AppPassword(i64),
+}
+
 fn target<'a>(account: &'a Account, setting: Option<&'a AuthSetting>) -> ldap::Target<'a> {
     ldap::Target {
         user: account
@@ -507,7 +534,7 @@ async fn authenticate_ldap(
     let key = cache::Key {
         account: account.id,
         source: AuthSource::Ldap,
-        app: false,
+        secret: cache::Secret::Main,
     };
     if !ttl.is_zero() {
         if cache::hit(key, &binding, password) {
@@ -615,7 +642,18 @@ mod cache {
     pub struct Key {
         pub account: i64,
         pub source: AuthSource,
-        pub app: bool,
+        pub secret: Secret,
+    }
+
+    /// Which of the account's secrets an entry is about. One entry each: devices with different app passwords must not push
+    /// each other out.
+    #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+    pub enum Secret {
+        Main,
+        /// The app password with this row id.
+        App(i64),
+        /// None of the app passwords (a refused one).
+        NoApp,
     }
 
     struct Entry {
@@ -765,7 +803,7 @@ mod tests {
         let key = cache::Key {
             account: -4242,
             source: AuthSource::Local,
-            app: false,
+            secret: cache::Secret::Main,
         };
         assert!(!cache::hit(key, "hash-a", "pw"));
         cache::insert(key, "hash-a", "pw", cache::TTL);
@@ -784,9 +822,14 @@ mod tests {
         let ldap = cache::Key {
             account: -4242,
             source: AuthSource::Ldap,
-            app: false,
+            secret: cache::Secret::Main,
         };
         cache::insert(key, "hash-a", "pw", cache::TTL);
         assert!(!cache::hit(ldap, "hash-a", "pw"));
+        // Each app password has its own entry: asking about one leaves the other's.
+        let app = |id| cache::Key { secret: cache::Secret::App(id), ..key };
+        cache::insert(app(2), "hash-2", "pw-2", cache::TTL);
+        assert!(!cache::hit(app(1), "hash-1", "pw-2"));
+        assert!(cache::hit(app(2), "hash-2", "pw-2"));
     }
 }

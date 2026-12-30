@@ -212,3 +212,130 @@ async fn answers_name_the_tag() {
         }
     }
 }
+
+const ONE_YEAR: &str = "66904d6f-bf73-4460-9abe-8ebfad894a0f";
+const FIVE_YEARS: &str = "790300f2-2ffd-4380-95d8-962daadc05c8";
+const NEVER: &str = "c6c9ad12-9e46-4b29-a053-e1ea189ab0cc";
+
+/// alice with the Default MRM Policy and an archive.
+async fn archive_lab() -> (Env, i64) {
+    let (e, alice, _) = lab().await;
+    let shell = ex_directory::shell::Env {
+        hostname: "mail.example.test".into(),
+        domains: vec!["example.test".into()],
+        hash_password: Box::new(|p| format!("hash:{p}")),
+        nt_hash: Box::new(|p| [p.len() as u8; 16]),
+        data_dir: e.state.config.data_dir.clone(),
+        devices: None,
+        inbox_rules: None,
+    };
+    for line in ["Enable-Mailbox alice -Archive", "Set-Mailbox alice -RetentionPolicy Default_MRM_Policy"] {
+        let line: Vec<String> = line.split(' ').map(|s| s.replace('_', " ")).collect();
+        ex_directory::shell::run(&e.state.store, &shell, &line, &mut Vec::new(), &mut Vec::new()).await.unwrap_or_else(|x| panic!("{}", x.0));
+    }
+    pass(&e, alice).await;
+    (e, alice)
+}
+
+fn set_archive_tag(item: &str, tag: &str) -> String {
+    update(item, &format!(r#"<t:SetItemField><t:FieldURI FieldURI="item:ArchiveTag"/><t:Message><t:ArchiveTag IsExplicit="true">{tag}</t:ArchiveTag></t:Message></t:SetItemField>"#))
+}
+
+async fn answered(e: &Env, id: &str) -> Vec<(String, String)> {
+    let get = format!(r#"<m:GetItem><m:ItemShape><t:BaseShape>IdOnly</t:BaseShape><t:AdditionalProperties><t:FieldURI FieldURI="item:ArchiveTag"/></t:AdditionalProperties></m:ItemShape><m:ItemIds><t:ItemId Id="{id}"/></m:ItemIds></m:GetItem>"#);
+    let (doc, _) = call(e, &get).await;
+    all(&doc, "ArchiveTag").into_iter().map(|t| (t.trimmed().to_owned(), t.attr("IsExplicit").unwrap().to_owned())).collect()
+}
+
+#[tokio::test]
+async fn archive_tags_on_items_folders_and_conversations_move_the_mail() {
+    let (e, alice) = archive_lab().await;
+    let store = &e.state.store;
+    let inbox = store.folder_by_role(alice, FolderRole::Inbox).await.unwrap().id;
+    let folder = store.create_folder(alice, inbox, "Yearly", "IPF.Note").await.unwrap().id;
+    let fid = custom(&e, "Yearly").await;
+
+    let change = format!(
+        r#"<m:UpdateFolder><m:FolderChanges><t:FolderChange>{fid}<t:Updates><t:SetFolderField><t:FieldURI FieldURI="folder:ArchiveTag"/><t:Folder><t:ArchiveTag IsExplicit="true">{ONE_YEAR}</t:ArchiveTag></t:Folder></t:SetFolderField></t:Updates></t:FolderChange></m:FolderChanges></m:UpdateFolder>"#
+    );
+    let (doc, text) = call(&e, &change).await;
+    assert_eq!(codes(&doc), ["NoError"], "{text}");
+    let (doc, text) = call(&e, &format!(r#"<m:GetFolder><m:FolderShape><t:BaseShape>AllProperties</t:BaseShape></m:FolderShape><m:FolderIds>{fid}</m:FolderIds></m:GetFolder>"#)).await;
+    let t = first(&doc, "ArchiveTag");
+    assert_eq!((t.trimmed(), t.attr("IsExplicit")), (ONE_YEAR, Some("true")), "{text}");
+
+    let (in_folder, ..) = message(&e, alice, folder, "in folder", 400).await;
+    let (own, own_id, _) = message(&e, alice, inbox, "own", 400).await;
+    let (never, never_id, _) = message(&e, alice, inbox, "never", 800).await;
+    let (talk, _, conversation) = message(&e, alice, inbox, "talk", 400).await;
+    let (doc, text) = call(&e, &set_archive_tag(&own_id, ONE_YEAR)).await;
+    assert_eq!(codes(&doc), ["NoError"], "{text}");
+    assert_eq!(answered(&e, &own_id).await, [(ONE_YEAR.to_owned(), "true".to_owned())]);
+    let (doc, text) = call(&e, &set_archive_tag(&never_id, NEVER)).await;
+    assert_eq!(codes(&doc), ["NoError"], "{text}");
+    assert_eq!(answered(&e, &never_id).await, [(NEVER.to_owned(), "true".to_owned())]);
+    let action = format!(
+        r#"<m:ApplyConversationAction><m:ConversationActions><t:ConversationAction><t:Action>SetRetentionPolicy</t:Action><t:ConversationId Id="{conversation}"/><t:RetentionPolicyType>Archive</t:RetentionPolicyType><t:RetentionPolicyTagId>{ONE_YEAR}</t:RetentionPolicyTagId></t:ConversationAction></m:ConversationActions></m:ApplyConversationAction>"#
+    );
+    let (doc, text) = call(&e, &action).await;
+    assert_eq!(codes(&doc), ["NoError"], "{text}");
+    assert_eq!(store.item_retention(alice, talk).await.unwrap().archive_tag.unwrap().to_string(), ONE_YEAR);
+
+    pass(&e, alice).await;
+    assert!(exists(&e, alice, never).await);
+    for gone in [in_folder, own, talk] {
+        assert!(!exists(&e, alice, gone).await);
+    }
+    let archive = store.archive_of(alice).await.unwrap().unwrap().archive_id;
+    let mut moved = Vec::new();
+    for f in store.folders(archive).await.unwrap() {
+        moved.extend(store.items(archive, f.id).await.unwrap().into_iter().map(|i| i.subject));
+    }
+    moved.sort();
+    assert_eq!(moved, ["in folder", "own", "talk"]);
+}
+
+/// Which tags `ArchiveTag` takes, a new item and folder with one, and "use parent folder policy".
+#[tokio::test]
+async fn archive_tag_refusals_creation_and_removal() {
+    let (e, alice) = archive_lab().await;
+    let store = &e.state.store;
+    let inbox = store.folder_by_role(alice, FolderRole::Inbox).await.unwrap().id;
+    let (item, id, _) = message(&e, alice, inbox, "x", 1).await;
+    pass(&e, alice).await;
+    let before = store.item_retention(alice, item).await.unwrap();
+    for (tag, code) in [
+        ("2d26745c-8566-4dc3-85b7-a88f56443b7b", "ErrorInvalidRetentionTagTypeMismatch"),
+        ("9acbb441-faf8-40dd-b967-b3867bdf399c", "ErrorInvalidRetentionTagInvisible"),
+    ] {
+        let (doc, text) = call(&e, &set_archive_tag(&id, tag)).await;
+        assert_eq!(codes(&doc), [code], "{text}");
+    }
+    let (doc, text) = call(&e, &set_tag(&id, ONE_YEAR)).await;
+    assert_eq!(codes(&doc), ["ErrorInvalidRetentionTagTypeMismatch"], "{text}");
+    assert_eq!(store.item_retention(alice, item).await.unwrap(), before);
+
+    call(&e, &set_archive_tag(&id, FIVE_YEARS)).await;
+    let clear = update(&id, r#"<t:DeleteItemField><t:FieldURI FieldURI="item:ArchiveTag"/></t:DeleteItemField>"#);
+    let (doc, text) = call(&e, &clear).await;
+    assert_eq!(codes(&doc), ["NoError"], "{text}");
+    let p = store.item_retention(alice, item).await.unwrap();
+    assert_eq!((p.archive_tag, p.archive_period, p.archive_date), (None, None, None));
+
+    let body = format!(
+        r#"<m:CreateItem MessageDisposition="SaveOnly"><m:Items><t:Message><t:Subject>draft</t:Subject><t:ArchiveTag IsExplicit="true">{ONE_YEAR}</t:ArchiveTag></t:Message></m:Items></m:CreateItem>"#
+    );
+    let (doc, text) = call(&e, &body).await;
+    assert_eq!(codes(&doc), ["NoError"], "{text}");
+    let drafts = store.folder_by_role(alice, FolderRole::Drafts).await.unwrap().id;
+    let new = store.items(alice, drafts).await.unwrap()[0].id;
+    assert_eq!(store.item_retention(alice, new).await.unwrap().archive_period, Some(365));
+    let create = format!(
+        r#"<m:CreateFolder><m:ParentFolderId><t:DistinguishedFolderId Id="inbox"/></m:ParentFolderId><m:Folders><t:Folder><t:DisplayName>Tagged</t:DisplayName><t:ArchiveTag IsExplicit="true">{NEVER}</t:ArchiveTag></t:Folder></m:Folders></m:CreateFolder>"#
+    );
+    let (doc, text) = call(&e, &create).await;
+    assert_eq!(codes(&doc), ["NoError"], "{text}");
+    let folder = store.folders(alice).await.unwrap().into_iter().find(|f| f.display_name == "Tagged").unwrap().id;
+    let p = store.folder_retention(alice, folder).await.unwrap();
+    assert_eq!((p.archive_tag.unwrap().to_string(), p.archive_period), (NEVER.to_owned(), Some(0)));
+}
