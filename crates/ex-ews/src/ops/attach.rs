@@ -28,7 +28,7 @@ pub(super) async fn resolve_attachment(ctx: &Ctx, id: &str, need: u32) -> R<(Ctx
 }
 
 fn root_attrs(ctx: &Ctx, item: &Item) -> (String, String) {
-    (ids::item_id(&ctx.ids, item), ids::change_key(&ctx.ids.guid, Kind::Item, item.modseq))
+    (ids::item_id(&ctx.ids, item), ids::item_change_key(&ctx.ids.guid, item))
 }
 
 /// Lab: GetAttachment answers the id (without the root item attributes), name, content type, content id and location, and the

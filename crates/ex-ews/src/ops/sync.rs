@@ -64,7 +64,7 @@ pub async fn sync_folder_hierarchy(ctx: &Ctx, req: &Node) -> R<String> {
             if f.deleted || !f.listed_by_ews() {
                 if st.is_some() && f.id <= wm {
                     x.start("t:Delete", &[]);
-                    render::write_id(ctx, &mut x, "t:FolderId", Kind::Folder, f.id, None);
+                    x.empty("t:FolderId", &[("Id", &crate::ids::encode(&ctx.ids, Kind::Folder, f.id, &[])), ("ChangeKey", &crate::ids::bare_change_key(&ctx.ids, Kind::Folder))]);
                     x.end("t:Delete");
                 }
                 continue;
@@ -178,7 +178,8 @@ pub async fn sync_folder_items(ctx: &Ctx, req: &Node) -> R<String> {
                 }
                 Ev::Removed(id, gen_) => {
                     x.start("t:Delete", &[]);
-                    x.empty("t:ItemId", &[("Id", &crate::ids::encode_stamped(&ctx.ids, Kind::Item, *id, crate::ids::stamp_of(*gen_), &[]))]);
+                    let id = crate::ids::encode_stamped(&ctx.ids, Kind::Item, *id, crate::ids::stamp_of(*gen_), &[]);
+                    x.empty("t:ItemId", &[("Id", &id), ("ChangeKey", &crate::ids::bare_change_key(&ctx.ids, Kind::Item))]);
                     x.end("t:Delete");
                 }
             }

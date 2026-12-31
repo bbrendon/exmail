@@ -314,7 +314,7 @@ fn birthday_event_json(item: &Item, ids: &ex_ews::EwsIds) -> Value {
     }
     o.insert(
         "Id".into(),
-        json!({"Id": ids.item_of(item), "ChangeKey": ids.item_change_key(item.modseq)}),
+        json!({"Id": ids.item_of(item), "ChangeKey": ids.change_key_of(item)}),
     );
     Value::Object(o)
 }
@@ -484,7 +484,7 @@ async fn change_reminder(r: &Req, acct: &Account, ids: &ex_ews::EwsIds, id: &str
         map.insert("ReminderDismissed".into(), json!(true));
     }
     let saved = r.state.store.update_props(acct.id, item_id, &item.subject, &props).await.ok()?;
-    Some(json!({"Id": ids.item_of(&saved), "ChangeKey": ids.item_change_key(saved.modseq)}))
+    Some(json!({"Id": ids.item_of(&saved), "ChangeKey": ids.change_key_of(&saved)}))
 }
 
 /// Finds the Birthdays calendar of a mailbox (hidden or not).

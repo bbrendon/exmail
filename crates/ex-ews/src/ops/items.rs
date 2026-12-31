@@ -84,13 +84,53 @@ fn occurrence_of(it: &Item, sel: (Option<i64>, Option<usize>)) -> R<Item> {
     })
 }
 
+/// Whether a GetItem shape asks for a named property the mailbox has no id for: the read of a missing item then fails
+/// while the names are looked up, before any property is read, which gives another text.
+// Lab: always so
+// for the Default and AllProperties shapes, which name properties a mailbox never gets; for an extended property only
+// until the mailbox has the name.
+async fn asks_unmapped_property(ctx: &Ctx, n: &Node, shape: &Shape) -> bool {
+    if shape.base != render::Base::IdOnly {
+        return true;
+    }
+    let id = ["Id", "RecurringMasterId", "OccurrenceId"].iter().find_map(|a| n.attr(a)).unwrap_or_default();
+    let Ok(d) = ids::decode_item(id) else { return false };
+    let Ok(ctx) = access::mailbox_by_guid(ctx, &d.guid).await else { return false };
+    for p in &shape.ext {
+        if let Ok(uri) = &p.uri
+            && crate::extprops::property_id(&ctx, uri, false).await.is_none()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether a DeleteItem request is handled as a batch, in which an item that is gone counts as deleted: two or more
+/// items of one mailbox, each with a ChangeKey that names a type other than calendar item or task.
+fn is_batch_delete(ctx: &Ctx, nodes: &[&Node]) -> bool {
+    if ctx.ver <= crate::Ver::EXCHANGE2007 || nodes.len() < 2 {
+        return false;
+    }
+    let mut mailbox = None;
+    nodes.iter().all(|n| {
+        let Ok(d) = ids::decode_item(n.attr("Id").unwrap_or_default()) else { return false };
+        n.name == "ItemId" && d.occurrence.is_none() && *mailbox.get_or_insert(d.guid) == d.guid && n.attr("ChangeKey").is_some_and(ids::can_be_bulk_deleted)
+    })
+}
+
 pub async fn get_item(ctx: &Ctx, req: &Node) -> R<String> {
     let shape = Shape::parse(req.m("ItemShape"), false)?;
     let mut o = Out::new();
     open(&mut o, "GetItem");
     for n in item_id_nodes(req)? {
         let r: R<String> = async {
-            let (ctx, mut it, _) = resolve_any(ctx, n, need::READ).await?;
+            let (ctx, mut it, _) = match resolve_any(ctx, n, need::READ).await {
+                Err(e) if e.code == "ErrorItemNotFound" && asks_unmapped_property(ctx, n, &shape).await => {
+                    return Err(EwsError::msg(e.code, "The specified object was not found in the store., Cannot get ID from name."));
+                }
+                r => r?,
+            };
             if let Some(sel) = occurrence_selector(n)? {
                 it = occurrence_of(&it, sel)?;
             }
@@ -1045,7 +1085,9 @@ pub async fn delete_item(ctx: &Ctx, req: &Node) -> R<String> {
     }
     let mut o = Out::new();
     open(&mut o, "DeleteItem");
-    for n in item_id_nodes(req)? {
+    let nodes = item_id_nodes(req)?;
+    let batch = is_batch_delete(ctx, &nodes);
+    for n in nodes {
         let r: R<String> = async {
             let (ctx, it, folder) = resolve_any(ctx, n, need::DELETE).await?;
             let cancel = if render::kind_of(&it.item_class) == ItemKind::Calendar { Some(super::meeting::require_cancellations(req)?) } else { None };
@@ -1109,6 +1151,10 @@ pub async fn delete_item(ctx: &Ctx, req: &Node) -> R<String> {
             Ok(String::new())
         }
         .await;
+        let r = match r {
+            Err(e) if batch && e.code == "ErrorItemNotFound" => Ok(String::new()),
+            r => r,
+        };
         message(&mut o, "DeleteItemResponseMessage", r);
     }
     close(&mut o, "DeleteItem");

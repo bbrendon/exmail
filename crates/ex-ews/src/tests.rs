@@ -73,6 +73,12 @@ pub(crate) async fn call_as(e: &Env, user: &str, body: &str) -> (StatusCode, Str
     (st, text, doc)
 }
 
+/// A call as alice with the given `RequestServerVersion`.
+pub(crate) async fn call_ver(e: &Env, version: &str, body: &str) -> (Node, String) {
+    let (_, _, text) = send(e, "POST", "/EWS/Exchange.asmx", Some(basic("alice@example.test", PW)), envelope(Some(version), body)).await;
+    (xml::parse(text.as_bytes()).unwrap_or_else(|er| panic!("bad response xml: {er}\n{text}")), text)
+}
+
 pub(crate) async fn call(e: &Env, body: &str) -> (Node, String) {
     let (st, text, doc) = call_as(e, "alice@example.test", body).await;
     assert_eq!(st, StatusCode::OK, "{text}");

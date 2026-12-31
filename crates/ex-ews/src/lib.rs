@@ -885,6 +885,10 @@ impl EwsIds {
     pub fn item_change_key(&self, modseq: i64) -> String {
         ids::change_key(&self.0.guid, ids::Kind::Item, modseq)
     }
+    /// The `ChangeKey` EWS answers for this item (its type comes from the item class).
+    pub fn change_key_of(&self, item: &ex_store::Item) -> String {
+        ids::item_change_key(&self.0.guid, item)
+    }
     /// The id of a persona (`PersonaIdConverter.PersonIdToEwsId`): `00 | 04 | i16 length | mailbox GUID text | i16 16 | PersonId`,
     /// the layout of the conversation id (recorded on the lab server).
     pub fn persona(&self, person: &[u8; 16]) -> String {
@@ -952,6 +956,8 @@ mod tests_smime;
 mod tests_list_rules;
 #[cfg(test)]
 mod tests_deferred;
+#[cfg(test)]
+mod tests_gone_items;
 #[cfg(test)]
 mod tests_sync_order;
 #[cfg(test)]

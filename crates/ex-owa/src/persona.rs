@@ -477,7 +477,7 @@ impl Mailbox<'_> {
     /// One source of a persona: `PersonaSchema.Attributions` (`Attribution`) - the item and its folder, and the client that
     /// attributed it ("Outlook", Exchange's attribution for a store item).
     fn attribution(&self, item: &Item, folder: &Folder, index: usize) -> Value {
-        json!({"Id": index.to_string(), "SourceId": {"ChangeKey": self.ids.item_change_key(item.modseq), "Id": self.ids.item_of(item)},
+        json!({"Id": index.to_string(), "SourceId": {"ChangeKey": self.ids.change_key_of(item), "Id": self.ids.item_of(item)},
             "DisplayName": "Outlook", "IsWritable": true, "IsQuickContact": false, "IsHidden": false,
             "FolderId": self.folder_id(folder), "FolderName": folder.display_name, "IsGuest": false})
     }
@@ -489,7 +489,7 @@ impl Mailbox<'_> {
             None => (name, address, "SMTP"),
         };
         json!({"Name": name, "EmailAddress": shown, "RoutingType": routing, "MailboxType": "Contact",
-            "ItemId": {"ChangeKey": self.ids.item_change_key(item.modseq), "Id": self.ids.item_of(item)},
+            "ItemId": {"ChangeKey": self.ids.change_key_of(item), "Id": self.ids.item_of(item)},
             "EmailAddressIndex": index, "RelevanceScore": score, "OriginalDisplayName": address})
     }
 
@@ -497,7 +497,7 @@ impl Mailbox<'_> {
     fn dl_persona(&self, item: &Item, modified: DateTime<Utc>, folder: &Folder) -> Value {
         let name = item.subject.as_str();
         let email = json!({"Name": name, "RoutingType": "MAPIPDL", "MailboxType": "PrivateDL",
-            "ItemId": {"ChangeKey": self.ids.item_change_key(item.modseq), "Id": self.ids.item_of(item)}, "EmailAddressIndex": "None", "RelevanceScore": 0});
+            "ItemId": {"ChangeKey": self.ids.change_key_of(item), "Id": self.ids.item_of(item)}, "EmailAddressIndex": "None", "RelevanceScore": 0});
         let mut o = Map::new();
         o.insert("PersonaId".into(), json!({"Id": self.ids.persona(&self.ids.person_of_item(item.id))}));
         o.insert("PersonaTypeString".into(), json!("DistributionList"));
@@ -524,7 +524,7 @@ impl Mailbox<'_> {
         mapi_nulls(&mut o);
         o.insert(
             "AttributionsArray".into(),
-            json!([{"Id": "0", "SourceId": {"ChangeKey": self.ids.item_change_key(item.modseq), "Id": self.ids.item_of(item)}, "DisplayName": "Outlook", "IsWritable": true,
+            json!([{"Id": "0", "SourceId": {"ChangeKey": self.ids.change_key_of(item), "Id": self.ids.item_of(item)}, "DisplayName": "Outlook", "IsWritable": true,
                 "IsQuickContact": false, "IsHidden": false, "FolderId": self.folder_id(folder), "FolderName": folder.display_name, "IsGuest": false}]),
         );
         Value::Object(o)
@@ -616,7 +616,7 @@ impl Mailbox<'_> {
         }
         put(
             "AttributionsArray",
-            json!([{"Id": "0", "SourceId": {"ChangeKey": self.ids.item_change_key(item.modseq), "Id": self.ids.item_of(item)}, "DisplayName": "Outlook", "IsWritable": true,
+            json!([{"Id": "0", "SourceId": {"ChangeKey": self.ids.change_key_of(item), "Id": self.ids.item_of(item)}, "DisplayName": "Outlook", "IsWritable": true,
                 "IsQuickContact": false, "IsHidden": false, "FolderId": self.folder_id(folder), "FolderName": folder.display_name, "IsGuest": false}]),
         );
         let mut arr = |k: &str, v: &str| {

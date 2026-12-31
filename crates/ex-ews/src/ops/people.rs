@@ -207,7 +207,7 @@ fn write_persona(ctx: &Ctx, o: &mut Out, p: &Persona, shape: &str) {
         for (i, s) in p.sources.iter().enumerate() {
             o.start("t:Attribution", &[]);
             o.el("t:Id", &i.to_string());
-            o.empty("t:SourceId", &[("Id", &ids::item_id(&ctx.ids, &s.item)), ("ChangeKey", &ids::change_key(&ctx.ids.guid, ids::Kind::Item, s.item.modseq))]);
+            o.empty("t:SourceId", &[("Id", &ids::item_id(&ctx.ids, &s.item)), ("ChangeKey", &ids::item_change_key(&ctx.ids.guid, &s.item))]);
             o.el("t:DisplayName", "Outlook");
             o.bool_el("t:IsWritable", true);
             o.bool_el("t:IsQuickContact", false);

@@ -484,7 +484,7 @@ pub fn write_item_id(ctx: &Ctx, o: &mut Out, name: &str, i: &Item) {
         Some(t) => write_occurrence_id(ctx, o, name, i, t),
         None => {
             let idstr = ids::item_id(&ctx.ids, i);
-            o.empty(name, &[("Id", &idstr), ("ChangeKey", &ids::change_key(&ctx.ids.guid, Kind::Item, i.modseq))]);
+            o.empty(name, &[("Id", &idstr), ("ChangeKey", &ids::item_change_key(&ctx.ids.guid, i))]);
         }
     }
 }
@@ -492,7 +492,7 @@ pub fn write_item_id(ctx: &Ctx, o: &mut Out, name: &str, i: &Item) {
 /// Id of one occurrence of the series item `i` (it carries the occurrence's original start).
 fn write_occurrence_id(ctx: &Ctx, o: &mut Out, name: &str, i: &Item, original: i64) {
     let id = ids::encode_occurrence(&ctx.ids, i.id, ids::stamp_of(i.created_modseq), original);
-    o.empty(name, &[("Id", &id), ("ChangeKey", &ids::change_key(&ctx.ids.guid, Kind::Item, i.modseq))]);
+    o.empty(name, &[("Id", &id), ("ChangeKey", &ids::item_change_key(&ctx.ids.guid, i))]);
 }
 
 /// `FirstOccurrence`, `LastOccurrence`, `ModifiedOccurrences` and `DeletedOccurrences` of a recurring

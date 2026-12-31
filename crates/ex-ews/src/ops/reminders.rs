@@ -285,5 +285,5 @@ async fn change_reminder(ctx: &Ctx, id: &str, snooze: bool, new_time: Option<&st
         map.insert("ReminderDismissed".into(), json!(true));
     }
     let saved = ctx.store().update_props(ctx.aid(), item_id, &item.subject, &props).await.ok()?;
-    Some((ids::item_id(&ctx.ids, &saved), ids::change_key(&ctx.ids.guid, ids::Kind::Item, saved.modseq)))
+    Some((ids::item_id(&ctx.ids, &saved), ids::item_change_key(&ctx.ids.guid, &saved)))
 }

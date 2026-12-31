@@ -276,6 +276,9 @@ fn write_events(o: &mut Out, ids: &IdCtx, sub_id: &str, prev: &Mark, evs: &[Even
     }
     let mut ts = prev.ts_ms;
     let mut fid = prev.fid;
+    // Lab: every id of an event carries a ChangeKey with just the type.
+    let folder_key = ids::bare_change_key(ids, ids::Kind::Folder);
+    let item_key = ids::bare_change_key(ids, ids::Kind::Item);
     for e in evs {
         ts = ts.max(e.received_ms);
         if e.folder_event {
@@ -287,12 +290,12 @@ fn write_events(o: &mut Out, ids: &IdCtx, sub_id: &str, prev: &Mark, evs: &[Even
         o.el("t:Watermark", &wm.encode());
         o.el("t:TimeStamp", &Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string());
         if e.folder_event {
-            o.empty("t:FolderId", &[("Id", &ids::encode_folder(ids, e.id))]);
+            o.empty("t:FolderId", &[("Id", &ids::encode_folder(ids, e.id)), ("ChangeKey", &folder_key)]);
         } else {
-            o.empty("t:ItemId", &[("Id", &ids::encode_stamped(ids, ids::Kind::Item, e.id, e.stamp, &[]))]);
+            o.empty("t:ItemId", &[("Id", &ids::encode_stamped(ids, ids::Kind::Item, e.id, e.stamp, &[])), ("ChangeKey", &item_key)]);
         }
         if let Some(p) = e.parent {
-            o.empty("t:ParentFolderId", &[("Id", &ids::encode_folder(ids, p))]);
+            o.empty("t:ParentFolderId", &[("Id", &ids::encode_folder(ids, p)), ("ChangeKey", &folder_key)]);
         }
         o.end(&name);
     }

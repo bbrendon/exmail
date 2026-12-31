@@ -377,14 +377,78 @@ pub fn item_of_person(guid: &Uuid, person: &[u8; 16]) -> Option<i64> {
 
 // ------------------------------------------------------------------ change keys
 
-/// StoreObjectType values used in change keys (only Folder=1 and Message=9 are confirmed).
+const TYPE_UNKNOWN: i32 = 0;
 const TYPE_FOLDER: i32 = 1;
 const TYPE_MESSAGE: i32 = 9;
+const TYPE_CALENDAR_ITEM: i32 = 15;
+const TYPE_CALENDAR_ITEM_OCCURRENCE: i32 = 16;
+const TYPE_TASK: i32 = 19;
+
+/// The `StoreObjectType` of an item class. A class Exchange has no type for (`Unknown`) is written as a message.
+// Lab: `IPM.Note.Reminder` answers Message, not ReminderMessage.
+fn object_type(class: &str) -> i32 {
+    let class = class.to_ascii_uppercase();
+    match class.as_str() {
+        "IPM.NOTE.RULES.OOFTEMPLATE.MICROSOFT" => return 31,
+        "IPM.NOTE.RULES.EXTERNALOOFTEMPLATE.MICROSOFT" => return 32,
+        "IPM.SHARING" => return 28,
+        _ => {}
+    }
+    const TYPES: &[(&str, i32)] = &[
+        ("IPM.NOTE", TYPE_MESSAGE),
+        ("IPM.POST", 22),
+        ("REPORT", 23),
+        ("IPM.APPOINTMENT", TYPE_CALENDAR_ITEM),
+        ("IPM.SCHEDULE.MEETING.REQUEST", 11),
+        ("IPM.SCHEDULE.MEETING.RESP", 12),
+        ("IPM.SCHEDULE.MEETING.CANCELED", 13),
+        ("IPM.SCHEDULE.MEETING.NOTIFICATION.FORWARD", 24),
+        ("IPM.SCHEDULE.INQUIRY", 30),
+        ("IPM.CONTACT.PLACE", 33),
+        ("IPM.CONTACT", 17),
+        ("IPM.DISTLIST", 18),
+        ("IPM.TASK", TYPE_TASK),
+        ("IPM.TASKREQUEST", 20),
+    ];
+    // The class itself or one derived from it (`base.`).
+    TYPES.iter().find(|(base, _)| class.strip_prefix(base).is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))).map_or(TYPE_MESSAGE, |(_, t)| *t)
+}
 
 /// ChangeKey for an object last modified at `modseq`: type, length, then 16-byte GUID + 6-byte counter (an XID).
+/// For an item whose class is at hand use [`item_change_key`].
 pub fn change_key(guid: &Uuid, kind: Kind, modseq: i64) -> String {
+    typed_change_key(guid, if kind == Kind::Folder { TYPE_FOLDER } else { TYPE_MESSAGE }, modseq)
+}
+
+/// ChangeKey of an item: its type comes from the item class (an occurrence counts as a calendar item).
+pub fn item_change_key(guid: &Uuid, item: &ex_store::Item) -> String {
+    typed_change_key(guid, object_type(&item.item_class), item.modseq)
+}
+
+/// ChangeKey of an object known by its id only (a deletion in a sync answer, a notification event): just the type. An
+/// item's type is not known then, which Exchange2007_SP1 and later write as a message.
+// ConcatenatedIdAndChangeKeyFactory.GetConcatenatedId -> ItemUtils.BuildEWSChangeKeyString(null, type). Lab: `CQAAAA==`
+// (`AAAAAA==` for Exchange2007), folders `AQAAAA==`.
+pub fn bare_change_key(ctx: &IdCtx, kind: Kind) -> String {
+    let t = match kind {
+        Kind::Folder => TYPE_FOLDER,
+        // The id form of Exchange2007 (before SP1).
+        _ if ctx.smtp_based => TYPE_UNKNOWN,
+        _ => TYPE_MESSAGE,
+    };
+    B64.encode(t.to_le_bytes())
+}
+
+/// Whether the type in the ChangeKey of an item lets a DeleteItem request handle it in a batch: not an unknown type, a
+/// calendar item, an occurrence or a task.
+pub fn can_be_bulk_deleted(change_key: &str) -> bool {
+    let Some(t) = B64.decode(change_key.trim()).ok().and_then(|b| b.first_chunk::<4>().map(|t| i32::from_le_bytes(*t))) else { return false };
+    !matches!(t, TYPE_UNKNOWN | TYPE_CALENDAR_ITEM | TYPE_CALENDAR_ITEM_OCCURRENCE | TYPE_TASK)
+}
+
+fn typed_change_key(guid: &Uuid, object_type: i32, modseq: i64) -> String {
     let mut b = Vec::with_capacity(30);
-    b.extend_from_slice(&(if kind == Kind::Folder { TYPE_FOLDER } else { TYPE_MESSAGE }).to_le_bytes());
+    b.extend_from_slice(&object_type.to_le_bytes());
     b.extend_from_slice(&22i32.to_le_bytes());
     b.extend_from_slice(guid.as_bytes());
     b.extend_from_slice(&(modseq as u64).to_be_bytes()[2..]);
@@ -511,6 +575,23 @@ mod tests {
         let a = change_key(&g, Kind::Item, 5);
         assert_ne!(a, change_key(&g, Kind::Item, 6));
         assert_eq!(parse_change_key(&a, &g).unwrap(), 5);
+    }
+
+    #[test]
+    fn change_key_types() {
+        // Lab: the type in the ChangeKey of items of these classes.
+        for (class, t) in [
+            ("IPM.Note", 9), ("IPM.Note.SMIME", 9), ("IPM.StickyNote", 9), ("IPM.ZZ", 9), ("", 9), ("REPORT.IPM.Note.NDR", 23),
+            ("IPM.Schedule.Meeting.Request", 11), ("IPM.Schedule.Meeting.Resp.Pos", 12), ("IPM.Schedule.Meeting.Canceled", 13),
+            ("IPM.TaskRequest.Accept", 20), ("IPM.Sharing", 28), ("IPM.Note.Rules.OofTemplate.Microsoft", 31), ("ipm.contact", 17),
+            ("IPM.DistList", 18), ("IPM.Task", 19), ("IPM.Appointment", 15), ("IPM.Post.RSS", 22),
+        ] {
+            assert_eq!(object_type(class), t, "{class}");
+        }
+        assert!(can_be_bulk_deleted("CQAAAA=="));
+        for bad in ["", "AAAAAA==", "DwAAAA==", "EAAAAA==", "EwAAAA==", "CQ==", "?"] {
+            assert!(!can_be_bulk_deleted(bad), "{bad}");
+        }
     }
 
     #[test]

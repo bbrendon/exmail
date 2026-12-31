@@ -642,7 +642,7 @@ fn write_ids(ctx: &Ctx, identity: &MailboxIdentity, req: &Request, item: &Item, 
         return;
     }
     let id = ids::item_id(&ctx.ids, item);
-    let key = ids::change_key(&ctx.ids.guid, ids::Kind::Item, item.modseq);
+    let key = ids::item_change_key(&ctx.ids.guid, item);
     if req.return_additional_ids {
         o.start("ItemId", &[("xsi:type", "SearchResultItemIdType"), ("Id", &id), ("ChangeKey", &key)]);
         o.el("EntryId", &B64.encode(entry));
