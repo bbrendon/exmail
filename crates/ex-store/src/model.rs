@@ -300,6 +300,7 @@ pub struct Tombstone {
     pub created_modseq: i64,
 }
 
+
 /// Item counts of a folder.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct FolderCounts {

@@ -930,7 +930,7 @@ impl Store {
         folder_id: i64,
         class: &str,
     ) -> Result<Folder> {
-        self.folder(account_id, folder_id).await?;
+        let hidden = self.folder(account_id, folder_id).await?.hidden;
         let mut tx = self.begin_write().await?;
         let modseq = next_modseq(&mut tx, account_id).await?;
         sqlx::query("UPDATE folder SET folder_class = ?, modseq = ? WHERE id = ?")
@@ -939,6 +939,7 @@ impl Store {
             .bind(folder_id)
             .execute(&mut *tx)
             .await?;
+        crate::events::folder_changed(&mut tx, folder_id, hidden).await?;
         tx.commit().await?;
         self.emit(account_id, None, modseq);
         self.folder(account_id, folder_id).await
@@ -1150,7 +1151,7 @@ impl Store {
         set: &[PropBlob],
         delete: &[u16],
     ) -> Result<()> {
-        self.folder(account_id, folder_id).await?;
+        let was_hidden = self.folder(account_id, folder_id).await?.hidden;
         let mut tx = self.begin_write().await?;
         let modseq = next_modseq(&mut tx, account_id).await?;
         set_overlay_tx(&mut tx, Table::Folder, folder_id, set, delete).await?;
@@ -1178,6 +1179,7 @@ impl Store {
             .bind(folder_id)
             .execute(&mut *tx)
             .await?;
+        crate::events::folder_changed(&mut tx, folder_id, was_hidden).await?;
         tx.commit().await?;
         self.emit(account_id, None, modseq);
         Ok(())
@@ -1425,6 +1427,7 @@ impl Store {
         if let Some(t) = &index {
             Self::index_put(&mut tx, id, t).await?;
         }
+        crate::events::item_event(&mut tx, crate::events::CREATED, id, None).await?;
         tx.commit().await?;
         if !new.associated {
             self.emit(account_id, Some(folder_id), modseq);
@@ -1636,6 +1639,7 @@ impl Store {
                 .execute(&mut *tx)
                 .await?;
         }
+        crate::events::item_event(&mut tx, crate::events::MODIFIED, item_id, None).await?;
         tx.commit().await?;
         if !item.flags.contains(Flags::ASSOCIATED) {
             self.emit(account_id, Some(item.folder_id), modseq);

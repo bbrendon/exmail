@@ -23,6 +23,7 @@ mod directory;
 mod disconnected;
 pub use disconnected::{Disconnect, DisconnectedMailbox};
 mod error;
+pub mod events;
 #[doc(hidden)]
 pub mod fixture;
 mod ics;

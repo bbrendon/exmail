@@ -192,6 +192,7 @@ impl crate::Store {
             .bind(item_id)
             .execute(&mut *tx)
             .await?;
+        crate::events::item_event(&mut tx, crate::events::CREATED, id, None).await?;
         tx.commit().await?;
         self.notify(to_account, Some(dest_folder), modseq);
         Ok(id)

@@ -102,10 +102,19 @@ pub async fn mark_originated(ctx: &Ctx, item_id: i64, requested: bool) {
 /// gone out, so a failure is logged and not reported to the client.
 pub async fn keep_unsaved(ctx: &Ctx, sent: &[u8]) -> Option<ex_store::Item> {
     let own = ctx.own();
-    own.store().keep_sent_without_copy(own.aid(), sent).await.unwrap_or_else(|e| {
-        tracing::warn!(error = %e, "a sent message of a held mailbox was not kept");
-        None
-    })
+    match own.store().keep_sent_without_copy(own.aid(), sent).await {
+        Ok(Some(kept)) => Some(kept),
+        Ok(None) => {
+            if let Err(e) = own.store().log_unsaved_send(own.aid()).await {
+                tracing::warn!(error = %e, "the events of a sent message were not written");
+            }
+            None
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "a sent message of a held mailbox was not kept");
+            None
+        }
+    }
 }
 
 /// Whether the message asks for a delivery receipt: Exchange's MIME conversion (`InboundMimeHeadersParser

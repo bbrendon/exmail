@@ -414,6 +414,7 @@ impl EmsmdbSession {
         let mut clean = true;
         let mut stack: Vec<(i64, i64, String)> = vec![(target, dest, name)];
         let mut made = 0usize;
+        let mut copies = Vec::new();
         while let Some((from, to_parent, nm)) = stack.pop() {
             made += 1;
             if made > 1000 {
@@ -425,21 +426,27 @@ impl EmsmdbSession {
                 clean = false;
                 continue;
             }
-            let Ok(nf) = env.store().create_client_folder(env.account(), to_parent, &nm, &class, env.access.user).await else {
+            let source_parent = env.folders.get(from).and_then(|f| f.parent_id).unwrap_or_default();
+            let create = env.store().create_client_folder(env.account(), to_parent, &nm, &class, env.access.user);
+            let Ok(nf) = ex_store::events::one_save(ex_store::events::copying(from, source_parent, create)).await else {
                 clean = false;
                 continue;
             };
-            if let Ok(items) = env.store().items(env.account(), from).await {
-                for it in items {
-                    if env.store().copy_item(env.account(), it.id, nf.id).await.is_err() {
-                        clean = false;
-                    }
-                }
-            }
+            copies.push((from, nf.id));
             if recursive {
                 for c in env.folders.children(from) {
                     if c.special.is_none() {
                         stack.push((c.id, nf.id, c.display_name.clone()));
+                    }
+                }
+            }
+        }
+        // The folders first, then the items of the deepest ones (lab: the order of the copied events).
+        for (from, to) in copies.into_iter().rev() {
+            if let Ok(items) = env.store().items(env.account(), from).await {
+                for it in items {
+                    if env.store().copy_item(env.account(), it.id, to).await.is_err() {
+                        clean = false;
                     }
                 }
             }

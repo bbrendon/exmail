@@ -292,7 +292,8 @@ pub async fn upload_items(ctx: &Ctx, req: &Node) -> R<String> {
     let mut o = Out::new();
     open(&mut o, "UploadItems");
     for n in nodes {
-        let r = upload_one(ctx, n).await;
+        // One save: an uploaded item is created, not also modified (lab).
+        let r = ex_store::events::one_save(upload_one(ctx, n)).await;
         message(&mut o, "UploadItemsResponseMessage", r);
     }
     close(&mut o, "UploadItems");

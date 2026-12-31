@@ -495,7 +495,7 @@ fn stamp_system(state: &AppState, inb: &Inbound, sender: &str, raw: &[u8], local
 pub async fn deliver_item(state: &AppState, account_id: i64, role: FolderRole, raw: &[u8]) -> ex_store::Result<ex_store::Item> {
     let folder = state.store.folder_by_role(account_id, role).await?;
     // A read receipt asked for in the message waits for the message to be read (see `receipts`).
-    state.store.append_message(account_id, folder.id, raw, crate::receipts::delivery_flags(raw), &[], None).await
+    state.store.append_delivered(account_id, folder.id, raw, crate::receipts::delivery_flags(raw)).await
 }
 
 /// Puts a message the Junk E-mail rule caught in Junk Email, or in the Inbox if the mailbox has no such folder; returns the
@@ -532,7 +532,7 @@ async fn deliver_planned(state: &AppState, account_id: i64, plan: &crate::inbox_
             if plan.flags.contains(Flags::SEEN) {
                 cf = cf.with(Flags::SEEN);
             }
-            let copied = state.store.append_message(account_id, copy, &plan.raw, cf, &plan.keywords, None).await?;
+            let copied = state.store.append_rule_copy(account_id, &item, copy, &plan.raw, cf, &plan.keywords).await?;
             crate::inbox_rules::save_history(state, account_id, copied.id, &plan.history).await;
         }
     }
@@ -927,7 +927,8 @@ pub async fn deliver(
             // The conversation's action item (ignore,
             // always move, always categorize) overrides where the message is stored (`ShouldSkipMoveRule`).
             apply_conversation_action(state, id, &mut plan).await;
-            let item = match deliver_planned(state, id, &plan).await {
+            // One save: the message is created and new, not also modified (lab).
+            let item = match ex_store::events::one_save(deliver_planned(state, id, &plan)).await {
                 // The mailbox has this message already: the copy is dropped, for the sender a success. No rule action, meeting
                 // processing or automatic reply runs again.
                 Err(ex_store::Error::DuplicateDelivery) => {

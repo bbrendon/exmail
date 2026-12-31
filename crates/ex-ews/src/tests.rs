@@ -43,7 +43,7 @@ pub(crate) fn envelope(version: Option<&str>, body: &str) -> String {
     format!(r#"<?xml version="1.0" encoding="utf-8"?><s:Envelope {NS}><s:Header>{header}</s:Header><s:Body>{body}</s:Body></s:Envelope>"#)
 }
 
-fn basic(user: &str, pw: &str) -> String {
+pub(crate) fn basic(user: &str, pw: &str) -> String {
     format!("Basic {}", B64.encode(format!("{user}:{pw}")))
 }
 
@@ -133,6 +133,13 @@ async fn put(e: &Env, role: FolderRole, subject: &str) -> ex_store::Item {
     let a = alice(e).await;
     let f = e.state.store.folder_by_role(a.id, role).await.unwrap();
     e.state.store.append_message(a.id, f.id, &raw_msg(subject, "carol@remote.test", "alice@example.test", &format!("body of {subject}")), Flags(0), &[], None).await.unwrap()
+}
+
+/// [`put`] as mail that arrives: only that raises a NewMailEvent.
+async fn deliver(e: &Env, subject: &str) -> ex_store::Item {
+    let a = alice(e).await;
+    let f = e.state.store.folder_by_role(a.id, FolderRole::Inbox).await.unwrap();
+    e.state.store.append_delivered(a.id, f.id, &raw_msg(subject, "carol@remote.test", "alice@example.test", &format!("body of {subject}")), Flags(0)).await.unwrap()
 }
 
 #[tokio::test]
@@ -973,7 +980,7 @@ async fn subscribe_and_get_events() {
     let (d, _) = call(&e, &get(&wm, &sub)).await;
     assert_eq!(all(&d, "StatusEvent").len(), 1);
     assert_eq!(first(&d, "MoreEvents").trimmed(), "false");
-    let item = put(&e, FolderRole::Inbox, "ping").await;
+    let item = deliver(&e, "ping").await;
     let (d, _) = call(&e, &get(&wm, &sub)).await;
     let n = first(&d, "NewMailEvent");
     let ids = crate::ids::IdCtx { guid: ex_core::ids::mailbox_guid(&a.primary_address), address: a.primary_address.clone(), smtp_based: false };
@@ -988,7 +995,8 @@ async fn subscribe_and_get_events() {
     e.state.store.set_flags(a.id, item.id, Flags::SEEN, None).await.unwrap();
     let (d, _) = call(&e, &get(&wm2, &sub)).await;
     assert_eq!(all(&d, "ModifiedEvent").len(), 1);
-    e.state.store.delete_item(a.id, item.id).await.unwrap();
+    // A hard delete; one into Recoverable Items is a move (tests_move_events).
+    e.state.store.purge_item(a.id, item.id).await.unwrap();
     let (d, _) = call(&e, &get(&wm2, &sub)).await;
     assert_eq!(all(&d, "DeletedEvent").len(), 1);
     // Bad inputs.
@@ -1033,7 +1041,7 @@ async fn streaming_events_deliver_new_mail() {
     let first_chunk = next().await;
     assert!(first_chunk.contains("<m:ConnectionStatus>OK</m:ConnectionStatus>"), "{first_chunk}");
     assert!(first_chunk.contains("MajorBuildNumber=\"2562\""));
-    put(&e, FolderRole::Inbox, "streamed").await;
+    deliver(&e, "streamed").await;
     let mut got = String::new();
     for _ in 0..10 {
         let c = next().await;
@@ -1205,11 +1213,11 @@ async fn update_item_content_keeps_item_id_and_uid() {
 }
 
 #[tokio::test]
-async fn moved_in_items_are_created_and_changed_items_modified() {
+async fn moved_in_items_are_new_to_a_sync_and_moved_to_a_subscription() {
     let e = env().await;
     let a = alice(&e).await;
     let item = put(&e, FolderRole::Drafts, "travels").await;
-    let (s, _) = call(&e, r#"<m:Subscribe><m:PullSubscriptionRequest><t:FolderIds><t:DistinguishedFolderId Id="inbox"/></t:FolderIds><t:EventTypes><t:EventType>CreatedEvent</t:EventType><t:EventType>ModifiedEvent</t:EventType></t:EventTypes><t:Timeout>5</t:Timeout></m:PullSubscriptionRequest></m:Subscribe>"#).await;
+    let (s, _) = call(&e, r#"<m:Subscribe><m:PullSubscriptionRequest><t:FolderIds><t:DistinguishedFolderId Id="inbox"/></t:FolderIds><t:EventTypes><t:EventType>CreatedEvent</t:EventType><t:EventType>MovedEvent</t:EventType><t:EventType>ModifiedEvent</t:EventType></t:EventTypes><t:Timeout>5</t:Timeout></m:PullSubscriptionRequest></m:Subscribe>"#).await;
     let sub = first(&s, "SubscriptionId").trimmed().to_owned();
     let wm = first(&s, "Watermark").trimmed().to_owned();
     let get = |wm: &str| format!(r#"<m:GetEvents><m:SubscriptionId>{sub}</m:SubscriptionId><m:Watermark>{wm}</m:Watermark></m:GetEvents>"#);
@@ -1220,13 +1228,13 @@ async fn moved_in_items_are_created_and_changed_items_modified() {
     };
     let (d, _) = call(&e, &sync("")).await;
     let state = first(&d, "SyncState").trimmed().to_owned();
-    // Moving an existing item into the inbox is a creation there, even though the item is old.
+    // An existing item moved into the inbox: a moved event, and a Create for SyncFolderItems (lab).
     let inbox = e.state.store.folder_by_role(a.id, FolderRole::Inbox).await.unwrap();
     e.state.store.move_item(a.id, item.id, inbox.id).await.unwrap();
     let (d, _) = call(&e, &get(&wm)).await;
-    assert_eq!(all(&d, "CreatedEvent").len(), 1, "{d:?}");
-    assert!(all(&d, "ModifiedEvent").is_empty());
-    let wm2 = first(&d, "CreatedEvent").t_text("Watermark").unwrap().to_owned();
+    assert_eq!(all(&d, "MovedEvent").len(), 1, "{d:?}");
+    assert!(all(&d, "ModifiedEvent").is_empty() && all(&d, "CreatedEvent").is_empty());
+    let wm2 = first(&d, "MovedEvent").t_text("Watermark").unwrap().to_owned();
     let (d, _) = call(&e, &sync(&state)).await;
     assert_eq!((all(&d, "Create").len(), all(&d, "Update").len()), (1, 0));
     let state = first(&d, "SyncState").trimmed().to_owned();
@@ -1844,7 +1852,7 @@ async fn one_item_has_one_id_string_in_every_response() {
     let sub = first(&s, "SubscriptionId").trimmed().to_owned();
     let wm = first(&s, "Watermark").trimmed().to_owned();
     let _other = put(&e, FolderRole::Inbox, "other").await;
-    let item = put(&e, FolderRole::Inbox, "one id").await;
+    let item = deliver(&e, "one id").await;
     let (d, _) = call(&e, r#"<m:FindItem Traversal="Shallow"><m:ItemShape><t:BaseShape>IdOnly</t:BaseShape></m:ItemShape><m:ParentFolderIds><t:DistinguishedFolderId Id="inbox"/></m:ParentFolderIds></m:FindItem>"#).await;
     let ids = crate::ids::IdCtx { guid: ex_core::ids::mailbox_guid(&a.primary_address), address: a.primary_address.clone(), smtp_based: false };
     let want = crate::ids::item_id(&ids, &item);

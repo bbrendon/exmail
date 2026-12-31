@@ -235,7 +235,7 @@ pub(crate) async fn notify(state: &AppState, account: &Account, dev: &Dev, previ
     let raw = mime(owner, owner, &subject, &html);
     let stored = async {
         let inbox = state.store.folder_by_role(account.id, FolderRole::Inbox).await?;
-        state.store.append_message(account.id, inbox.id, raw.as_bytes(), ex_store::Flags::default(), &[], None).await
+        state.store.append_delivered(account.id, inbox.id, raw.as_bytes(), ex_store::Flags::default()).await
     }
     .await;
     match stored {

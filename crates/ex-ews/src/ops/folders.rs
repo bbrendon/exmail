@@ -1,5 +1,6 @@
 //! Folder operations.
 
+use std::collections::HashSet;
 use super::{close, message, open, require, typed_children};
 use crate::{
     Ctx, access,
@@ -281,7 +282,7 @@ pub async fn create_folder(ctx: &Ctx, req: &Node) -> R<String> {
     for f in folders {
         let r: R<String> = async {
             let (ctx, parent) = resolve_folder(ctx, parent_ref, need::SUBFOLDER).await?;
-            let created = create_in(&ctx, &parent, f).await?;
+            let created = ex_store::events::one_save(create_in(&ctx, &parent, f)).await?;
             Ok(folder_ref_xml(&ctx, &created))
         }
         .await;
@@ -330,7 +331,7 @@ pub async fn create_folder_path(ctx: &Ctx, req: &Node) -> R<String> {
             };
             let folder = match existing {
                 Some(e) => e,
-                None => create_in(&tctx, &parent, f).await?,
+                None => ex_store::events::one_save(create_in(&tctx, &parent, f)).await?,
             };
             Ok((tctx, folder))
         }
@@ -645,20 +646,26 @@ pub async fn copy_folder(ctx: &Ctx, req: &Node) -> R<String> {
             let mut pending = vec![(f.clone(), dest.id)];
             let mut created = 0usize;
             let mut root: Option<Folder> = None;
+            let mut copies = Vec::new();
             while let Some((src, parent)) = pending.pop() {
                 created += 1;
                 if created > COPY_MAX_FOLDERS {
                     return Err(EwsError::new("ErrorMoveCopyFailed"));
                 }
-                let copy = ctx.store().create_client_folder(ctx.aid(), parent, &src.display_name, &src.folder_class, ctx.caller.id).await.map_err(|e| match e {
+                let create = ctx.store().create_client_folder(ctx.aid(), parent, &src.display_name, &src.folder_class, ctx.caller.id);
+                let copy = ex_store::events::one_save(ex_store::events::copying(src.id, src.parent_id.unwrap_or_default(), create)).await.map_err(|e| match e {
                     ex_store::Error::Conflict(_) | ex_store::Error::Invalid(_) => EwsError::new("ErrorMoveCopyFailed"),
                     other => other.into(),
                 })?;
-                for it in ctx.store().items(ctx.aid(), src.id).await? {
-                    ctx.store().copy_item(ctx.aid(), it.id, copy.id).await?;
-                }
+                copies.push((src.id, copy.id));
                 pending.extend(all.iter().filter(|c| c.parent_id == Some(src.id)).map(|c| (c.clone(), copy.id)));
                 root.get_or_insert(copy);
+            }
+            // The folders first, then the items of the deepest ones (lab: the order of the copied events).
+            for (from, to) in copies.into_iter().rev() {
+                for it in ctx.store().items(ctx.aid(), from).await? {
+                    ctx.store().copy_item(ctx.aid(), it.id, to).await?;
+                }
             }
             let root = root.ok_or_else(|| EwsError::new("ErrorMoveCopyFailed"))?;
             Ok(folder_ref_xml(&ctx, &root))
@@ -679,8 +686,25 @@ pub async fn empty_folder(ctx: &Ctx, req: &Node) -> R<String> {
     for id in ids {
         let r: R<String> = async {
             let (ctx, f) = resolve_folder(ctx, id, if sub { need::DELETE | need::OWNER } else { need::DELETE }).await?;
+            if f.folder_class.starts_with("IPF.Appointment") {
+                return Err(EwsError::msg("ErrorCannotEmptyFolder", "Emptying the calendar folder or search folder isn't permitted."));
+            }
+            if sub && matches!(f.role(), Some(FolderRole::Root | FolderRole::MsgFolderRoot)) {
+                return Err(EwsError::msg("ErrorCannotEmptyFolder", "Deleting a subfolder while emptying the root message folder isn't permitted."));
+            }
             let deleted = ctx.store().folder_by_role(ctx.aid(), FolderRole::DeletedItems).await?;
-            // Recoverable Items\\Deletions, MoveToDeletedItems moves them to Deleted Items (lab, all three).
+            // Recoverable Items\\Deletions, MoveToDeletedItems moves them, then the subfolders, to Deleted Items.
+            let all = ctx.store().folders(ctx.aid()).await?;
+            let subfolders: Vec<&Folder> = if sub { all.iter().filter(|c| c.parent_id == Some(f.id)).collect() } else { Vec::new() };
+            // The default folders stay (`CoreFolder.CheckIfMoveAllowed`).
+            let (own, default): (Vec<&Folder>, Vec<&Folder>) = subfolders.into_iter().partition(|c| c.role().is_none());
+            // No folder goes before every item to be destroyed is gone; the subfolders' items first (lab: the order of
+            // the events).
+            if dt == "HardDelete" {
+                for c in &own {
+                    purge_tree(&ctx, c.id).await.map_err(empty_error)?;
+                }
+            }
             for it in ctx.store().items(ctx.aid(), f.id).await? {
                 match dt.as_str() {
                     "HardDelete" => ctx.store().purge_item(ctx.aid(), it.id).await.map_err(empty_error)?,
@@ -691,13 +715,28 @@ pub async fn empty_folder(ctx: &Ctx, req: &Node) -> R<String> {
                     _ => ctx.store().delete_item(ctx.aid(), it.id).await?,
                 }
             }
-            if sub {
-                let all = ctx.store().folders(ctx.aid()).await?;
-                for c in all.iter().filter(|c| c.parent_id == Some(f.id) && c.role().is_none()) {
-                    if dt == "HardDelete" {
-                        purge_tree(&ctx, c.id).await.map_err(empty_error)?;
-                    }
+            if dt != "MoveToDeletedItems" {
+                // Each subfolder with its contents in one transaction.
+                for c in &own {
                     ctx.store().delete_folder(ctx.aid(), c.id).await?;
+                }
+            } else if f.id != deleted.id {
+                // A folder whose name Deleted Items has already stays, the others move (lab). Emptying Deleted Items
+                // itself changes nothing (lab: a move to the folder's own parent succeeds and does nothing).
+                let mut names: HashSet<String> = all.iter().filter(|c| c.parent_id == Some(deleted.id)).map(|c| c.display_name.to_lowercase()).collect();
+                let mut stayed = !default.is_empty();
+                for c in &own {
+                    if c.id == deleted.id {
+                        continue;
+                    }
+                    if !names.insert(c.display_name.to_lowercase()) {
+                        stayed = true;
+                        continue;
+                    }
+                    ctx.store().update_folder(ctx.aid(), c.id, None, Some(deleted.id)).await?;
+                }
+                if stayed {
+                    return Err(EwsError::msg("ErrorCannotEmptyFolder", "The folder can't be emptied."));
                 }
             }
             Ok(String::new())
@@ -733,17 +772,29 @@ pub(crate) fn delete_error(e: ex_store::Error) -> EwsError {
     }
 }
 
-/// Destroys every item of a folder and of its subfolders (HardDelete keeps nothing in Recoverable Items).
+/// Destroys every item of a folder and of its subfolders (HardDelete keeps nothing in Recoverable Items). The folders
+/// are removed only afterwards, so one that cannot be destroyed leaves the whole tree in place.
 async fn purge_tree(ctx: &Ctx, folder: i64) -> Result<(), ex_store::Error> {
     let all = ctx.store().folders(ctx.aid()).await?;
-    let mut stack = vec![folder];
-    while let Some(f) = stack.pop() {
+    // The deepest folders first (lab: the order of the deleted events).
+    for f in subtree(&all, folder).into_iter().rev() {
         for it in ctx.store().items(ctx.aid(), f).await? {
             ctx.store().purge_item(ctx.aid(), it.id).await?;
         }
-        stack.extend(all.iter().filter(|c| c.parent_id == Some(f)).map(|c| c.id));
     }
     Ok(())
+}
+
+/// The folder and all below it, each after its parent.
+fn subtree(all: &[Folder], folder: i64) -> Vec<i64> {
+    let mut found = vec![folder];
+    let mut i = 0;
+    while i < found.len() {
+        let parent = found[i];
+        found.extend(all.iter().filter(|c| c.parent_id == Some(parent)).map(|c| c.id));
+        i += 1;
+    }
+    found
 }
 
 pub async fn mark_all_read(ctx: &Ctx, req: &Node) -> R<String> {

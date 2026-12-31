@@ -82,6 +82,7 @@ const MOVED: &[&str] = &[
     "account_usage",
     "item_dumpster",
     "item_read",
+    "event_history",
     "search_folder",
     "rule",
     "receive_folder",
@@ -93,7 +94,7 @@ const MOVED: &[&str] = &[
 
 /// The tables of [`MOVED`] that can hold as many rows as a mailbox has items, with the column that picks a batch of
 /// them. They move in batches.
-const BATCHED: &[(&str, &str)] = &[("item_dumpster", "item_id"), ("item_read", "item_id"), ("item", "id")];
+const BATCHED: &[(&str, &str)] = &[("item_dumpster", "item_id"), ("item_read", "item_id"), ("event_history", "seq"), ("item", "id")];
 
 /// Rows of one table that one write transaction moves or removes: well under a second.
 const BATCH: i64 = 2000;
@@ -396,8 +397,14 @@ impl Store {
             .execute(&mut *tx)
             .await?
             .rows_affected();
+        let events = sqlx::query("DELETE FROM event_history WHERE seq IN (SELECT seq FROM event_history WHERE account_id = ?1 LIMIT ?2)")
+            .bind(id)
+            .bind(limit)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
         tx.commit().await?;
-        Ok(n > 0)
+        Ok(n > 0 || events > 0)
     }
 
     /// The disconnected mailboxes, oldest first.

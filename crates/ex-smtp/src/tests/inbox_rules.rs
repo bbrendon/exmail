@@ -447,6 +447,11 @@ async fn mark_read_covers_copies_and_a_copy_into_the_final_folder_is_skipped() {
     send(&e, "both").await;
     assert_eq!(subjects(&e, alice, FolderRole::Archive).await, vec![("both".to_owned(), true)], "one message in the final folder");
     assert_eq!(subjects(&e, alice, FolderRole::DeletedItems).await, vec![("both".to_owned(), true)], "the copy is read too");
+    // The message is created and new where it is delivered, and the rule's copy of it is a copied one
+    // (CopyWorkItem: Folder.CopyItems of the delivered message).
+    use ex_store::events::{COPIED, CREATED, NEW_MAIL};
+    let events = s.events_after(alice, 0, 10).await.unwrap();
+    assert_eq!(events.iter().map(|e| (e.kind, e.parent_id, e.old_parent_id)).collect::<Vec<_>>(), [(CREATED, archive, None), (NEW_MAIL, archive, None), (COPIED, deleted, Some(archive))]);
 }
 
 /// A rule that went into error leaves a deferred error message in the Deferred Action folder.

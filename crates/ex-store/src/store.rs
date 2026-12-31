@@ -1,4 +1,5 @@
 use crate::calendar_log::Trigger;
+use crate::events;
 use crate::{
     Account, BlobStore, Changes, Error, Flags, Folder, FolderCounts, FolderRole, Item, NewItem,
     Result, Tombstone,
@@ -39,6 +40,13 @@ fn default_parent(role: FolderRole) -> Option<FolderRole> {
         FolderRole::MsgFolderRoot => Some(FolderRole::Root),
         _ => Some(FolderRole::MsgFolderRoot),
     }
+}
+
+/// How a message got into its folder, for the event history.
+pub(crate) enum Origin<'a> {
+    Saved,
+    Delivered,
+    CopyOf(&'a Item),
 }
 
 /// Sent after every committed change, so IMAP IDLE, ActiveSync Ping and EWS notifications can wake up.
@@ -517,6 +525,7 @@ impl Store {
                 .bind(id)
                 .execute(&mut *tx)
                 .await?;
+            events::folder_created(&mut tx, id).await?;
             tx.commit().await?;
             let folder = self.folder(account_id, id).await?;
             self.notify(account_id, None, folder.modseq);
@@ -544,6 +553,7 @@ impl Store {
             None,
         )
         .await?;
+        events::folder_created(&mut tx, id).await?;
         tx.commit().await?;
         let folder = self.folder(account_id, id).await?;
         self.notify(account_id, None, folder.modseq);
@@ -583,6 +593,13 @@ impl Store {
         .bind(folder_id)
         .execute(&mut *tx)
         .await?;
+        let moved = new_parent.is_some_and(|p| Some(p) != folder.parent_id);
+        if moved {
+            events::folder_moved(&mut tx, folder_id, folder.parent_id.unwrap_or_default()).await?;
+        }
+        if !folder.hidden && (!moved || new_name.is_some_and(|n| n != folder.display_name)) {
+            events::folder_modified(&mut tx, folder_id).await?;
+        }
         tx.commit().await?;
         self.notify(account_id, None, modseq);
         self.folder(account_id, folder_id).await
@@ -618,6 +635,8 @@ impl Store {
             );
             i += 1;
         }
+        // The deepest folders first, the order of the events (lab: DeleteFolder of a folder with subfolders).
+        subtree.reverse();
         let deletions = self.special_folder_opt(account_id, "rdeletions").await?;
         // Without a folder to keep them in, the messages of a held mailbox stay where they are.
         let held = self.hold(account_id).await?.any();
@@ -672,6 +691,7 @@ impl Store {
                 }
                 if let Some(d) = &deletions {
                     soft_delete_tx(&mut tx, it, d.id, modseq).await?;
+                    events::item_event(&mut tx, events::MOVED, it.id, Some((it.id, it.created_modseq, it.folder_id))).await?;
                     if let Some(plan) = plan {
                         Self::calendar_log_after_tx(&mut tx, it, plan, modseq).await?;
                     }
@@ -690,6 +710,7 @@ impl Store {
                     soft_delete_tx(&mut tx, it, p.id, modseq).await?;
                 }
             }
+            events::folder_items_deleted(&mut tx, fid).await?;
             sqlx::query(
                 "INSERT INTO tombstone (item_id, folder_id, uid, modseq, associated, received_at, created_modseq) \
                  SELECT id, folder_id, uid, ?, (flags & 64) != 0, received_at, created_modseq FROM item WHERE folder_id = ?",
@@ -708,6 +729,11 @@ impl Store {
                 .bind(fid)
                 .execute(&mut *tx)
                 .await?;
+        }
+        for &fid in &subtree_ids {
+            if !all.iter().any(|f| f.id == fid && f.hidden) {
+                events::folder_deleted(&mut tx, fid).await?;
+            }
         }
         tx.commit().await?;
         self.forget_search_folders(account_id, &subtree_ids).await?;
@@ -796,8 +822,21 @@ impl Store {
             false,
             None,
             None,
+            Origin::Saved,
         )
         .await
+    }
+
+    /// [`Store::append_message`] for mail that arrives in the mailbox: its watchers are told of new mail.
+    pub async fn append_delivered(&self, account_id: i64, folder_id: i64, raw: &[u8], flags: Flags) -> Result<Item> {
+        self.append_message_inner(account_id, folder_id, raw, flags, &[], None, false, None, None, Origin::Delivered)
+            .await
+    }
+
+    /// The copy an Inbox rule files of the delivered message `source`: a copied event.
+    pub async fn append_rule_copy(&self, account_id: i64, source: &Item, folder_id: i64, raw: &[u8], flags: Flags, keywords: &[String]) -> Result<Item> {
+        self.append_message_inner(account_id, folder_id, raw, flags, keywords, None, false, None, None, Origin::CopyOf(source))
+            .await
     }
 
     /// [`Store::append_message`] for a message delivered to the Inbox with its Focused / Other classification already
@@ -813,7 +852,7 @@ impl Store {
         other: bool,
     ) -> Result<Item> {
         let props = other.then(|| serde_json::json!({ crate::focused::PROP: 1 }));
-        self.append_message_inner(account_id, folder_id, raw, flags, keywords, None, false, props, None)
+        self.append_message_inner(account_id, folder_id, raw, flags, keywords, None, false, props, None, Origin::Saved)
             .await
     }
 
@@ -838,6 +877,7 @@ impl Store {
             true,
             None,
             None,
+            Origin::Saved,
         )
         .await
     }
@@ -854,6 +894,7 @@ impl Store {
         imap_internal_date: bool,
         initial_props: Option<serde_json::Value>,
         delivery: Option<crate::DuplicateScope>,
+        origin: Origin<'_>,
     ) -> Result<Item> {
         self.folder(account_id, folder_id).await?;
         self.check_public_save(folder_id, &crate::mime_class::import_class(raw), raw.len() as u64).await?;
@@ -907,6 +948,14 @@ impl Store {
         crate::msgsize::put(&mut tx, id, msg_size).await?;
         if let Some(t) = &index {
             Self::index_put(&mut tx, id, t).await?;
+        }
+        match origin {
+            Origin::Saved => events::item_event(&mut tx, events::CREATED, id, None).await?,
+            Origin::Delivered => {
+                events::item_event(&mut tx, events::CREATED, id, None).await?;
+                events::item_event(&mut tx, events::NEW_MAIL, id, None).await?;
+            }
+            Origin::CopyOf(s) => events::item_event(&mut tx, events::COPIED, id, Some((s.id, s.created_modseq, s.folder_id))).await?,
         }
         tx.commit().await?;
         self.notify(account_id, Some(folder_id), modseq);
@@ -963,6 +1012,7 @@ impl Store {
             crate::msgsize::props_base(&new.subject, &new.props),
         )
         .await?;
+        events::item_event(&mut tx, events::CREATED, id, None).await?;
         tx.commit().await?;
         self.notify(account_id, Some(folder_id), modseq);
         self.item(account_id, id).await
@@ -1101,6 +1151,7 @@ impl Store {
         if n == 0 {
             return Err(Error::NotFound);
         }
+        events::item_event(&mut tx, events::MODIFIED, item_id, None).await?;
         tx.commit().await?;
         let item = self.item(account_id, item_id).await?;
         self.notify(account_id, Some(item.folder_id), modseq);
@@ -1146,6 +1197,7 @@ impl Store {
                 .fetch_optional(&mut *tx)
                 .await?;
             if let Some(f) = folder {
+                events::item_event(&mut tx, events::MODIFIED, *item_id, None).await?;
                 folders.insert(f);
                 changed += 1;
                 last = modseq;
@@ -1225,6 +1277,7 @@ impl Store {
         if n == 0 {
             return Err(Error::NotFound);
         }
+        events::item_event(&mut tx, events::MODIFIED, item_id, None).await?;
         tx.commit().await?;
         let item = self.item(account_id, item_id).await?;
         self.notify(account_id, Some(item.folder_id), modseq);
@@ -1267,6 +1320,7 @@ impl Store {
             .bind(item_id)
             .execute(&mut *tx)
             .await?;
+        events::item_event(&mut tx, events::MOVED, item_id, Some((item_id, item.created_modseq, item.folder_id))).await?;
         tx.commit().await?;
         self.notify(account_id, Some(item.folder_id), modseq);
         self.notify(account_id, Some(dest_folder), modseq);
@@ -1279,7 +1333,7 @@ impl Store {
     /// the message (`TopMessage.Move` only changes the folder) and therefore checks no mailbox quota - see
     /// [`Store::move_item`].
     pub async fn copy_item(&self, account_id: i64, item_id: i64, dest_folder: i64) -> Result<Item> {
-        self.item(account_id, item_id).await?;
+        let source = self.item(account_id, item_id).await?;
         self.folder(account_id, dest_folder).await?;
         // The check is on the size the mailbox has now, never on the size plus the copy (`Quota.Check`: `valueSize >
         // limit`), so the copy that takes the mailbox over the limit is accepted and the next one refused.
@@ -1287,6 +1341,7 @@ impl Store {
         let mut tx = self.begin_write().await?;
         let modseq = next_modseq(&mut tx, account_id).await?;
         let id = duplicate_tx(&mut tx, item_id, dest_folder, modseq).await?;
+        events::item_event(&mut tx, events::COPIED, id, Some((source.id, source.created_modseq, source.folder_id))).await?;
         tx.commit().await?;
         self.notify(account_id, Some(dest_folder), modseq);
         self.item(account_id, id).await
@@ -1328,6 +1383,7 @@ impl Store {
             Self::calendar_log_before_tx(&mut tx, &item, plan, modseq).await?;
         }
         soft_delete_tx(&mut tx, &item, deletions.id, modseq).await?;
+        events::item_event(&mut tx, events::MOVED, item.id, Some((item.id, item.created_modseq, item.folder_id))).await?;
         if let Some(plan) = &plan {
             Self::calendar_log_after_tx(&mut tx, &item, plan, modseq).await?;
         }
@@ -1363,6 +1419,7 @@ impl Store {
         }
         add_tombstone(&mut tx, &item, modseq).await?;
         orphan_candidates(&mut tx, "id", item_id).await?;
+        events::item_event(&mut tx, events::DELETED, item_id, None).await?;
         sqlx::query("DELETE FROM item WHERE id = ?")
             .bind(item_id)
             .execute(&mut *tx)
@@ -1511,6 +1568,7 @@ impl Store {
         if let Some(t) = &index {
             Self::index_put(&mut tx, item_id, t).await?;
         }
+        events::item_event(&mut tx, events::MODIFIED, item_id, None).await?;
         tx.commit().await?;
         self.notify(account_id, Some(item.folder_id), modseq);
         self.item(account_id, item_id).await
@@ -1523,7 +1581,7 @@ impl Store {
         folder_id: i64,
         hidden: bool,
     ) -> Result<()> {
-        self.folder(account_id, folder_id).await?;
+        let was_hidden = self.folder(account_id, folder_id).await?.hidden;
         let mut tx = self.begin_write().await?;
         let modseq = next_modseq(&mut tx, account_id).await?;
         sqlx::query("UPDATE folder SET hidden = ?, modseq = ? WHERE id = ?")
@@ -1532,6 +1590,7 @@ impl Store {
             .bind(folder_id)
             .execute(&mut *tx)
             .await?;
+        events::folder_changed(&mut tx, folder_id, was_hidden).await?;
         tx.commit().await?;
         self.notify(account_id, None, modseq);
         Ok(())

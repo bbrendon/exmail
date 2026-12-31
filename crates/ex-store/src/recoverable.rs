@@ -5,6 +5,7 @@
 //! Recoverable Items\Deletions (`Folder.DeleteMessages`, `Mailbox.GetDeletedMessageSize`); the Managed Folder
 //! Assistant expires them. Per-user read state in public folders: `Folder.UpdatePerUserReadUnreadTrackingEnabled`.
 
+use crate::events;
 use crate::store::{add_tombstone, next_modseq, orphan_candidates, soft_delete_tx, take_uid};
 use crate::calendar_log::Trigger;
 use crate::{Error, Folder, Item, Result, Store};
@@ -132,6 +133,7 @@ impl Store {
             .fetch_optional(&mut *tx)
             .await?;
         soft_delete_tx(&mut tx, item, purges.id, modseq).await?;
+        crate::events::item_event(&mut tx, crate::events::MOVED, item.id, Some((item.id, item.created_modseq, item.folder_id))).await?;
         if let Some((folder, deleted_at)) = first.filter(|_| dumped) {
             sqlx::query("UPDATE item_dumpster SET orig_folder_id = ?, deleted_at = ? WHERE item_id = ?")
                 .bind(folder)
@@ -154,6 +156,31 @@ impl Store {
         let Some(purges) = self.held_purges(account_id).await? else { return Ok(None) };
         let item = self.append_message(account_id, purges, raw, crate::Flags::SEEN, &[], None).await?;
         self.record_unsaved(item).await
+    }
+
+    /// The events of a message submitted from a draft that was then removed, so that nothing of it is stored: the
+    /// draft is created, changed and deleted in Drafts.
+    pub async fn log_unsaved_send(&self, account_id: i64) -> Result<()> {
+        let drafts = self.folder_by_role(account_id, crate::FolderRole::Drafts).await?.id;
+        let mut tx = self.begin_write().await?;
+        let modseq = crate::store::next_modseq(&mut tx, account_id).await?;
+        for kind in [events::CREATED, events::MODIFIED, events::DELETED] {
+            // An id no stored item has; with the new modseq it makes an id string of its own.
+            sqlx::query(
+                "INSERT INTO event_history (account_id, at_ms, kind, is_folder, object_id, created_modseq, parent_id, ipm) \
+                 VALUES (?, ?, ?, 0, (SELECT COALESCE(MAX(id), 0) + 1 FROM item), ?, ?, 1)",
+            )
+            .bind(account_id)
+            .bind(Utc::now().timestamp_millis())
+            .bind(kind)
+            .bind(modseq)
+            .bind(drafts)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        self.notify(account_id, Some(drafts), modseq);
+        Ok(())
     }
 
     /// [`Store::keep_sent_without_copy`] for a message that has its own class and properties (a meeting message).
@@ -271,6 +298,7 @@ impl Store {
             .bind(item_id)
             .execute(&mut *tx)
             .await?;
+        crate::events::item_event(&mut tx, crate::events::MOVED, item_id, Some((item_id, item.created_modseq, item.folder_id))).await?;
         tx.commit().await?;
         self.emit(account_id, Some(item.folder_id), modseq);
         self.emit(account_id, Some(target), modseq);
@@ -380,6 +408,9 @@ impl Store {
                 }
                 if let Err(e) = store.purge_disconnected(Utc::now()).await {
                     tracing::warn!(error = %e, "purge of disconnected mailboxes failed");
+                }
+                if let Err(e) = store.prune_events(Utc::now()).await {
+                    tracing::warn!(error = %e, "removing old events failed");
                 }
                 match store.purge_expired(Utc::now()).await {
                     Ok(s) if s.purged > 0 => tracing::info!(
@@ -584,15 +615,8 @@ impl Store {
         let inbox = self
             .folder_by_role(account_id, crate::FolderRole::Inbox)
             .await?;
-        self.append_message(
-            account_id,
-            inbox.id,
-            raw.as_bytes(),
-            crate::Flags::default(),
-            &[],
-            None,
-        )
-        .await?;
+        self.append_delivered(account_id, inbox.id, raw.as_bytes(), crate::Flags::default())
+            .await?;
         Ok(Some(class))
     }
 }

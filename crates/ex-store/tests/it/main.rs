@@ -14,6 +14,7 @@ mod default_search_folders;
 mod delivered_to;
 mod directory;
 mod disconnected;
+mod events;
 mod followup;
 mod ics_snapshot;
 mod imap_listing;

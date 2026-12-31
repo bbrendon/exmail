@@ -368,8 +368,11 @@ pub async fn create_item(ctx: &Ctx, req: &Node) -> R<String> {
     let items = typed_children(Some(req.m("Items").ok_or_else(|| EwsError::msg("ErrorInvalidRequest", "Id must be non-empty."))?));
     let mut o = Out::new();
     open(&mut o, "CreateItem");
+    // Whether nothing is sent: the request is then one save of the item. What is sent is changed again, as on the lab.
+    let invites = req.attr("SendMeetingInvitations").is_some_and(|v| v != "SendToNone");
     for n in items {
-        let r: R<String> = async {
+        let saves_only = !invites && matches!(n.name.as_str(), "Message" | "CalendarItem" | "Contact" | "Task" | "DistributionList" | "ReplyToItem" | "ReplyAllToItem" | "ForwardItem") && disposition.is_none_or(|d| d == "SaveOnly");
+        let create = Box::pin(async {
             match n.name.as_str() {
                 "Message" => {
                     // Lab: a MessageDisposition outside the enumeration acts as SendOnly (it sends and keeps no copy).
@@ -611,8 +614,8 @@ pub async fn create_item(ctx: &Ctx, req: &Node) -> R<String> {
                 }
                 other => Err(EwsError::msg("ErrorInvalidOperation", format!("Creating {other} items is not supported."))),
             }
-        }
-        .await;
+        });
+        let r: R<String> = if saves_only { ex_store::events::one_save(create).await } else { create.await };
         message(&mut o, "CreateItemResponseMessage", r);
     }
     close(&mut o, "CreateItem");
@@ -764,6 +767,8 @@ pub async fn update_item(ctx: &Ctx, req: &Node) -> R<String> {
                     let val = container.and_then(|c| c.t("ExtendedProperty")).and_then(|e| e.t_text("Value")).and_then(|v| v.parse::<i64>().ok());
                     match (name.as_str(), val) {
                         ("0x1090", Some(v)) => flags = flags.with_follow_up(v as i32),
+                        // Apple Mail removes a flag this way.
+                        ("0x1090", None) if is_delete => flags = flags.with_follow_up(NOT_FLAGGED),
                         ("0x0e07", Some(v)) => {
                             flags = if v & 1 != 0 { flags.with(Flags::SEEN) } else { flags.without(Flags::SEEN) };
                             flags = if v & 8 != 0 { flags.with(Flags::DRAFT) } else { flags.without(Flags::DRAFT) };
@@ -1179,13 +1184,15 @@ pub async fn move_or_copy(ctx: &Ctx, req: &Node, is_move: bool) -> R<String> {
                 x.empty("m:Items", &[]);
                 return Ok(x.finish());
             }
-            let res = if sctx.aid() == dctx.aid() {
+            let moved = Box::pin(async { if sctx.aid() == dctx.aid() {
                 // Moving out of Recoverable Items recovers the item (lab: MoveItem from Deletions).
                 if is_move && render::is_dumpster(&src_folder) { sctx.store().recover_item(sctx.aid(), it.id, Some(dest.id)).await } else if is_move { sctx.store().move_item(sctx.aid(), it.id, dest.id).await } else { sctx.store().copy_item(sctx.aid(), it.id, dest.id).await }
             } else {
                 // Between mailboxes the item is copied (and the source removed for a move).
                 copy_across(&sctx, &it, &dctx, &dest, is_move).await
-            };
+            } });
+            // The copy in another mailbox is one save (lab: CreatedEvent only).
+            let res = ex_store::events::one_save(moved).await;
             let res = res.map_err(|e| match e {
                 ex_store::Error::QuotaExceeded(_) => EwsError::from(e),
                 e => EwsError::msg("ErrorMoveCopyFailed", e.to_string()),

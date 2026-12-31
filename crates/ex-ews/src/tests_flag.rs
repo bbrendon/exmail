@@ -76,3 +76,56 @@ async fn apply_conversation_action_always_delete_ignores_the_conversation() {
     assert_eq!(store.item(a.id, m1.id).await.unwrap().folder_id, inbox.id);
     assert!(store.conversation_delivery_action(a.id, &conv).await.unwrap().is_none());
 }
+
+/// Apple Mail (request version Exchange2007_SP1, which has no `item:Flag`) flags a message by setting the flag's
+/// properties and removes the flag by deleting them.
+#[tokio::test]
+async fn deleting_the_flag_status_property_removes_the_flag() {
+    let e = crate::tests::env().await;
+    let (made, _) = crate::tests::call(
+        &e,
+        r#"<m:CreateItem MessageDisposition="SaveOnly"><m:Items><t:Message><t:Subject>flagged</t:Subject></t:Message></m:Items></m:CreateItem>"#,
+    )
+    .await;
+    let id = crate::tests::first(&made, "ItemId").attr("Id").unwrap().to_owned();
+    let uri = |tag: &str| format!(r#"<t:ExtendedFieldURI PropertyTag="{tag}" PropertyType="Integer"/>"#);
+    let update = async |updates: String| {
+        let body = format!(
+            r#"<m:UpdateItem MessageDisposition="SaveOnly" ConflictResolution="AlwaysOverwrite"><m:ItemChanges><t:ItemChange><t:ItemId Id="{id}"/><t:Updates>{updates}</t:Updates></t:ItemChange></m:ItemChanges></m:UpdateItem>"#
+        );
+        let (d, text) = crate::tests::call_ver(&e, "Exchange2007_SP1", &body).await;
+        assert_eq!(crate::tests::codes(&d), ["NoError"], "{text}");
+    };
+    let state = async || {
+        let body = format!(
+            r#"<m:GetItem><m:ItemShape><t:BaseShape>IdOnly</t:BaseShape><t:AdditionalProperties><t:FieldURI FieldURI="item:Flag"/>{}{}</t:AdditionalProperties></m:ItemShape><m:ItemIds><t:ItemId Id="{id}"/></m:ItemIds></m:GetItem>"#,
+            uri("0x1090"),
+            uri("0x1095")
+        );
+        let (d, _) = crate::tests::call(&e, &body).await;
+        let props: Vec<_> = crate::tests::all(&d, "ExtendedProperty")
+            .iter()
+            .map(|p| (p.t("ExtendedFieldURI").unwrap().attr("PropertyTag").unwrap().to_owned(), p.t_text("Value").unwrap().to_owned()))
+            // exmail reports the status of an unflagged message as 0, the lab leaves it out.
+            .filter(|(tag, value)| (tag.as_str(), value.as_str()) != ("0x1090", "0"))
+            .collect();
+        (crate::tests::first(&d, "FlagStatus").trimmed().to_owned(), props)
+    };
+    let set = |tag: &str, v: i32| {
+        let u = uri(tag);
+        format!("<t:SetItemField>{u}<t:Message><t:ExtendedProperty>{u}<t:Value>{v}</t:Value></t:ExtendedProperty></t:Message></t:SetItemField>")
+    };
+    let delete = |tag: &str| format!("<t:DeleteItemField>{}</t:DeleteItemField>", uri(tag));
+    let flagged = ("Flagged".to_owned(), vec![("0x1090".to_owned(), "2".to_owned()), ("0x1095".to_owned(), "6".to_owned())]);
+    let none = ("NotFlagged".to_owned(), vec![]);
+    update(set("0x1090", 2) + &set("0x1095", 6)).await;
+    assert_eq!(state().await, flagged);
+    update(delete("0x1090") + &delete("0x1095")).await;
+    assert_eq!(state().await, none);
+    // The status alone, and a delete of what is not there.
+    update(set("0x1090", 2)).await;
+    assert_eq!(state().await.0, "Flagged");
+    update(delete("0x1090")).await;
+    update(delete("0x1090")).await;
+    assert_eq!(state().await.0, "NotFlagged");
+}

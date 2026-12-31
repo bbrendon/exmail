@@ -105,6 +105,7 @@ impl Store {
                 .await?;
         }
         sqlx::query("UPDATE folder SET modseq = ? WHERE id = ?").bind(modseq).bind(folder_id).execute(&mut *tx).await?;
+        crate::events::folder_modified(&mut tx, folder_id).await?;
         tx.commit().await?;
         self.emit(account, None, modseq);
         Ok(())

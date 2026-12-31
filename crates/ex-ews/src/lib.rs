@@ -959,6 +959,10 @@ mod tests_deferred;
 #[cfg(test)]
 mod tests_gone_items;
 #[cfg(test)]
+mod tests_move_events;
+#[cfg(test)]
+mod tests_events;
+#[cfg(test)]
 mod tests_sync_order;
 #[cfg(test)]
 mod tests_extprops;

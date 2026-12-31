@@ -226,3 +226,25 @@ async fn a_hold_refuses_edits_in_recoverable_items() {
         }
     }
 }
+
+/// A purge that cannot be kept leaves every folder of the tree in place; so does an item of the emptied folder that a
+/// soft delete cannot keep.
+#[tokio::test]
+async fn a_failed_empty_folder_removes_no_subfolder() {
+    let e = held(ex_store::quota::attrs::LITIGATION_HOLD).await;
+    let store = &e.state.store;
+    let alice = store.account_by_address("alice@example.test").await.unwrap().unwrap().id;
+    let f = folder(&e, "top").await;
+    create(&e, "own", &f).await;
+    let (doc, _) = call(&e, &format!(r#"<m:CreateFolder><m:ParentFolderId>{f}</m:ParentFolderId><m:Folders><t:Folder><t:DisplayName>sub</t:DisplayName></t:Folder></m:Folders></m:CreateFolder>"#)).await;
+    let sub = format!(r#"<t:FolderId Id="{}"/>"#, first(&doc, "FolderId").attr("Id").unwrap());
+    create(&e, "below", &sub).await;
+    store.set_attr(alice, "quota.recoverable_items", "1", Source::Local).await.unwrap();
+    store.set_attr(alice, "quota.use_database_defaults", "false", Source::Local).await.unwrap();
+    assert_eq!(empty(&e, &f).await, ["ErrorQuotaExceeded"]);
+    let soft = format!(r#"<m:EmptyFolder DeleteType="SoftDelete" DeleteSubFolders="true"><m:FolderIds>{f}</m:FolderIds></m:EmptyFolder>"#);
+    assert_eq!(codes(&call(&e, &soft).await.0), ["ErrorQuotaExceeded"]);
+    assert_eq!(codes(&call(&e, &format!(r#"<m:DeleteFolder DeleteType="HardDelete"><m:FolderIds>{f}</m:FolderIds></m:DeleteFolder>"#)).await.0), ["ErrorCannotDeleteObject"]);
+    assert_eq!(subjects(&e, &f).await, ["own"]);
+    assert_eq!(subjects(&e, &sub).await, ["below"]);
+}

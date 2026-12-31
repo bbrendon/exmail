@@ -73,7 +73,7 @@ impl Store {
     #[allow(clippy::too_many_arguments)]
     pub async fn deliver_message(&self, account_id: i64, folder_id: i64, raw: &[u8], flags: Flags, keywords: &[String], other: bool, scope: DuplicateScope) -> Result<Item> {
         let props = other.then(|| serde_json::json!({ crate::focused::PROP: 1 }));
-        self.append_message_inner(account_id, folder_id, raw, flags, keywords, None, false, props, Some(scope)).await
+        self.append_message_inner(account_id, folder_id, raw, flags, keywords, None, false, props, Some(scope), crate::store::Origin::Delivered).await
     }
 
     /// Forgets the deliveries of messages dated more than seven days ago. Run daily.
