@@ -122,7 +122,8 @@ async fn sender_filter_rejects_blocked_senders_with_the_agent_text() {
         ("u@blockeddom.test.example", false),
         ("fine@remote.test", false),
     ] {
-        let (code, text) = send(addr, from, "bob@example.test", &plain(from, "s", "hi")).await;
+        // The subject makes the Message-ID: each is a message of its own, not a second copy.
+        let (code, text) = send(addr, from, "bob@example.test", &plain(from, &from.replace('@', "."), "hi")).await;
         if blocked {
             assert_eq!((code, text.as_str()), (554, reject), "{from}");
         } else {
@@ -367,7 +368,7 @@ async fn sender_id_actions() {
     let e = env_with(&sid_cfg(&dns, "spoofed_domain_action = \"Reject\"\ntemp_error_action = \"Reject\"")).await;
     let addr = start(&e, Mode::Relay, Limits::default()).await;
     let go = |from: &'static str| {
-        let m = plain(from, "s", "hi");
+        let m = plain(from, &from.replace('@', "."), "hi");
         async move { send(addr, from, "bob@example.test", &m).await }
     };
     assert_eq!(go("u@fail.test").await, (550, "5.7.1 Sender ID (PRA) Not Permitted - 127.0.0.1 is not allowed to send for fail.test".into()));

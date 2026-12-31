@@ -197,7 +197,7 @@ async fn a_chain_of_generated_messages_ends_at_the_depth_limit() {
     assert!(raw.contains("X-MS-Exchange-Generated-Message-Source: Mailbox Rules Agent,Mailbox Rules Agent\r\n"), "{raw}");
     assert!(queued_entries(&e).is_empty(), "the third message of the agent is not sent");
 
-    let deep = |n: &str| format!("From: ext@remote.test\r\nTo: carol@example.test\r\nSubject: deep\r\nMessage-ID: <c2@remote.test>\r\nX-MS-Exchange-Generated-Message-Source: {n}\r\n\r\nhi\r\n");
+    let deep = |n: &str| format!("From: ext@remote.test\r\nTo: carol@example.test\r\nSubject: deep\r\nMessage-ID: <c2-{}@remote.test>\r\nX-MS-Exchange-Generated-Message-Source: {n}\r\n\r\nhi\r\n", n.len());
     let inb = delivery::Inbound { helo: "t".into(), peer: None, local: None, tls: None, auth_as: None, stamps: String::new(), refused: vec![], quarantine: false, dsn: Default::default(), arrived: None, client_proxied: false, store_submit: false, submission_hop: false, system: false, rule_history: vec![], forwarding: Default::default() };
     for (chain, sent) in [("A,B,C", 0), ("A,B", 1)] {
         delivery::deliver(&e.state, &inb, "ext@remote.test", None, &[delivery::Rcpt::new("carol@example.test")], deep(chain).as_bytes()).await.unwrap();

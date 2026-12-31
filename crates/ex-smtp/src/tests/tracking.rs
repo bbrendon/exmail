@@ -4,7 +4,7 @@ use super::*;
 use ex_directory::transport::tracking::{Event, Log, Query};
 use ex_directory::transport::{AddressSpace, SendConnector, connector};
 
-fn events(e: &Env) -> Vec<Event> {
+pub(super) fn events(e: &Env) -> Vec<Event> {
     Log::new(Log::default_dir(&e.state.config.data_dir)).search(&Query::default())
 }
 

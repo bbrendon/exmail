@@ -125,6 +125,15 @@ pub(crate) fn per_recipient(state: &AppState, template: &Event, rcpts: &[(String
 /// `DELIVER` (source `STOREDRIVER`): the message was put into the mailbox of `account_id`, in `folder` (`None`: not
 /// stored, a rule deleted it). Before it, the transport's `SEND` to the delivery service of this server.
 pub(crate) async fn delivered(state: &AppState, ids: &Ids, raw: &[u8], sender: &str, account_id: i64, folder: Option<i64>) {
+    store_driver(state, "DELIVER", ids, raw, sender, account_id, folder).await;
+}
+
+/// `DUPLICATEDELIVER`: the mailbox had the message already, so this copy was dropped. Written like [`delivered`].
+pub(crate) async fn duplicate(state: &AppState, ids: &Ids, raw: &[u8], sender: &str, account_id: i64, folder: Option<i64>) {
+    store_driver(state, "DUPLICATEDELIVER", ids, raw, sender, account_id, folder).await;
+}
+
+async fn store_driver(state: &AppState, event: &str, ids: &Ids, raw: &[u8], sender: &str, account_id: i64, folder: Option<i64>) {
     let Ok(acc) = state.store.account(account_id).await else { return };
     let status = match folder {
         Some(f) => match state.store.folder(account_id, f).await {
@@ -142,7 +151,7 @@ pub(crate) async fn delivered(state: &AppState, ids: &Ids, raw: &[u8], sender: &
     send.recipient_status = vec!["250 2.1.5 Recipient OK".into()];
     send.recipient_count = Some(1);
     log(state).record(&send);
-    let mut e = base(state, "DELIVER", "STOREDRIVER", ids, raw);
+    let mut e = base(state, event, "STOREDRIVER", ids, raw);
     e.sender = from;
     e.return_path = sender.to_owned();
     e.recipients = vec![acc.primary_address];

@@ -20,6 +20,7 @@ mod antispam;
 mod collab;
 mod connectors;
 mod dsn;
+mod duplicate;
 mod focused;
 mod forwarding;
 mod inbox_rules;

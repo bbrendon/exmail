@@ -17,6 +17,8 @@ pub mod msgsize;
 pub mod mime_class;
 pub use calwindow::CALENDAR_WINDOW_SQL;
 pub use convindex::{ConvHead, ConvView};
+mod delivered_to;
+pub use delivered_to::DuplicateScope;
 mod directory;
 mod disconnected;
 pub use disconnected::{Disconnect, DisconnectedMailbox};

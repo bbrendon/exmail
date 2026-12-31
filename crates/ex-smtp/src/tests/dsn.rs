@@ -114,6 +114,17 @@ async fn delivered_report_returns_the_whole_message_by_default_and_with_ret_full
 }
 
 #[tokio::test]
+async fn a_dropped_duplicate_gets_no_delivered_report() {
+    let e = env().await;
+    let date = format!("Date: {}\r\n", chrono::Utc::now().to_rfc2822());
+    for _ in 0..2 {
+        submit_with_headers(&e, " RET=HDRS", &[("bob@example.test", " NOTIFY=SUCCESS")], &date, "twice").await;
+    }
+    assert_eq!(inbox(&e, "bob@example.test").await.len(), 1);
+    assert_eq!(inbox(&e, "alice@example.test").await.len(), 1, "one report, for the copy that was stored");
+}
+
+#[tokio::test]
 async fn report_references_continue_the_original_thread() {
     let e = env().await;
     submit_with_headers(&e, " RET=HDRS", &[("bob@example.test", " NOTIFY=SUCCESS")], "References: <root@client.test>\r\n", "threaded").await;

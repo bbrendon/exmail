@@ -795,6 +795,7 @@ impl Store {
             received_at,
             false,
             None,
+            None,
         )
         .await
     }
@@ -812,7 +813,7 @@ impl Store {
         other: bool,
     ) -> Result<Item> {
         let props = other.then(|| serde_json::json!({ crate::focused::PROP: 1 }));
-        self.append_message_inner(account_id, folder_id, raw, flags, keywords, None, false, props)
+        self.append_message_inner(account_id, folder_id, raw, flags, keywords, None, false, props, None)
             .await
     }
 
@@ -836,12 +837,13 @@ impl Store {
             Some(internal_date),
             true,
             None,
+            None,
         )
         .await
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn append_message_inner(
+    pub(crate) async fn append_message_inner(
         &self,
         account_id: i64,
         folder_id: i64,
@@ -851,6 +853,7 @@ impl Store {
         received_at: Option<DateTime<Utc>>,
         imap_internal_date: bool,
         initial_props: Option<serde_json::Value>,
+        delivery: Option<crate::DuplicateScope>,
     ) -> Result<Item> {
         self.folder(account_id, folder_id).await?;
         self.check_public_save(folder_id, &crate::mime_class::import_class(raw), raw.len() as u64).await?;
@@ -869,6 +872,11 @@ impl Store {
         let class = crate::mime_class::import_class(raw);
         let msg_size = crate::msgsize::mime_base(raw, &class);
         let mut tx = self.begin_write().await?;
+        if let Some(d) = delivery.and_then(|scope| crate::delivered_to::Delivered::of(&summary, folder_id, scope))
+            && !d.record(&mut tx, account_id).await?
+        {
+            return Err(crate::delivered_to::refuse(tx, &hash).await?);
+        }
         let modseq = next_modseq(&mut tx, account_id).await?;
         let uid = take_uid(&mut tx, folder_id).await?;
         let id: i64 = sqlx::query_scalar(

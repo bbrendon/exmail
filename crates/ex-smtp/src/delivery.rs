@@ -4,7 +4,7 @@ use crate::{antispam::junk, dsn::{self, DsnRcpt, Envelope, Kind, RcptDsn, Report
 use ex_http::AppState;
 use ex_directory::{SendPermission, SenderContext, RestrictionSender};
 pub use ex_directory::transport::remotedomain::MsgType;
-use ex_store::{Account, Flags, FolderRole};
+use ex_store::{Account, DuplicateScope, Flags, FolderRole};
 use std::{collections::BTreeMap, net::IpAddr};
 
 /// Exchange build we imitate in `Received` headers.
@@ -491,32 +491,31 @@ fn stamp_system(state: &AppState, inb: &Inbound, sender: &str, raw: &[u8], local
     out
 }
 
-/// Appends a raw message to the account's Inbox.
-pub async fn deliver_inbox(state: &AppState, account_id: i64, raw: &[u8]) -> ex_store::Result<()> {
-    deliver_to(state, account_id, FolderRole::Inbox, raw).await
-}
-
-/// Appends a raw message to the account's folder with this role.
-pub async fn deliver_to(state: &AppState, account_id: i64, role: FolderRole, raw: &[u8]) -> ex_store::Result<()> {
-    deliver_item(state, account_id, role, raw).await.map(|_| ())
-}
-
-/// Like [`deliver_to`], returning the stored item.
+/// Appends a raw message to the account's folder with this role, whether or not the mailbox had it before.
 pub async fn deliver_item(state: &AppState, account_id: i64, role: FolderRole, raw: &[u8]) -> ex_store::Result<ex_store::Item> {
     let folder = state.store.folder_by_role(account_id, role).await?;
     // A read receipt asked for in the message waits for the message to be read (see `receipts`).
     state.store.append_message(account_id, folder.id, raw, crate::receipts::delivery_flags(raw), &[], None).await
 }
 
+/// Puts a message the Junk E-mail rule caught in Junk Email, or in the Inbox if the mailbox has no such folder; returns the
+/// folder.
+async fn deliver_junk(state: &AppState, account_id: i64, raw: &[u8]) -> ex_store::Result<i64> {
+    let folder = match state.store.folder_by_role(account_id, FolderRole::JunkEmail).await {
+        Ok(f) => f,
+        Err(_) => state.store.folder_by_role(account_id, FolderRole::Inbox).await?,
+    };
+    let flags = crate::receipts::delivery_flags(raw);
+    state.store.deliver_message(account_id, folder.id, raw, flags, &[], false, DuplicateScope::Mailbox).await?;
+    Ok(folder.id)
+}
+
 /// Stores the message where the Inbox rules put it, plus the copies the rules asked for.
 async fn deliver_planned(state: &AppState, account_id: i64, plan: &crate::inbox_rules::Plan) -> ex_store::Result<ex_store::Item> {
     let flags = crate::receipts::delivery_flags(&plan.raw).with(plan.flags);
-    let item = if state.store.folder_by_role(account_id, FolderRole::Inbox).await.is_ok_and(|f| f.id == plan.folder) {
-        let other = crate::focused::is_other(state, account_id, &plan.raw).await;
-        state.store.append_message_classified(account_id, plan.folder, &plan.raw, flags, &plan.keywords, other).await?
-    } else {
-        state.store.append_message(account_id, plan.folder, &plan.raw, flags, &plan.keywords, None).await?
-    };
+    let inbox = state.store.folder_by_role(account_id, FolderRole::Inbox).await.is_ok_and(|f| f.id == plan.folder);
+    let other = inbox && crate::focused::is_other(state, account_id, &plan.raw).await;
+    let item = state.store.deliver_message(account_id, plan.folder, &plan.raw, flags, &plan.keywords, other, DuplicateScope::Mailbox).await?;
     crate::inbox_rules::save_history(state, account_id, item.id, &plan.history).await;
     // A rule's flag action (`TagWorkItem`) sets the follow-up state like `Item.SetFlag` / `CompleteFlag`: the detail properties too.
     if item.flags.follow_up_status() != ex_store::followup::NOT_FLAGGED {
@@ -863,6 +862,8 @@ pub async fn deliver(
     }
     // Mailboxes the Redirection Agent forwards are delivered (if at all) by the resubmitted copy.
     let locals: Vec<i64> = cat.delivery.accounts.iter().copied().filter(|id| !redirects.iter().any(|r| r.account == *id)).collect();
+    // The mailboxes and public folders that had the message already.
+    let (mut duplicates, mut duplicate_folders): (Vec<i64>, Vec<i64>) = (vec![], vec![]);
     if !locals.is_empty() || !cat.delivery.folders.is_empty() {
         let copy = stamp(state, inb, sender, raw, true, &net_id, None);
         let mut p2_copies: Vec<(&'static str, Vec<u8>)> = vec![];
@@ -894,13 +895,16 @@ pub async fn deliver(
                 continue;
             }
             if !inb.quarantine && junk::load(state, id).await.moves_to_junk(scl, threshold, &junk_sender, &p2) {
-                // Junk Email (the Inbox if the mailbox has no such folder). A message the user will not look at
-                // gets no automatic reply either.
-                if deliver_to(state, id, FolderRole::JunkEmail, &copy).await.is_err() {
-                    deliver_inbox(state, id, &copy).await?;
+                // A message the user will not look at gets no automatic reply either.
+                match deliver_junk(state, id, &copy).await {
+                    Ok(folder) => crate::track::delivered(state, &ids, raw, sender, id, Some(folder)).await,
+                    Err(ex_store::Error::DuplicateDelivery) => {
+                        duplicates.push(id);
+                        let junk_folder = state.store.folder_by_role(id, FolderRole::JunkEmail).await.ok().map(|f| f.id);
+                        crate::track::duplicate(state, &ids, raw, sender, id, junk_folder).await;
+                    }
+                    Err(e) => return Err(e.into()),
                 }
-                let junk_folder = state.store.folder_by_role(id, FolderRole::JunkEmail).await.ok().map(|f| f.id);
-                crate::track::delivered(state, &ids, raw, sender, id, junk_folder).await;
                 continue;
             }
             // The Inbox rules of the mailbox. choose the folder and what else happens.
@@ -923,7 +927,16 @@ pub async fn deliver(
             // The conversation's action item (ignore,
             // always move, always categorize) overrides where the message is stored (`ShouldSkipMoveRule`).
             apply_conversation_action(state, id, &mut plan).await;
-            let item = deliver_planned(state, id, &plan).await?;
+            let item = match deliver_planned(state, id, &plan).await {
+                // The mailbox has this message already: the copy is dropped, for the sender a success. No rule action, meeting
+                // processing or automatic reply runs again.
+                Err(ex_store::Error::DuplicateDelivery) => {
+                    duplicates.push(id);
+                    crate::track::duplicate(state, &ids, raw, sender, id, Some(plan.folder)).await;
+                    continue;
+                }
+                other => other?,
+            };
             crate::track::delivered(state, &ids, raw, sender, id, Some(plan.folder)).await;
             Box::pin(crate::inbox_rules::execute(state, &account, sender, &copy, &plan, &inb.forwarding.agent.chain)).await;
             // Calendar Attendant for meeting messages; Resource Booking Attendant for room and equipment mailboxes
@@ -940,7 +953,8 @@ pub async fn deliver(
             failed.extend(rcpts.iter().filter(|r| matches!(snap.resolve(&r.addr), Some(ex_directory::Recipient::PublicFolder { .. }))).map(|r| (r.addr.clone(), crate::route::MULTIPLE_FROM.to_owned())));
         } else if let Some(public) = snap.public_account_id() {
             for &folder in &cat.delivery.folders {
-                match state.store.append_message(public, folder, &copy, Flags::default(), &[], None).await {
+                match state.store.deliver_message(public, folder, &copy, Flags::default(), &[], false, DuplicateScope::Folder).await {
+                    Err(ex_store::Error::DuplicateDelivery) => duplicate_folders.push(folder),
                     Err(ex_store::Error::QuotaExceeded(kind)) => {
                         let (code, text) = if kind == ex_store::QuotaKind::PublicFolderItemSize {
                             ("5.2.0", "STOREDRV.Deliver.Exception:MessageSubmissionExceededException; Failed to process message due to a permanent exception with message The message exceeds the maximum size of the public folder")
@@ -980,8 +994,8 @@ pub async fn deliver(
             continue;
         }
         let list = match snap.resolve(&r.addr) {
-            Some(ex_directory::Recipient::Mailbox(a)) if !failed_accounts.contains(&a.id) && locals.contains(&a.id) => &mut delivered,
-            Some(ex_directory::Recipient::PublicFolder { .. }) => &mut delivered,
+            Some(ex_directory::Recipient::Mailbox(a)) if !failed_accounts.contains(&a.id) && !duplicates.contains(&a.id) && locals.contains(&a.id) => &mut delivered,
+            Some(ex_directory::Recipient::PublicFolder { folder_id, .. }) if !duplicate_folders.contains(&folder_id) => &mut delivered,
             Some(ex_directory::Recipient::Group(_)) => &mut expanded,
             _ => continue,
         };

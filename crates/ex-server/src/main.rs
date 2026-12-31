@@ -796,8 +796,15 @@ async fn refresh_accepted_domains(store: Store) -> anyhow::Result<()> {
 
 async fn collect_garbage(store: Store) -> anyhow::Result<()> {
     let mut tick = tokio::time::interval(std::time::Duration::from_secs(3600));
+    let mut hours = 0u64;
     loop {
         tick.tick().await;
+        if hours.is_multiple_of(24)
+            && let Err(e) = store.clean_delivered_to(std::time::SystemTime::now().into()).await
+        {
+            warn!(error = %e, "forgetting old deliveries failed");
+        }
+        hours += 1;
         match store.collect_garbage(std::time::Duration::from_secs(3600)).await {
             Ok(st) if st.deleted > 0 => info!(examined = st.examined, deleted = st.deleted, "message file cleanup"),
             Ok(_) => {}

@@ -12,6 +12,9 @@ pub enum Error {
     /// The mailbox (or its Recoverable Items) is over a quota limit.
     #[error("quota exceeded: {0}")]
     QuotaExceeded(crate::QuotaKind),
+    /// The mailbox already got this message (same Message-ID and Date).
+    #[error("the message was already delivered to this mailbox")]
+    DuplicateDelivery,
     /// A hold keeps what was to be destroyed: it is in Recoverable Items\Purges already, or there is no folder to keep it in.
     #[error("the mailbox is on hold: the item can't be destroyed")]
     Held,

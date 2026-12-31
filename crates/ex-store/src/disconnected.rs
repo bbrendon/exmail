@@ -85,6 +85,8 @@ const MOVED: &[&str] = &[
     "search_folder",
     "rule",
     "receive_folder",
+    // Exchange keeps them with the mailbox until it is purged (`MailboxCleanup`: `DeliveredTo.RemoveAllEntriesForMailbox`).
+    "delivered_to",
     "per_user_foreign",
     "mailbox_activity",
 ];
