@@ -10,7 +10,17 @@ use crate::{
     xml::{Node, Out},
 };
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
-use ex_store::Item;
+use ex_store::{Item, MessageUpdate, NamedPropKey};
+
+const PSETID_ADDRESS: uuid::Uuid = uuid::Uuid::from_u128(0x0006_2004_0000_0000_c000_0000_0000_0046);
+
+/// `PidLidHasPicture` as Outlook wrote it says what the contact had then: drop it when the photo is added or deleted
+/// here, so that MAPI derives it from the photo again.
+async fn photo_changed(ctx: &Ctx, item: Item) -> R<Item> {
+    let key = NamedPropKey::Lid { guid: PSETID_ADDRESS, lid: 0x8015 };
+    let Some(id) = ctx.store().named_property_ids(ctx.aid(), &[key], false).await?.into_iter().next().flatten() else { return Ok(item) };
+    Ok(ctx.store().update_message(ctx.aid(), item.id, MessageUpdate { overlay_delete: vec![id], ..Default::default() }).await?)
+}
 
 /// Decodes an AttachmentId into (item, attachment index).
 pub(super) async fn resolve_attachment(ctx: &Ctx, id: &str, need: u32) -> R<(Ctx, Item, usize)> {
@@ -119,8 +129,10 @@ pub async fn create_attachment(ctx: &Ctx, req: &Node) -> R<String> {
         let new_item = if pim {
             // Attachments of calendar items, contacts and tasks live in the props; a contact has one photo.
             let mut atts = props::pim_attachments(&item.item_class, &item.props);
+            let mut new_photo = false;
             for (att, photo) in parsed {
                 let photo = photo && render::kind_of(&item.item_class) == render::ItemKind::Contact;
+                new_photo |= photo;
                 if photo {
                     atts.retain(|(_, p)| !p);
                     atts.insert(0, (att, true));
@@ -131,7 +143,8 @@ pub async fn create_attachment(ctx: &Ctx, req: &Node) -> R<String> {
                 }
             }
             let p = props::set_pim_attachments(&item.item_class, &item.props, &atts);
-            ctx.store().update_props(ctx.aid(), item.id, &item.subject, &p).await?
+            let updated = ctx.store().update_props(ctx.aid(), item.id, &item.subject, &p).await?;
+            if new_photo { photo_changed(&ctx, updated).await? } else { updated }
         } else {
             let raw = ctx.store().item_content(&item).await.map_err(|_| EwsError::new("ErrorItemCorrupt"))?;
             let mut doc = mime::parse_item(&raw, &item.item_class, true);
@@ -191,14 +204,16 @@ pub async fn delete_attachment(ctx: &Ctx, req: &Node) -> R<String> {
         let r: R<Item> = async {
             if item.blob.is_none() {
                 let mut atts = props::pim_attachments(&item.item_class, &item.props);
+                let mut photo = false;
                 for i in &idxs {
                     if *i >= atts.len() {
                         return Err(EwsError::new("ErrorInvalidAttachmentId"));
                     }
-                    atts.remove(*i);
+                    photo |= atts.remove(*i).1;
                 }
                 let p = props::set_pim_attachments(&item.item_class, &item.props, &atts);
-                return Ok(ctx.store().update_props(ctx.aid(), item.id, &item.subject, &p).await?);
+                let updated = ctx.store().update_props(ctx.aid(), item.id, &item.subject, &p).await?;
+                return if photo { photo_changed(ctx, updated).await } else { Ok(updated) };
             }
             let raw = ctx.store().item_content(&item).await.map_err(|_| EwsError::new("ErrorItemCorrupt"))?;
             let mut doc = mime::parse_opened(&raw, &item.item_class, true, ctx.opens_signed());

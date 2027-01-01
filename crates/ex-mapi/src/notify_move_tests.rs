@@ -215,6 +215,40 @@ async fn only_a_delivery_is_new_mail() {
     assert_eq!(of(&notes, reg), vec![(MESSAGE | CREATED, vec![fi, mn]), (MESSAGE | NEW_MAIL, vec![fi, mn])], "{notes:?}");
 }
 
+#[tokio::test]
+async fn clearing_pending_receipts_is_told_as_a_modification_only() {
+    let e = env().await;
+    let acct = account_id(&e, ALICE).await;
+    let inbox = role(&e, acct, FolderRole::Inbox).await;
+    let a = append(&e, acct, inbox, Flags::READ_RECEIPT_PENDING).await;
+    let mut ol = Ol::start(&e, ALICE).await;
+    let reg = register(&mut ol, 1, ALL_OBJECT, None).await;
+    let fi = fid_for_folder_row(inbox);
+    let ma = mid_for_item_row(a);
+    let mut req = open_folder(0, 3, fi);
+    let mut w = Writer::new();
+    w.u8(id::GET_CONTENTS_TABLE).u8(0).u8(3).u8(4).u8(0);
+    req.extend(w.into_vec());
+    req.extend(set_columns(4, &[PropTag::new(0x674A, pt::I8)]));
+    req.extend(query_rows(4, true, 100));
+    req.extend(open_message(0, 5, fi, ma));
+    ol.exec(req).await;
+    let table = ol.hs[4];
+    pending(&mut ol).await;
+    let before = e.state.store.modseq(acct).await.unwrap();
+
+    let mut w = Writer::new();
+    w.u8(id::SET_MESSAGE_READ_FLAG).u8(0).u8(5).u8(5).u8(0x60);
+    let out = ol.exec(w.into_vec()).await;
+    assert_eq!(out[2..7], [0, 0, 0, 0, 0], "{out:02x?}");
+    let mut notes = parse(&out[7..]);
+    notes.extend(pending(&mut ol).await);
+    assert_eq!(e.state.store.modseq(acct).await.unwrap(), before);
+    assert_eq!(of(&notes, reg), vec![(MESSAGE | MODIFIED, vec![fi, ma])], "{notes:?}");
+    assert_eq!(notes.iter().filter(|n| n.handle == table).map(|n| (n.event, n.ids[1])).collect::<Vec<_>>(), vec![(ROW_MODIFIED, ma)], "{notes:?}");
+    assert_eq!(notes.len(), 2, "no folder counts: {notes:?}");
+}
+
 /// Events keep their order: a change and then a move are Modified, then Moved.
 #[tokio::test]
 async fn a_change_then_a_move_are_told_in_that_order() {

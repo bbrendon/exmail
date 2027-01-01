@@ -1370,6 +1370,43 @@ fn write_after_preview(ctx: &Ctx, o: &mut Out, item: &Item, shape: &Shape, text:
     }
 }
 
+/// The reminder of a message: the stored properties, each written when the message has it (a reminder switched off too).
+async fn write_stored_reminder(ctx: &Ctx, o: &mut Out, item: &Item, shape: &Shape) {
+    const MEMBERS: [(&str, &str, u32, u16); 4] = [
+        ("item:reminderdueby", "t:ReminderDueBy", 0x8502, 0x0040),
+        ("item:reminderisset", "t:ReminderIsSet", 0x8503, 0x000B),
+        ("item:remindernexttime", "t:ReminderNextTime", 0x8560, 0x0040),
+        ("item:reminderminutesbeforestart", "t:ReminderMinutesBeforeStart", 0x8501, 0x0003),
+    ];
+    if !MEMBERS.iter().any(|m| shape.has(m.0, false)) {
+        return;
+    }
+    let overlay = ctx.store().item_overlay(ctx.aid(), item.id).await.unwrap_or_default();
+    if overlay.is_empty() {
+        return;
+    }
+    let keys = MEMBERS.map(|m| ex_store::NamedPropKey::Lid { guid: PSETID_COMMON, lid: m.2 });
+    let Ok(ids) = ctx.store().named_property_ids(ctx.aid(), &keys, false).await else { return };
+    for ((field, element, _, ptype), id) in MEMBERS.into_iter().zip(ids) {
+        let Some(id) = id else { continue };
+        if !shape.has(field, false) {
+            continue;
+        }
+        match crate::extprops::value_in(&overlay, id, ptype) {
+            Some(ex_rules::props::PropValue::Bool(v)) => o.bool_el(element, v),
+            Some(ex_rules::props::PropValue::I32(v)) => o.el(element, &v.to_string()),
+            Some(ex_rules::props::PropValue::SysTime(v)) => {
+                if let Some(t) = crate::extprops::datetime_of(v) {
+                    o.el(element, &ctx.tz.xsd(t));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+const PSETID_COMMON: uuid::Uuid = uuid::Uuid::from_u128(0x0006_2008_0000_0000_c000_0000_0000_0046);
+
 async fn write_message(ctx: &Ctx, o: &mut Out, item: &Item, shape: &Shape, eff: Option<(u32, bool)>) -> R<()> {
     let own_shape;
     let shape = match meeting_default(&item.item_class) {
@@ -1597,6 +1634,8 @@ async fn write_message(ctx: &Ctx, o: &mut Out, item: &Item, shape: &Shape, eff: 
         if request && shape.has("item:reminderminutesbeforestart", false) {
             o.el("t:ReminderMinutesBeforeStart", "15");
         }
+    } else {
+        write_stored_reminder(ctx, o, item, shape).await;
     }
     // Lab: DisplayCc and DisplayTo are written (empty) when the message has no such recipients.
     if has_doc && shape.has("item:displaycc", false) {

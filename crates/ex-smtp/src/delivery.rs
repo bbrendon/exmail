@@ -100,6 +100,10 @@ pub struct Forwarding {
     pub agent: crate::agent_loop::AgentStamp,
     /// The voting properties of a reply a MAPI client submitted (see [`Vote`]); only the arbitration branch reads them.
     pub vote: Option<Vote>,
+    /// The properties of a report item that its MIME does not carry: the delivered copy in a mailbox of the
+    /// organisation gets them. Exchange keeps the item's properties between its own mailboxes; like [`Vote`] they travel
+    /// next to the MIME.
+    pub item_props: Vec<ex_store::PropBlob>,
     /// The journal agent's memory of the message ([`crate::journal`]).
     pub journal: crate::journal::State,
     /// The message is one an inbox rule generated (tracking: `RECEIVE` of source `MAILBOXRULE` instead of `SUBMIT`).
@@ -928,7 +932,14 @@ pub async fn deliver(
             // always move, always categorize) overrides where the message is stored (`ShouldSkipMoveRule`).
             apply_conversation_action(state, id, &mut plan).await;
             // One save: the message is created and new, not also modified (lab).
-            let item = match ex_store::events::one_save(deliver_planned(state, id, &plan)).await {
+            let stored = ex_store::events::one_save(async {
+                let item = deliver_planned(state, id, &plan).await?;
+                match inb.forwarding.item_props.is_empty() {
+                    true => Ok(item),
+                    false => state.store.set_item_overlay(id, item.id, &inb.forwarding.item_props, &[]).await,
+                }
+            });
+            let item = match stored.await {
                 // The mailbox has this message already: the copy is dropped, for the sender a success. No rule action, meeting
                 // processing or automatic reply runs again.
                 Err(ex_store::Error::DuplicateDelivery) => {
@@ -1422,6 +1433,8 @@ pub async fn submit_with_history(
     let raw = full.as_slice();
     // The envelope sender: the represented mailbox for SendAs, the user for SendOnBehalf.
     let sender = if on_behalf { account.primary_address.clone() } else { from.clone() };
+    // A disposition report goes out with the null reverse path: nothing answers it (lab: no Return-Path of a sender).
+    let sender = if crate::receipts::is_mdn(raw) { String::new() } else { sender };
     let mut addrs: Vec<String> = recipients.iter().map(|r| r.trim().to_owned()).filter(|r| !r.is_empty()).collect();
     if addrs.is_empty() {
         for h in ["to", "cc", "bcc"] {

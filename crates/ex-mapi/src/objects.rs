@@ -36,6 +36,12 @@ pub struct ImportInfo {
     pub pcl: Vec<u8>,
     /// Handle of the upload context the import belongs to.
     pub collector: u32,
+    /// PidTagLastModificationTime of the client's version (a FILETIME).
+    pub time: u64,
+    /// ImportMessageChangeFlag_FailOnConflict.
+    pub fail_on_conflict: bool,
+    /// The message the upload changes, and the change number it was compared at.
+    pub compared: Option<(i64, i64)>,
 }
 
 pub struct FolderObj {
@@ -64,6 +70,8 @@ pub struct MsgObj {
     pub ro_mode: bool,
     /// Set for messages created through ICS import: the identity the client gave them.
     pub import: Option<ImportInfo>,
+    /// Emptied by an upload of the message ([`crate::rop_msg::scrub`]): it has what the client has written since.
+    pub scrubbed: bool,
     /// For the embedded message of an attachment: the handle of the message it belongs to and the attachment number.
     pub embedded_of: Option<(u32, u32)>,
     /// The properties of the embedded messages a client wrote for attachments of this message, by attachment number.

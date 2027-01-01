@@ -1,5 +1,6 @@
 //! Duplicate delivery detection: a message already delivered to a mailbox (same Message-ID, same Date) is not stored again.
 
+use ex_rules::props::{PropTag, PropValue, Style};
 use crate::store::Summary;
 use crate::{Error, Flags, Item, Result, Store};
 use chrono::{DateTime, TimeDelta, Utc};
@@ -86,6 +87,56 @@ impl Store {
     }
 }
 
+/// The properties delivery gives a message: who received it (the mailbox it was delivered to, as an
+/// `EX` participant, which a delivered message file does not name) and the read receipt it asks for.
+pub(crate) async fn set_delivery_props(tx: &mut crate::writer::WriteTx, account_id: i64, item_id: i64, flags: Flags) -> Result<()> {
+    let (address, name): (String, String) =
+        sqlx::query_as("SELECT primary_address, display_name FROM account WHERE id = ?").bind(account_id).fetch_one(&mut **tx).await?;
+    let name = if name.is_empty() { address.clone() } else { name };
+    // Lab: the DN of these properties is upper case.
+    let dn = ex_core::ids::legacy_dn(&address).to_ascii_uppercase();
+    let entry_id = PropValue::Binary(ex_rules::ids::address_book_entry_id(&dn));
+    let search_key = PropValue::Binary(format!("EX:{dn}\0").into_bytes());
+    let text = |s: &str| PropValue::Unicode(s.to_owned());
+    // (ReceivedBy id, ReceivedRepresenting id) of each member.
+    let members = [
+        ((0x003F, 0x0043), entry_id),
+        ((0x0040, 0x0044), text(&name)),
+        ((0x0051, 0x0052), search_key),
+        ((0x0075, 0x0077), text("EX")),
+        ((0x0076, 0x0078), text(&dn)),
+        ((0x5D07, 0x5D08), text(&address)),
+    ];
+    for ((by, representing), value) in members {
+        let mut w = ex_rules::wire::Writer::new();
+        value.write(&mut w, Style::Nspi);
+        let bytes = w.into_vec();
+        for id in [by, representing] {
+            sqlx::query("INSERT OR REPLACE INTO item_prop (item_id, tag, value) VALUES (?, ?, ?)")
+                .bind(item_id)
+                .bind(i64::from(PropTag::new(id, value.ptype()).0))
+                .bind(&bytes)
+                .execute(&mut **tx)
+                .await?;
+        }
+    }
+    // PidTagReadReceiptRequested and PidTagNonReceiptNotificationRequested (lab: both on a delivered message).
+    if flags.contains(Flags::READ_RECEIPT_PENDING) {
+        let mut w = ex_rules::wire::Writer::new();
+        PropValue::Bool(true).write(&mut w, Style::Nspi);
+        let bytes = w.into_vec();
+        for id in [0x0029, 0x0C06] {
+            sqlx::query("INSERT OR REPLACE INTO item_prop (item_id, tag, value) VALUES (?, ?, ?)")
+                .bind(item_id)
+                .bind(i64::from(PropTag::new(id, PropValue::Bool(true).ptype()).0))
+                .bind(&bytes)
+                .execute(&mut **tx)
+                .await?;
+        }
+    }
+    Ok(())
+}
+
 /// The refused copy's file, already written, is left to the garbage collector.
 pub(crate) async fn refuse(mut tx: crate::writer::WriteTx, hash: &str) -> Result<Error> {
     sqlx::query("INSERT OR REPLACE INTO blob_orphan (hash, at) VALUES (?, ?)").bind(hash).bind(Utc::now().timestamp()).execute(&mut *tx).await?;
@@ -96,6 +147,25 @@ pub(crate) async fn refuse(mut tx: crate::writer::WriteTx, hash: &str) -> Result
 #[cfg(test)]
 mod tests {
     use super::hash;
+
+    #[tokio::test]
+    async fn a_delivered_message_names_who_received_it_and_the_receipt_asked_for() {
+        use crate::{Flags, FolderRole, Store};
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).await.unwrap();
+        let a = store.create_account("a@example.test", "A", None).await.unwrap();
+        let inbox = store.folder_by_role(a.id, FolderRole::Inbox).await.unwrap().id;
+        let raw = b"From: b@remote.test\r\nTo: a@example.test\r\nSubject: s\r\n\r\nx\r\n";
+        let tags = async |flags: Flags| {
+            let item = store.append_delivered(a.id, inbox, raw, flags).await.unwrap();
+            store.item_overlay(a.id, item.id).await.unwrap().iter().map(|p| p.tag >> 16).collect::<Vec<_>>()
+        };
+        let plain = tags(Flags::default()).await;
+        assert!([0x003F, 0x0040, 0x0043, 0x0044, 0x0051, 0x0052, 0x0075, 0x0076, 0x0077, 0x0078, 0x5D07, 0x5D08].iter().all(|id| plain.contains(id)), "{plain:x?}");
+        assert!(!plain.contains(&0x0029));
+        let asked = tags(Flags::READ_RECEIPT_PENDING).await;
+        assert!(asked.contains(&0x0029) && asked.contains(&0x0C06), "{asked:x?}");
+    }
 
     #[test]
     fn hash_depends_on_id_case_and_folder() {

@@ -48,6 +48,11 @@ pub struct MeetingInfo {
     pub external: bool,
     /// The sender asks for an answer.
     pub response_requested: bool,
+    /// The names of the required and of the optional attendees of a request.
+    pub to_attendees: String,
+    pub cc_attendees: String,
+    /// `X-MICROSOFT-CDO-INTENDEDSTATUS` of the meeting.
+    pub intended_busy: Option<String>,
     /// `ReceivedRepresenting`: the mailbox this message is for when it sits in somebody else's mailbox (a
     /// resource delegate's copy of a request).
     pub represents: Option<String>,

@@ -321,7 +321,7 @@ fn filetime_of(t: chrono::DateTime<chrono::Utc>) -> u64 {
     (secs.max(0) as u64) * 10_000_000 + u64::from(t.timestamp_subsec_nanos() / 100)
 }
 
-fn datetime_of(ft: u64) -> Option<chrono::DateTime<chrono::Utc>> {
+pub fn datetime_of(ft: u64) -> Option<chrono::DateTime<chrono::Utc>> {
     let secs = (ft / 10_000_000) as i64 - 11_644_473_600;
     chrono::DateTime::from_timestamp(secs, ((ft % 10_000_000) * 100) as u32)
 }

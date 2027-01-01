@@ -1,11 +1,11 @@
 //! ICS upload (MS-OXCFXICS 3.3.5): the synchronization upload context ("collector") with its import ROPs, and
 //! FastTransfer destinations.
 //!
-//! A folder change is compared with the server's version (`rop_import_hierarchy`); an imported message change
-//! overwrites it (last writer wins). The imported SourceKey, ChangeKey and PredecessorChangeList are stored with
+//! An imported folder or message change is compared with the server's version (`rop_import_hierarchy`, `versus`). The imported SourceKey, ChangeKey and PredecessorChangeList are stored with
 //! the object so the client's identity for it stays stable, and the change number the store allocates is recorded in the collector's
 //! state so the next download does not send the client its own change back.
 
+use crate::read_flag;
 use crate::env::Env;
 use crate::fx::{FxParser, Tok, mk};
 use crate::ics::{pcl_merge, xid_local};
@@ -65,6 +65,44 @@ async fn resolve_item(env: &Env, key: &[u8]) -> Option<i64> {
         return Some(row);
     }
     env.store().item_by_source_key(env.account(), key).await.ok().flatten()
+}
+
+/// What the server's version of a message says about an imported change of it.
+enum Versus {
+    /// The server has every change of the client's: a stale copy.
+    Stale,
+    /// The client's change is taken, with this PredecessorChangeList.
+    Client(Vec<u8>),
+    /// Both changed it and the server's version stays, with this PredecessorChangeList.
+    Server(Vec<u8>),
+}
+
+// MapiMessage.PickConflictWinner: the later LastModificationTime, on a tie the greater change key. With
+// FailOnConflict a conflict is an error whichever is later.
+fn versus(guid: &uuid::Uuid, cur: &ex_store::IcsItem, info: &ImportInfo) -> Result<Versus, u32> {
+    let cn = cur.meta.change_cn;
+    let server = crate::ics::pcl_of(guid, &cur.meta, cn);
+    if crate::ics::pcl_covers(&server, &info.pcl) {
+        return Ok(Versus::Stale);
+    }
+    let union = crate::ics::pcl_union(&server, &info.pcl);
+    if crate::ics::pcl_covers(&info.pcl, &server) {
+        return Ok(Versus::Client(union));
+    }
+    if info.fail_on_conflict {
+        return Err(ec::SYNC_CONFLICT);
+    }
+    let server_time = chrono::DateTime::from_timestamp_millis(cur.meta.modified_ms).map_or(0, pv::filetime);
+    let server_key = crate::ics::change_key_of(guid, &cur.meta, cn);
+    Ok(if (info.time, &info.chg_key) > (server_time, &server_key) { Versus::Client(union) } else { Versus::Server(union) })
+}
+
+/// [`resolve_item`], taking the message of the folder when the key names several.
+async fn resolve_item_in(env: &Env, folder: i64, key: &[u8]) -> Option<i64> {
+    match env.store().item_by_source_key_in(env.account(), folder, key).await {
+        Ok(Some(row)) => Some(row),
+        _ => resolve_item(env, key).await,
+    }
 }
 
 async fn resolve_folder(env: &Env, key: &[u8]) -> Option<i64> {
@@ -150,33 +188,57 @@ impl EmsmdbSession {
             fail(w, rop, out_idx, EC_NULL_OBJECT);
             return Ok(());
         };
-        let Some(src_key) = binary_of(&vals, 0x65E0).filter(|k| !k.is_empty()) else {
+        // IcsContentUploadContext.ValidateMessageChangeParams: these four values in this order, a change key and a
+        // source key longer than 16 bytes; IcsUploadContext.MessageIdFromSourceKey: 22 bytes, a counter.
+        const HEADER: [u32; 4] = [0x65E0_0102, 0x3008_0040, 0x65E2_0102, 0x65E3_0102];
+        let in_order = vals.len() == HEADER.len() && vals.iter().zip(HEADER).all(|((t, _), want)| t.0 == want);
+        let header = in_order.then(|| (binary_of(&vals, 0x65E0), vals[1].1.clone(), binary_of(&vals, 0x65E2), binary_of(&vals, 0x65E3)));
+        let Some((Some(src_key), PropValue::SysTime(time), Some(chg_key), Some(pcl))) = header else {
             fail(w, rop, out_idx, ec::INVALID_PARAMETER);
             return Ok(());
         };
-        if !contents {
+        let numbered = src_key.len() == 22 && src_key[16..].iter().any(|b| *b != 0);
+        if !contents || flags & !0x50 != 0 || !(17..256).contains(&chg_key.len()) || !numbered || (!pcl.is_empty() && crate::ics::parse_pcl(&pcl).is_none()) {
             fail(w, rop, out_idx, ec::INVALID_PARAMETER);
             return Ok(());
         }
-        let info = ImportInfo { src_key: src_key.clone(), chg_key: binary_of(&vals, 0x65E2).unwrap_or_default(), pcl: binary_of(&vals, 0x65E3).unwrap_or_default(), collector };
-        let existing = match resolve_item(env, &src_key).await {
-            Some(row) => load_message(env, folder, row).await.ok(),
-            None => None,
-        };
+        let pcl = pcl_merge(&pcl, &chg_key);
+        let mut info = ImportInfo { src_key: src_key.clone(), chg_key, pcl, collector, time, fail_on_conflict: flags & 0x40 != 0, compared: None };
+        let account = env.account();
+        let mut existing = None;
+        // A key of an id of ours names its row, which may be gone by now.
+        let ours = crate::ics::parse_xid(&src_key).filter(|(g, _)| *g == env.identity.repl_guid).and_then(|(_, local)| item_from_mid(StoreId::new(crate::ids::LOCAL_REPLID, xid_local(local))));
+        let row = resolve_item_in(env, folder, &src_key).await.or(ours);
+        if let Some(row) = row {
+            let there = env.store().item(account, row).await.is_ok_and(|i| i.folder_id == folder);
+            if there {
+                existing = load_message(env, folder, row).await.ok();
+            } else if env.store().deleted_from_folder(account, folder, row).await.unwrap_or(false) {
+                // The folder's MidsetDeleted holds it: deleted or moved away meanwhile.
+                fail(w, rop, out_idx, ec::SYNC_OBJECT_DELETED);
+                return Ok(());
+            }
+        }
+        if let Some(row) = existing.as_ref().and_then(|m| m.item.as_ref()).map(|v| v.item.id) {
+            let Ok(cur) = env.store().item_ics(account, row).await else {
+                fail(w, rop, out_idx, EC_ERROR);
+                return Ok(());
+            };
+            match versus(&env.identity.repl_guid, &cur, &info) {
+                Ok(Versus::Stale) => {
+                    fail(w, rop, out_idx, ec::SYNC_IGNORE);
+                    return Ok(());
+                }
+                Ok(_) => info.compared = Some((row, cur.meta.change_cn)),
+                Err(code) => {
+                    fail(w, rop, out_idx, code);
+                    return Ok(());
+                }
+            }
+        }
         let mut m = match existing {
             Some(mut m) => {
-                let kind = crate::pim::kind_of(&m.class);
-                if m.associated || kind.is_none() {
-                    (m.atts, m.atts_dirty, m.next_attach) = (Vec::new(), true, 0);
-                    (m.recips, m.recips_dirty) = (Vec::new(), true);
-                } else if kind == Some(crate::pim::Kind::Appointment)
-                    && let Some(v) = &m.item
-                {
-                    // The attendees stay unless the client sends some: before 2026-12-16 appointments went to Outlook without
-                    // them, and what it still has of those must not empty the meeting.
-                    m.atts = crate::pim::unseen_files(&v.item.item_class, &v.item.props);
-                    (m.atts_dirty, m.next_attach) = (true, 0);
-                }
+                crate::rop_msg::scrub(env, &mut m).await;
                 m
             }
             None => {
@@ -199,7 +261,7 @@ impl EmsmdbSession {
                     atts_dirty: false,
                     next_attach: 0,
                     read_only: false, ro_mode: false,
-                    import: None,
+                    scrubbed: false, import: None,
                     embedded_of: None,
                     embedded: Default::default(), recip_cols: Vec::new(),
                 }
@@ -216,16 +278,40 @@ impl EmsmdbSession {
         Ok(())
     }
 
+    /// What the save of an imported message does with the server's version: `Ok(Some)` when it stays, with the
+    /// merged PredecessorChangeList stored and the client's content to be dropped. `info.pcl` takes the merge.
+    // A message changed again since the import is compared again.
+    pub(crate) async fn import_conflict(&mut self, env: &Env, info: &mut ImportInfo) -> Result<Option<i64>, u32> {
+        let Some((row, cn)) = info.compared else { return Ok(None) };
+        let (store, guid, account) = (env.store(), env.identity.repl_guid, env.account());
+        let cur = store.item_ics(account, row).await.map_err(|_| EC_NOT_FOUND)?;
+        let union = match versus(&guid, &cur, info)? {
+            Versus::Client(union) => {
+                info.pcl = union;
+                return Ok(None);
+            }
+            // The first comparison saw a change of the client's: a stale answer now means the server took it since.
+            Versus::Stale => crate::ics::pcl_of(&guid, &cur.meta, cur.meta.change_cn),
+            Versus::Server(union) => union,
+        };
+        tracing::debug!(row, cn, "ImportMessageChange: conflict, the server's version stays");
+        let key = crate::ics::change_key_of(&guid, &cur.meta, cur.meta.change_cn);
+        store.set_item_versions(account, row, &key, &union).await.map_err(|_| EC_ERROR)?;
+        Ok(Some(row))
+    }
+
     /// Called after an imported message was saved: keeps the client's identity and tells the collector which
     /// change numbers are the client's own.
     pub(crate) async fn after_import_save(&mut self, env: &Env, info: &ImportInfo, item_id: i64) {
         let store = env.store();
         let guid = env.identity.repl_guid;
         let Ok(it) = store.item_ics(env.account(), item_id).await else { return };
-        let chg = if info.chg_key.is_empty() { pv::xid(&guid, it.meta.change_cn.max(0) as u64) } else { info.chg_key.clone() };
-        let pcl = pcl_merge(&info.pcl, &chg);
-        if let Err(e) = store.set_item_identity(env.account(), item_id, &info.src_key, &chg, &pcl).await {
+        if let Err(e) = store.set_item_identity(env.account(), item_id, &info.src_key, &info.chg_key, &info.pcl).await {
             tracing::warn!(error = %e, "storing imported identity failed");
+        }
+        let time = info.time.checked_sub(116_444_736_000_000_000).and_then(|t| i64::try_from(t / 10_000).ok()).filter(|t| *t > 0);
+        if let Err(e) = store.set_item_times(env.account(), item_id, None, time).await {
+            tracing::warn!(error = %e, "storing imported time failed");
         }
         let fai = it.item.flags.contains(Flags::ASSOCIATED);
         if let Some(c) = self.collector_mut(info.collector) {
@@ -398,6 +484,7 @@ impl EmsmdbSession {
                 _ => Vec::new(),
             })
             .collect();
+        let mut partial = false;
         for k in keys {
             if hierarchy {
                 if let Some(fid) = resolve_folder(env, &k).await
@@ -405,16 +492,25 @@ impl EmsmdbSession {
                     && env.store().delete_folder(env.account(), fid).await.is_ok() {
                         self.folders_dirty = true;
                     }
-            } else if let Some(row) = resolve_item(env, &k).await {
-                let creator = env.is_creator(row).await;
-                if env.message_allows(root, creator, crate::rights::sd::DELETE, true)
-                    && let Ok(item) = env.store().item(env.account(), row).await
-                {
-                    let _ = crate::rop_folder::remove_message(env, &item, hard).await;
+            } else {
+                let mut done = false;
+                if let Some(row) = resolve_item_in(env, root, &k).await {
+                    let creator = env.is_creator(row).await;
+                    if env.message_allows(root, creator, crate::rights::sd::DELETE, true)
+                        && let Ok(item) = env.store().item(env.account(), row).await
+                        && item.folder_id == root
+                    {
+                        done = crate::rop_folder::remove_message(env, &item, hard).await.is_ok();
+                    }
                 }
+                partial |= !done;
             }
         }
-        ok(w, rop, in_idx);
+        if partial {
+            fail(w, rop, in_idx, ec::PARTIAL_COMPLETION);
+        } else {
+            ok(w, rop, in_idx);
+        }
         Ok(())
     }
 
@@ -493,7 +589,7 @@ impl EmsmdbSession {
         let size = r.u16()? as usize;
         let mut body = r.sub(size)?;
         let rop = id::SYNCHRONIZATION_IMPORT_READ_STATE_CHANGES;
-        let Some((collector, _, _)) = self.collector_at(hs, in_idx) else {
+        let Some((collector, folder, _)) = self.collector_at(hs, in_idx) else {
             fail(w, rop, in_idx, EC_NULL_OBJECT);
             return Ok(());
         };
@@ -504,13 +600,23 @@ impl EmsmdbSession {
             let n = body.u16()? as usize;
             let key = body.bytes(n)?.to_vec();
             let mark_read = body.u8()? != 0;
-            let Some(row) = resolve_item(env, &key).await else { continue };
+            let Some(row) = resolve_item_in(env, folder, &key).await else { continue };
             let Ok(it) = store.item(env.account(), row).await else { continue };
-            // FAI messages have no read state to import.
-            if it.flags.contains(Flags::ASSOCIATED) || it.flags.contains(Flags::SEEN) == mark_read {
+            // FAI messages
+            // have no read state.
+            if it.folder_id != folder || it.flags.contains(Flags::ASSOCIATED) {
                 continue;
             }
-            let flags = if mark_read { it.flags.with(Flags::SEEN) } else { it.flags.without(Flags::SEEN) };
+            let Ok(plan) = read_flag::plan(if mark_read { 0 } else { 0x04 }) else { continue };
+            if env.public {
+                let _ = store.set_public_read(env.access.user, row, mark_read).await;
+                continue;
+            }
+            let Ok(now) = read_flag::receipts(env, row, it.flags, &plan).await else { continue };
+            if now.contains(Flags::SEEN) == mark_read {
+                continue;
+            }
+            let flags = if mark_read { now.with(Flags::SEEN) } else { now.without(Flags::SEEN) };
             if store.set_flags(env.account(), row, flags, None).await.is_ok()
                 && let Ok(i) = store.item_ics(env.account(), row).await
             {
@@ -779,7 +885,7 @@ impl EmsmdbSession {
                             atts_dirty: false,
                             next_attach: 0,
                             read_only: false, ro_mode: false,
-                            import: None,
+                            scrubbed: false, import: None,
                             embedded_of: None,
                             embedded: Default::default(), recip_cols: Vec::new(),
                         };

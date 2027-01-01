@@ -263,7 +263,8 @@ pub async fn run_queue_with(state: AppState, opts: QueueOptions) -> anyhow::Resu
     queue::run_with(state, opts).await
 }
 
-pub use delivery::{SubmitError, Vote, store_size};
+pub use delivery::{Forwarding, SubmitError, Vote, store_size, submit_with_history};
+pub use queue::queue_dir;
 pub use tnef::{encode_vote as encode_tnef_vote, vote_of_mime};
 pub use moderation::{item_decision, Decision, item_option_data, item_options, item_vote, verb_option_data, verb_options};
 

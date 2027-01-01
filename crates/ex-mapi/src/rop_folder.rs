@@ -1,6 +1,7 @@
 //! Folder ROPs (MS-OXCFOLD): open, create, delete, move, copy, empty, tables, message moves and deletes.
 
 use crate::env::Env;
+use crate::read_flag;
 use crate::ids::StoreId;
 use crate::objects::{FolderObj, Obj};
 use crate::props::ec;
@@ -66,19 +67,6 @@ async fn remove_message_inner(env: &Env, it: &ex_store::Item, hard: bool) -> Res
     } else {
         env.store().delete_message(env.account(), it.id).await
     }
-}
-
-/// rfSuppressReceipt (0x01) drops both pending receipts, rfClearNotifyRead (0x20) / rfClearNotifyUnread (0x40) one each.
-/// Without these the read is answered by ex-smtp.
-pub(crate) fn clear_receipts(flags: Flags, rop_flags: u8) -> Flags {
-    let mut f = flags;
-    if rop_flags & 0x21 != 0 {
-        f = f.without(Flags::READ_RECEIPT_PENDING);
-    }
-    if rop_flags & 0x41 != 0 {
-        f = f.without(Flags::NOT_READ_RECEIPT_PENDING);
-    }
-    f
 }
 
 impl EmsmdbSession {
@@ -532,9 +520,11 @@ impl EmsmdbSession {
             fail(w, rop, idx, EC_NULL_OBJECT);
             return Ok(());
         };
-        let mut partial = false;
         let hard = rop == id::HARD_DELETE_MESSAGES;
-        for it in self.items_in(env, folder, &mids).await {
+        let found = self.items_in(env, folder, &mids).await;
+        // An id the folder does not hold leaves the operation incomplete.
+        let mut partial = found.len() < mids.len();
+        for it in found {
             let creator = env.is_creator(it.id).await;
             if !env.message_allows(folder, creator, sd::DELETE, true) {
                 fail(w, rop, idx, EC_ACCESS_DENIED);
@@ -608,12 +598,16 @@ impl EmsmdbSession {
             fail(w, rop, idx, EC_NULL_OBJECT);
             return Ok(());
         };
-        // rfClearReadFlag = 0x04. Read receipts (rfSuppressReceipt, rfGenerateReceiptOnly) are not generated here.
-        let clear = read_flags & 0x04 != 0;
+        if read_flags & !read_flag::FOLDER_FLAGS_SUPPORTED != 0 {
+            fail(w, rop, idx, ec::NOT_SUPPORTED);
+            return Ok(());
+        }
         let mut partial = false;
-        // An empty list means every message of the folder: only their ids and flags are read.
+        // An empty list means the messages of the folder the flags can change: only their ids and flags are read.
         let items: Vec<(i64, Flags)> = if mids.is_empty() {
-            env.store().listed_id_flags(env.account(), folder).await.unwrap_or_default()
+            let all = env.store().listed_id_flags(env.account(), folder).await.unwrap_or_default();
+            // (In a public folder the read state the restriction looks at is the user's, not in these flags.)
+            all.into_iter().filter(|(_, flags)| env.public || read_flag::selects(read_flags, *flags)).collect()
         } else {
             self.items_in(env, folder, &mids).await.into_iter().map(|it| (it.id, it.flags)).collect()
         };
@@ -624,17 +618,31 @@ impl EmsmdbSession {
                 fail(w, rop, idx, EC_ACCESS_DENIED);
                 return Ok(());
             }
+            // The flags of the request are the same for every message, so the first one fails the operation.
+            let plan = match read_flag::plan(read_flags) {
+                Ok(plan) => plan,
+                Err(code) => {
+                    fail(w, rop, idx, code);
+                    return Ok(());
+                }
+            };
             if env.public {
                 // Per-user read state in public folders.
-                if env.store().set_public_read(env.access.user, item, !clear).await.is_err() {
+                if let Some(read) = plan.read
+                    && env.store().set_public_read(env.access.user, item, read).await.is_err()
+                {
                     partial = true;
                 }
                 continue;
             }
-            let want = if clear { flags.without(Flags::SEEN) } else { flags.with(Flags::SEEN) };
-            let want = clear_receipts(want, read_flags);
-            if want != flags {
-                updates.push((item, want));
+            let Ok(flags) = read_flag::receipts(env, item, flags, &plan).await else {
+                partial = true;
+                continue;
+            };
+            if let Some(read) = plan.read
+                && read != flags.contains(Flags::SEEN)
+            {
+                updates.push((item, if read { flags.with(Flags::SEEN) } else { flags.without(Flags::SEEN) }));
             }
         }
         // The changes go in batches of one transaction each, not one transaction per message.

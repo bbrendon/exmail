@@ -116,8 +116,19 @@ async fn organizer_request_cancel_and_the_attendees_answer() {
     let inbox = wait_for(&e, bob, bob_inbox, |i| !i.is_empty()).await;
     assert!(inbox.iter().any(|i| i.item_class.starts_with("IPM.Schedule.Meeting.Request")), "request in Bob's Inbox: {:?}", inbox.iter().map(|i| &i.item_class).collect::<Vec<_>>());
 
-    // Bob accepts from the answer reaches Alice and updates her tracking.
+    // Delivery names the mailbox as who received it and whom it was received for (MapiMessage.SetReceivedByProps).
+    let request = inbox.iter().find(|i| i.item_class.starts_with("IPM.Schedule.Meeting.Request")).unwrap();
     let mut bol = Ol::start(&e, BOB).await;
+    let tags = [0x003F, 0x0043].map(|id| PropTag::new(id, crate::props::pt::BINARY));
+    let text = [0x0075, 0x0076, 0x0077, 0x0078, 0x5D07, 0x5D08].map(|id| PropTag::new(id, crate::props::pt::UNICODE));
+    let cols: Vec<PropTag> = tags.into_iter().chain(text).collect();
+    let dn = ex_core::ids::legacy_dn(BOB).to_ascii_uppercase();
+    let got = columns(&mut bol, bob_inbox, &request.item_class, &cols).await;
+    let entry = Some(PropValue::Binary(ex_rules::ids::address_book_entry_id(&dn)));
+    let s = |v: &str| Some(PropValue::Unicode(v.into()));
+    assert_eq!(got, [entry.clone(), entry, s("EX"), s(&dn), s("EX"), s(&dn), s(BOB), s(BOB)]);
+
+    // Bob accepts from the answer reaches Alice and updates her tracking.
     let bob_drafts = e.state.store.folder_by_role(bob, FolderRole::Drafts).await.unwrap().id;
     let btags = named(&mut bol, &[&nd::LID_GLOBAL_OBJECT_ID, &nd::LID_CLEAN_GLOBAL_OBJECT_ID]).await;
     let rc = send(
@@ -128,11 +139,18 @@ async fn organizer_request_cancel_and_the_attendees_answer() {
             (t::SUBJECT, PropValue::Unicode("Accepted: Planning".into())),
             (btags[0], PropValue::Binary(goid.clone())),
             (btags[1], PropValue::Binary(goid.clone())),
+            // Outlook writes the comment of an answer as HTML only.
+            (PropTag::new(0x1013, crate::props::pt::BINARY), PropValue::Binary(b"<html><head><style>p{}</style></head><body><p>Happy to join</p></body></html>".to_vec())),
         ],
         &[(0, 1, "Alice Example", ALICE)],
     )
     .await;
     assert_eq!(rc, 0, "response submit");
+    let alice_inbox = inbox_row(&e, alice).await;
+    let got = wait_for(&e, alice, alice_inbox, |i| i.iter().any(|m| m.item_class.starts_with("IPM.Schedule.Meeting.Resp"))).await;
+    let answer = got.iter().find(|m| m.item_class.starts_with("IPM.Schedule.Meeting.Resp")).expect("the answer in Alice's Inbox");
+    let doc = crate::mimeview::MimeDoc::parse_as(&e.state.store.item_content(answer).await.unwrap(), &answer.item_class);
+    assert!(doc.html.as_deref().unwrap_or_default().contains("Happy to join"), "{:?} {:?}", doc.html, doc.text);
     let mut tracked = Vec::new();
     for _ in 0..60 {
         tracked = calendar_of(&e, alice).await;
@@ -526,4 +544,154 @@ async fn a_request_carries_the_attachments_of_the_meeting() {
         assert_eq!(cal[0].attachments[0].name, "Pr\u{fc}fung.bin");
         assert_eq!(ex_assist::meeting::Attachment::from_pim(&cal[0].attachments[0]).data, data);
     }
+}
+
+/// The values of `cols` of the only message of class `class` in `folder`, as a client's contents table shows them.
+async fn columns(ol: &mut Ol<'_>, folder: i64, class: &str, cols: &[PropTag]) -> Vec<Option<PropValue>> {
+    let mut all = vec![t::MESSAGE_CLASS];
+    all.extend_from_slice(cols);
+    let mut req = open_folder(0, 1, fid_for_folder_row(folder));
+    req.extend(contents_table(1, 2, 0));
+    req.extend(set_columns(2, &all));
+    ol.exec(req).await;
+    let out = ol.exec(query_rows(2, true, 50)).await;
+    let (_, rows) = parse_rows(&out, &all);
+    let mine: Vec<_> = rows.iter().filter(|r| matches!(&r[0], crate::props::Cell::Value(PropValue::Unicode(c)) if c == class)).collect();
+    assert_eq!(mine.len(), 1, "one {class}");
+    mine[0][1..].iter().map(|c| if let crate::props::Cell::Value(v) = c { Some(v.clone()) } else { None }).collect()
+}
+
+/// Bob invites Alice; what Alice's Outlook reads of the request and of the tentative calendar item, and what stays of
+/// the meeting when Outlook writes the accepted item the way it does (a new item with the properties of the old one).
+#[tokio::test]
+async fn a_received_request_and_its_calendar_item_say_who_invited_and_survive_the_accept() {
+    let e = env().await;
+    let alice = account_id(&e, ALICE).await;
+    let bob = account_id(&e, BOB).await;
+    let mut bol = Ol::start(&e, BOB).await;
+    let bob_cal = e.state.store.folder_by_role(bob, FolderRole::Calendar).await.unwrap().id;
+    let times = named(&mut bol, &[&nd::LID_APPOINTMENT_START_WHOLE, &nd::LID_APPOINTMENT_END_WHOLE]).await;
+    let start = delivery(2031, 6, 6);
+    let rc = send(
+        &mut bol,
+        bob_cal,
+        vec![
+            (t::MESSAGE_CLASS, PropValue::Unicode("IPM.Appointment".into())),
+            (t::SUBJECT, PropValue::Unicode("Planning".into())),
+            (times[0], PropValue::SysTime(crate::pv::filetime(start))),
+            (times[1], PropValue::SysTime(crate::pv::filetime(start + Duration::hours(1)))),
+        ],
+        &[(0, 1, "Alice Example", ALICE)],
+    )
+    .await;
+    assert_eq!(rc, 0);
+    let cal = e.state.store.folder_by_role(alice, FolderRole::Calendar).await.unwrap().id;
+    let inbox = inbox_row(&e, alice).await;
+    assert_eq!(wait_for(&e, alice, cal, |i| !i.is_empty()).await.len(), 1);
+    wait_for(&e, alice, inbox, |i| !i.is_empty()).await;
+
+    let mut ol = Ol::start(&e, ALICE).await;
+    let n = named(&mut ol, &[&nd::LID_APPOINTMENT_STATE_FLAGS, &nd::LID_RESPONSE_STATUS, &nd::LID_F_INVITED]).await;
+    let response_requested = PropTag::new(0x0063, crate::props::pt::BOOLEAN);
+    let reply_requested = PropTag::new(0x0C17, crate::props::pt::BOOLEAN);
+    let organizer_name = PropTag::new(0x0042, crate::props::pt::UNICODE);
+    let organizer_address = PropTag::new(0x0065, crate::props::pt::UNICODE);
+    let cols = [n[0], n[1], response_requested, reply_requested, n[2], organizer_name, organizer_address];
+
+    let item = columns(&mut ol, cal, "IPM.Appointment", &cols).await;
+    assert_eq!(item[0], Some(PropValue::I32(3)), "a received meeting");
+    assert_eq!(item[1], Some(PropValue::I32(5)), "not responded");
+    assert_eq!(item[2], Some(PropValue::Bool(true)));
+    assert_eq!(item[3], Some(PropValue::Bool(true)));
+    assert_eq!(item[4], Some(PropValue::Bool(false)));
+    let Some(PropValue::Unicode(name)) = item[5].clone() else { panic!("organizer name") };
+    assert_eq!(item[6], Some(PropValue::Unicode(BOB.into())));
+
+    let request = columns(&mut ol, inbox, "IPM.Schedule.Meeting.Request", &cols).await;
+    assert_eq!(request[0], Some(PropValue::I32(3)));
+    assert_eq!(request[1], None, "a request has no response status");
+    assert_eq!(request[2], Some(PropValue::Bool(true)));
+    assert_eq!(request[3], Some(PropValue::Bool(true)));
+    assert_eq!(request[4], Some(PropValue::Bool(true)));
+
+    // Outlook accepts: a new calendar item with what it read, the organizer among its recipients; then the answer.
+    let goid_tags = named(&mut ol, &[&nd::LID_GLOBAL_OBJECT_ID]).await;
+    let goid = columns(&mut ol, cal, "IPM.Appointment", &goid_tags).await[0].clone().expect("global object id");
+    let old = e.state.store.items(alice, cal).await.unwrap()[0].clone();
+    e.state.store.delete_item(alice, old.id).await.unwrap();
+    let tags = named(&mut ol, &[&nd::LID_APPOINTMENT_START_WHOLE, &nd::LID_APPOINTMENT_END_WHOLE]).await;
+    let mut req = create_message(0, 1, fid_for_folder_row(cal));
+    req.extend(set_props(
+        1,
+        &[
+            (t::MESSAGE_CLASS, PropValue::Unicode("IPM.Appointment".into())),
+            (t::SUBJECT, PropValue::Unicode("Planning".into())),
+            (tags[0], PropValue::SysTime(crate::pv::filetime(start))),
+            (tags[1], PropValue::SysTime(crate::pv::filetime(start + Duration::hours(1)))),
+            (goid_tags[0], goid.clone()),
+            (n[0], PropValue::I32(3)),
+            (n[1], PropValue::I32(3)),
+            (response_requested, PropValue::Bool(true)),
+            (organizer_name, PropValue::Unicode(name.clone())),
+            (PropTag::new(0x0064, crate::props::pt::UNICODE), PropValue::Unicode("SMTP".into())),
+            (organizer_address, PropValue::Unicode(BOB.into())),
+        ],
+    ));
+    req.extend(recipients_with_flags(1, &[(1, name.as_str(), BOB, 3), (1, "Alice Example", ALICE, 1)]));
+    req.extend(save_changes(1, 1));
+    ol.exec(req).await;
+    let mine = calendar_of(&e, alice).await;
+    assert_eq!(mine.len(), 1);
+    assert!(mine[0].is_meeting && mine[0].is_received, "still a received meeting");
+    assert_eq!(mine[0].my_response, Some(ResponseStatus::Accepted));
+    assert_eq!(mine[0].organizer.as_ref().map(|o| o.email.as_str()), Some(BOB));
+    assert_eq!(mine[0].attendees.iter().map(|a| a.email.as_str()).collect::<Vec<_>>(), vec![ALICE], "the organizer row is no attendee");
+    let item = columns(&mut ol, cal, "IPM.Appointment", &cols).await;
+    assert_eq!(item[0], Some(PropValue::I32(3)));
+    assert_eq!(item[1], Some(PropValue::I32(3)));
+    assert_eq!(item[6], Some(PropValue::Unicode(BOB.into())));
+
+    let drafts = e.state.store.folder_by_role(alice, FolderRole::Drafts).await.unwrap().id;
+    let rc = send(
+        &mut ol,
+        drafts,
+        vec![(t::MESSAGE_CLASS, PropValue::Unicode("IPM.Schedule.Meeting.Resp.Pos".into())), (t::SUBJECT, PropValue::Unicode("Accepted: Planning".into())), (goid_tags[0], goid)],
+        &[(0, 1, name.as_str(), BOB)],
+    )
+    .await;
+    assert_eq!(rc, 0, "response submit");
+    let mut tracked = Vec::new();
+    for _ in 0..60 {
+        tracked = calendar_of(&e, bob).await;
+        if tracked[0].attendees[0].response == ResponseStatus::Accepted {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert_eq!(tracked[0].attendees[0].response, ResponseStatus::Accepted);
+    let bob_inbox = inbox_row(&e, bob).await;
+    let answers = wait_for(&e, bob, bob_inbox, |i| !i.is_empty()).await;
+    assert_eq!(answers.iter().map(|i| i.subject.as_str()).collect::<Vec<_>>(), vec!["Accepted: Planning"], "one prefix");
+}
+
+/// RopModifyRecipients with PidTagRecipientFlags, which marks the organizer's row.
+fn recipients_with_flags(idx: u8, rows: &[(u8, &str, &str, i32)]) -> Vec<u8> {
+    use crate::props::{Cell, Style, pt};
+    let cols = [PropTag::new(0x3001, pt::UNICODE), PropTag::new(0x3003, pt::UNICODE), t::RECIPIENT_FLAGS];
+    let mut w = Writer::new();
+    hdr(&mut w, id::MODIFY_RECIPIENTS, idx, None);
+    w.u16(cols.len() as u16);
+    for c in cols {
+        w.u32(c.0);
+    }
+    w.u16(rows.len() as u16);
+    for (i, (ty, name, addr, flags)) in rows.iter().enumerate() {
+        let mut row = Writer::new();
+        row.u16(0x0003 | 0x0008 | 0x0010 | 0x0200).utf16z(addr).utf16z(name);
+        row.u16(cols.len() as u16);
+        let cells = [Cell::Value(PropValue::Unicode((*name).into())), Cell::Value(PropValue::Unicode((*addr).into())), Cell::Value(PropValue::I32(*flags))];
+        crate::props::write_row(&mut row, &cols, &cells, Style::Rop);
+        w.u32(i as u32).u8(*ty).u16(row.len() as u16).bytes(row.as_slice());
+    }
+    w.into_vec()
 }

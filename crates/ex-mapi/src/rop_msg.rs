@@ -5,6 +5,7 @@
 //! into the RFC 5322 message, PIM-managed ones into the `ex-pim` model, everything else goes to the item overlay.
 
 use crate::env::Env;
+use crate::read_flag;
 use crate::ids::StoreId;
 use crate::mimeview::{Att, MimeDoc, Person};
 use crate::objects::{AttObj, MAX_ATTACHMENTS, MAX_RECIPIENTS, MsgObj, Obj};
@@ -49,6 +50,119 @@ fn default_class_for(folder_class: &str) -> &'static str {
         c if c.starts_with("ipf.stickynote") => "IPM.StickyNote",
         _ => "IPM.Note",
     }
+}
+
+/// Empties an open message an upload is about to write: the properties, the recipients and the attachments it had are
+/// gone from it, and come back only as the client writes them. Nothing is stored before the save.
+pub(crate) async fn scrub(env: &Env, m: &mut MsgObj) {
+    // The files of an appointment, contact or task Outlook was never shown are not its to remove.
+    let kept = match &m.item {
+        Some(v) if v.item.blob.is_none() => pim::unseen_files(&v.item.item_class, &v.item.props),
+        _ => Vec::new(),
+    };
+    let mut gone: Vec<u16> = msg_tags(env, m).await.into_iter().map(PropTag::id).collect();
+    gone.extend([view::id::FLAG_STATUS, view::id::ICON_INDEX, view::id::LAST_VERB]);
+    // Everything stored beside the message, listed or not.
+    gone.extend(m.item.iter().flat_map(|v| v.overlay.keys().copied()));
+    gone.extend(env.named.id_of(view::keywords_def()));
+    gone.retain(|id| !survives_scrub(*id));
+    gone.sort_unstable();
+    gone.dedup();
+    m.deleted = gone;
+    m.pending.clear();
+    (m.atts, m.atts_dirty, m.next_attach) = (kept, true, 0);
+    (m.recips, m.recips_dirty) = (Vec::new(), true);
+    m.embedded.clear();
+    m.scrubbed = true;
+    let Some(view) = m.item.as_ref() else { return };
+    // InitializeMessage: Importance, Priority, Sensitivity, no receipts asked for, and MSGFLAG_UNSENT until the client says.
+    let read = if view.item.flags.contains(Flags::SEEN) { MSGFLAG_READ } else { 0 };
+    let mut initial = vec![(0x0017, PropValue::I32(1)), (0x0026, PropValue::I32(0)), (0x0036, PropValue::I32(0)), (0x0029, PropValue::Bool(false)), (0x0023, PropValue::Bool(false))];
+    if !m.associated {
+        initial.push((0x0E07, PropValue::I32(read | MSGFLAG_UNSENT)));
+    }
+    if view.item.blob.is_some() {
+        let domain = env.identity.address.rsplit('@').next().unwrap_or_default();
+        initial.push((0x1035, PropValue::Unicode(format!("<{}@{domain}>", uuid::Uuid::new_v4().simple()))));
+        m.class = "IPM.Note".into();
+        initial.push((0x001A, PropValue::Unicode(m.class.clone())));
+    }
+    for (id, v) in initial {
+        m.deleted.retain(|d| *d != id);
+        m.pending.insert(id, v);
+    }
+}
+
+/// What stays on a scrubbed message: what the server computes (ids, keys, change numbers, sizes, creation time), the read
+/// state (a column of its own), the class (replaced, not removed), and the times the store cannot be without.
+fn survives_scrub(id: u16) -> bool {
+    is_computed(id) || crate::ics_sync::is_internal(id) || matches!(id, 0x001A | 0x0E07 | 0x0E69 | 0x0039)
+}
+
+/// Whether the client, having written a scrubbed message again, left its message file's content as it was.
+fn same_content(old: &MimeDoc, new: &MimeDoc) -> bool {
+    let person = |p: &Person| (if p.name.is_empty() { p.email.clone() } else { p.name.clone() }, p.email.to_ascii_lowercase());
+    let people = |l: &[Person]| l.iter().map(person).collect::<Vec<_>>();
+    let id = |s: &Option<String>| s.as_deref().map(|s| s.trim().trim_matches(['<', '>']).to_owned());
+    old.subject == new.subject
+        && old.from.as_ref().map(person) == new.from.as_ref().map(person)
+        && old.sender.as_ref().map(person) == new.sender.as_ref().map(person)
+        && people(&old.to) == people(&new.to)
+        && people(&old.cc) == people(&new.cc)
+        && people(&old.bcc) == people(&new.bcc)
+        && people(&old.reply_to) == people(&new.reply_to)
+        && old.text == new.text
+        && old.html == new.html
+        && old.attachments.len() == new.attachments.len()
+        && old.attachments.iter().zip(&new.attachments).all(|(a, b)| (&a.name, &a.data, a.inline, a.is_message, &a.content_id) == (&b.name, &b.data, b.inline, b.is_message, &b.content_id))
+        && id(&old.message_id) == id(&new.message_id)
+        && id(&old.in_reply_to) == id(&new.in_reply_to)
+        && id(&old.references) == id(&new.references)
+        && old.importance.unwrap_or(1) == new.importance.unwrap_or(1)
+        && old.sensitivity.unwrap_or(0) == new.sensitivity.unwrap_or(0)
+        && old.read_receipt_to.is_some() == new.read_receipt_to.is_some()
+        && old.date == new.date
+        && old.smime == new.smime
+}
+
+/// Whether the client wrote back the bodies it was given: each one it wrote is the one the message shows.
+async fn same_bodies(env: &Env, m: &mut MsgObj) -> bool {
+    let mut sent = false;
+    for (id, ptype) in [(0x1000, pt::UNICODE), (0x1013, pt::BINARY), (crate::rtf::RTF, pt::BINARY)] {
+        let Some(v) = m.pending.get(&id).cloned() else { continue };
+        let tag = PropTag::new(id, ptype);
+        let Some(view) = m.item.as_mut() else { return false };
+        let shown = view.get(env, tag).await;
+        let text = |v: Option<PropValue>| match v {
+            Some(PropValue::Unicode(s)) => Some(s.replace("\r\n", "\n").trim_end_matches('\0').to_owned().into_bytes()),
+            Some(PropValue::Binary(b)) => Some(b),
+            _ => None,
+        };
+        if text(pv::coerce(&v, tag, env.cpid)) != text(shown) {
+            return false;
+        }
+        sent = true;
+    }
+    sent
+}
+
+/// `SetReadFlag` of a stored message: its receipts, then its read state. Returns the message as it is afterwards.
+async fn set_stored_read_flag(env: &Env, item: i64, plan: &read_flag::Plan) -> Result<ex_store::Item, u32> {
+    let it = env.store().item(env.account(), item).await.map_err(|_| EC_NOT_FOUND)?;
+    let now = read_flag::receipts(env, item, it.flags, plan).await?;
+    let mut it = env.store().item(env.account(), item).await.map_err(|_| EC_ERROR)?;
+    it.flags = now;
+    let Some(read) = plan.read.filter(|read| *read != now.contains(Flags::SEEN)) else {
+        return Ok(it);
+    };
+    let want = if read { now.with(Flags::SEEN) } else { now.without(Flags::SEEN) };
+    // In a public folder the read state is the user's own (`MapiMessage.SetReadFlag` with per-user tracking).
+    if env.public {
+        env.store().set_public_read(env.access.user, item, read).await.map_err(|_| EC_ERROR)?;
+        it.flags = want;
+        return Ok(it);
+    }
+    env.store().set_flags(env.account(), item, want, None).await.map_err(|_| EC_ERROR)
 }
 
 /// The value of a property of an open message: pending edits first, then the stored message.
@@ -537,7 +651,7 @@ impl EmsmdbSession {
             next_attach: 0,
             read_only,
             ro_mode: false,
-            import: None,
+            scrubbed: false, import: None,
             embedded_of: Some((parent, num)),
             embedded: Default::default(), recip_cols: Vec::new(),
         };
@@ -704,7 +818,7 @@ impl EmsmdbSession {
             atts_dirty: false,
             next_attach: 0,
             read_only: false, ro_mode: false,
-            import: None,
+            scrubbed: false, import: None,
             embedded_of: None,
             embedded: Default::default(), recip_cols: Vec::new(),
         };
@@ -786,7 +900,7 @@ impl EmsmdbSession {
             self.objects.insert(h, Obj::Message(m));
             return res;
         }
-        let import = m.import.clone();
+        let mut import = m.import.clone();
         let denied = match &m.item {
             Some(v) if !env.access.full => {
                 let creator = env.is_creator(v.item.id).await;
@@ -798,11 +912,31 @@ impl EmsmdbSession {
             Err(EC_ERROR)
         } else if m.read_only || denied {
             Err(EC_ACCESS_DENIED)
+        } else if let Some(row) = match import.as_mut() {
+            Some(info) => match self.import_conflict(env, info).await {
+                Ok(server) => server,
+                Err(code) => {
+                    self.objects.insert(h, Obj::Message(m));
+                    return Err(code);
+                }
+            },
+            None => None,
+        } {
+            // The handle holds the server's message from here on.
+            if let Ok(server) = load_message(env, m.folder, row).await {
+                *m = server;
+            }
+            m.import = None;
+            import = None;
+            Ok(row)
         } else if !m.is_dirty() {
             m.item.as_ref().map(|v| v.item.id).ok_or(EC_ERROR)
         } else {
             save_inner(env, &mut m).await
         };
+        if res.is_ok() {
+            m.import = None;
+        }
         self.objects.insert(h, Obj::Message(m));
         if let (Ok(item_id), Some(info)) = (&res, import) {
             self.after_import_save(env, &info, *item_id).await;
@@ -951,53 +1085,57 @@ impl EmsmdbSession {
         Ok(())
     }
 
+    // DeferredErrors (`MapiAccessor.SetReadFlag`), so what `MapiMessage.SetReadFlag` refuses is not reported. Its
+    // `hasChanged` compares flags read before the deferred call is made: the lab answers 0 in every case.
     async fn rop_set_message_read_flag(&mut self, env: &Env, r: &mut Reader<'_>, hs: &mut [u32], w: &mut Writer) -> WireResult<()> {
         let _logon = r.u8()?;
         let resp_idx = r.u8()?;
         let in_idx = r.u8()?;
         let flags = r.u8()?;
+        // A public logon names the message's long-term id as well.
+        if env.public {
+            r.skip(24)?;
+        }
         let rop = id::SET_MESSAGE_READ_FLAG;
         let Some((_, m)) = self.msg_at(hs, in_idx) else {
             fail(w, rop, resp_idx, EC_NULL_OBJECT);
             return Ok(());
         };
-        let Some(item) = m.item.as_ref().map(|v| v.item.clone()) else {
-            fail(w, rop, resp_idx, EC_NOT_FOUND);
+        if flags & !read_flag::MESSAGE_FLAGS_SUPPORTED != 0 {
+            fail(w, rop, resp_idx, ec::NOT_SUPPORTED);
+            return Ok(());
+        }
+        // An embedded message has no read state or receipts of its own here.
+        let plan = read_flag::plan(flags).ok().filter(|_| m.embedded_of.is_none());
+        let Some(plan) = plan else {
+            ok(w, rop, resp_idx);
+            w.u8(0);
             return Ok(());
         };
-        // rfClearReadFlag (0x04) marks unread; everything else marks read.
-        let want = if flags & 0x04 != 0 { item.flags.without(Flags::SEEN) } else { item.flags.with(Flags::SEEN) };
-        let want = crate::rop_folder::clear_receipts(want, flags);
-        let changed = want != item.flags;
-        if changed {
-            // In a public folder the read state is the user's own (`MapiMessage.SetReadFlag` with per-user tracking).
-            let res = if env.public {
-                match env.store().set_public_read(env.access.user, item.id, want.contains(Flags::SEEN)).await {
-                    Ok(()) => env.store().item(env.account(), item.id).await.map(|mut it| {
-                        it.flags = want;
-                        it
-                    }),
-                    Err(e) => Err(e),
-                }
-            } else {
-                env.store().set_flags(env.account(), item.id, want, None).await
-            };
-            match res {
-                Ok(it) => {
-                    if let Some(Obj::Message(m)) = self.handle_at(hs, in_idx).and_then(|h| self.objects.get_mut(&h))
-                        && let Some(v) = m.item.as_mut()
-                    {
-                        v.item = it;
-                    }
-                }
-                Err(_) => {
-                    fail(w, rop, resp_idx, EC_ERROR);
-                    return Ok(());
+        let Some(item) = m.item.as_ref().map(|v| v.item.id) else {
+            // A new message: only its read state is set, and the save stores it (`Message.SetIsRead`).
+            if let Some(read) = plan.read {
+                m.pending.insert(0x0E69, PropValue::Bool(read));
+                if let Some(PropValue::I32(f)) = m.pending.get_mut(&0x0E07) {
+                    *f = if read { *f | MSGFLAG_READ } else { *f & !MSGFLAG_READ };
                 }
             }
+            ok(w, rop, resp_idx);
+            w.u8(0);
+            return Ok(());
+        };
+        match set_stored_read_flag(env, item, &plan).await {
+            Ok(it) => {
+                if let Some(Obj::Message(m)) = self.handle_at(hs, in_idx).and_then(|h| self.objects.get_mut(&h))
+                    && let Some(v) = m.item.as_mut()
+                {
+                    v.item = it;
+                }
+                ok(w, rop, resp_idx);
+                w.u8(0);
+            }
+            Err(code) => fail(w, rop, resp_idx, code),
         }
-        ok(w, rop, resp_idx);
-        w.u8(u8::from(changed));
         Ok(())
     }
 
@@ -1199,6 +1337,51 @@ impl EmsmdbSession {
         out
     }
 
+    /// The MIME of a disposition report a client submits (a read receipt Outlook answers itself).
+    async fn report_mime(&mut self, env: &Env, h: u32, account: &ex_store::Account, class: &str) -> (Vec<u8>, Vec<ex_store::PropBlob>) {
+        let recips = match self.objects.get(&h) {
+            Some(Obj::Message(m)) => m.recips.iter().filter(|r| !r.email.is_empty()).map(|r| (r.name.clone(), r.email.clone())).collect(),
+            _ => Vec::new(),
+        };
+        let text = |id| PropTag::new(id, pt::UNICODE);
+        let bin = |id| PropTag::new(id, pt::BINARY);
+        let time = |id| PropTag::new(id, pt::SYSTIME);
+        let tags = [text(0x0037), text(0x0070), text(0x0049), text(0x0E1D), time(0x004E), time(0x0032), bin(0x0071), text(0x1042), text(0x1039), text(0x1046), bin(0x0025), text(0x1000)];
+        let v = self.read_values(env, crate::rop_prop::Target::Message(h), &tags).await;
+        let s = |i: usize| text_of(v[i].as_ref()).filter(|s| !s.is_empty());
+        let t = |i: usize| match v[i] {
+            Some(PropValue::SysTime(ft)) => pv::from_filetime(ft),
+            _ => None,
+        };
+        let b = |i: usize| match &v[i] {
+            Some(PropValue::Binary(b)) if !b.is_empty() => Some(b.clone()),
+            _ => None,
+        };
+        let report = ex_smtp::receipts::Report {
+            reader_name: account.display_name.clone(),
+            reader_addr: account.primary_address.clone(),
+            to: recips,
+            not_read: class.to_ascii_uppercase().ends_with(".IPNNRN"),
+            subject: s(0).unwrap_or_default(),
+            topic: s(2).or_else(|| s(1)).or_else(|| s(3)).unwrap_or_default(),
+            original_subject: s(2).or_else(|| s(3)).unwrap_or_default(),
+            sent: t(4),
+            reported: t(5),
+            thread_index: b(6),
+            in_reply_to: s(7),
+            references: s(8),
+            original_message_id: s(9),
+            parent_key: b(10),
+            body: s(11),
+        };
+        // The rest of what Outlook wrote on the report, which the delivered copy keeps (lab: the same submission).
+        let kept = [time(0x0055), text(0x0072), text(0x0073), text(0x0074), text(0x0080), text(0x0081), text(0x1001), PropTag::new(0x0029, pt::BOOLEAN), PropTag::new(0x0023, pt::BOOLEAN)];
+        let values = self.read_values(env, crate::rop_prop::Target::Message(h), &kept).await;
+        let mut props = report.item_props();
+        props.extend(kept.iter().zip(values).filter_map(|(t, v)| v.map(|v| ex_smtp::receipts::blob(t.id(), &v))));
+        (ex_smtp::receipts::report_message(&report), props)
+    }
+
     /// Saves the message, hands it to the outbound queue and files it in Sent Items (or drops it). When it drops a
     /// message (DeleteAfterSubmit) it returns what TransportSend answers, read before the message goes.
     async fn submit(&mut self, env: &Env, h: u32, submitted: chrono::DateTime<chrono::Utc>, may_defer: bool) -> Result<Option<Vec<(PropTag, PropValue)>>, u32> {
@@ -1276,6 +1459,12 @@ impl EmsmdbSession {
         let item = env.store().item(env.account(), item_id).await.map_err(|_| EC_NOT_FOUND)?;
         let raw = env.store().item_content(&item).await.map_err(|_| EC_ERROR)?;
         let account = env.account_record().await.ok_or(EC_ERROR)?;
+        // A report the client submitted (ObjectClass.IsMdn) is converted
+        // from its properties, not from the message file.
+        let (raw, report_props) = match ex_smtp::receipts::is_mdn_class(&class) {
+            true => self.report_mime(env, h, &account, &class).await,
+            false => (raw, Vec::new()),
+        };
         // The voting reply of a moderator carries PidLidVerbResponse and PidTagReportTag to the arbitration
         // mailbox in the TNEF of the submission (`SubmissionItemBase.CopyContentTo`); here they travel in process.
         let vote = {
@@ -1286,7 +1475,14 @@ impl EmsmdbSession {
             });
             response.map(|response| ex_smtp::Vote { response, report_tag: if let Some(PropValue::Binary(b)) = ov.get(&0x0031) { b.clone() } else { Vec::new() } })
         };
-        let sent = ex_smtp::submit_vote(&env.state, &account, &raw, &recipients, vote).await.map_err(|e| {
+        let sent = match report_props.is_empty() {
+            true => ex_smtp::submit_vote(&env.state, &account, &raw, &recipients, vote).await,
+            false => {
+                let forwarding = ex_smtp::Forwarding { item_props: report_props, ..Default::default() };
+                ex_smtp::submit_with_history(&env.state, &account, &raw, &recipients, Vec::new(), forwarding).await
+            }
+        }
+        .map_err(|e| {
             tracing::info!(error = ?e, "MAPI submit refused");
             match e {
                 ex_smtp::SubmitError::SendAsDenied => EC_SEND_AS_DENIED,
@@ -1400,17 +1596,28 @@ impl EmsmdbSession {
 
 // ---- loading and saving ---------------------------------------------------------------------------------------
 
-/// The recipient table of a calendar item: its attendees (required as To, optional as Cc, resources as Bcc).
-// The recipient table of a calendar item holds its attendees (MS-OXOCAL 2.2.4.9 PidTagRecipientType).
+/// PidTagRecipientFlags of the organizer's row (`RecipientFlags.Sendable | RecipientFlags.Organizer`).
+const ORGANIZER_RECIPIENT_FLAGS: i32 = 0x1 | 0x2;
+
+/// The recipient table of a calendar item: a meeting's organizer, then its attendees (required as To, optional as Cc,
+/// resources as Bcc).
 pub(crate) fn attendee_recips(c: &ex_pim::CalendarItem) -> Vec<Recip> {
     use ex_pim::{AttendeeKind, ResponseStatus};
-    c.attendees
+    let organizer = c.organizer.as_ref().filter(|o| c.eas_meeting_status() != 0 && !o.email.is_empty());
+    let first = organizer.map(|o| Recip {
+        extra: PropMap::from([(0x5FFD, PropValue::I32(ORGANIZER_RECIPIENT_FLAGS))]),
+        row_id: 0,
+        rtype: RCPT_TO,
+        name: if o.name.is_empty() { o.email.clone() } else { o.name.clone() },
+        email: o.email.clone(),
+    });
+    let rest = c
+        .attendees
         .iter()
-        .filter(|a| a.response != ResponseStatus::Organizer && !a.email.is_empty())
-        .enumerate()
-        .map(|(i, a)| Recip {
+        .filter(|a| a.response != ResponseStatus::Organizer && !a.email.is_empty() && organizer.is_none_or(|o| !o.email.eq_ignore_ascii_case(&a.email)))
+        .map(|a| Recip {
             extra: attendee_track_props(c, a),
-            row_id: i as u32,
+            row_id: 0,
             rtype: match a.kind {
                 AttendeeKind::Required => RCPT_TO,
                 AttendeeKind::Optional => RCPT_CC,
@@ -1418,8 +1625,8 @@ pub(crate) fn attendee_recips(c: &ex_pim::CalendarItem) -> Vec<Recip> {
             },
             name: a.name.clone(),
             email: a.email.clone(),
-        })
-        .collect()
+        });
+    first.into_iter().chain(rest).enumerate().map(|(i, r)| Recip { row_id: i as u32, ..r }).collect()
 }
 
 /// The tracking properties of an attendee's recipient row on the organizer's item: PidTagRecipientTrackStatus (the
@@ -1450,6 +1657,13 @@ fn set_attendees(props: &mut serde_json::Value, recips: &[Recip]) {
     let old = std::mem::take(&mut c.attendees);
     c.attendees = old.iter().filter(|a| a.response == ResponseStatus::Organizer).cloned().collect();
     for r in recips.iter().filter(|r| !r.email.is_empty()) {
+        // The organizer's row is no attendee; it names the organizer of an item that does not.
+        if matches!(r.extra.get(&0x5FFD), Some(PropValue::I32(f)) if f & 0x2 != 0) {
+            if c.organizer.is_none() {
+                c.organizer = Some(ex_pim::Person { name: r.name.clone(), email: r.email.clone() });
+            }
+            continue;
+        }
         if c.attendees.iter().any(|a| a.email.eq_ignore_ascii_case(&r.email)) {
             continue;
         }
@@ -1483,12 +1697,12 @@ pub(crate) async fn load_message(env: &Env, folder: i64, row: i64) -> Result<Msg
         // Every modified occurrence of a series is an embedded-message attachment of the series.
         atts = pim::exception_attachments(&view.item.props);
         atts.extend(pim::file_attachments(&class, &view.item.props, atts.len() as u32));
-    }
-    if view.item.blob.is_none() {
-        atts.extend(pim::contact_photo_attachments(&class, &view.item.props));
+    } else if view.item.blob.is_none() && matches!(pim::kind_of(&class), Some(pim::Kind::Contact | pim::Kind::Task)) {
+        atts = pim::contact_photo_attachments(&class, &view.item.props);
+        atts.extend(pim::file_attachments(&class, &view.item.props, atts.len() as u32));
     }
     let next_attach = atts.len() as u32;
-    Ok(MsgObj { folder, item: Some(view), class, associated, pending: PropMap::new(), deleted: Vec::new(), recips, recips_dirty: false, atts, atts_dirty: false, next_attach, read_only: false, ro_mode: false, import: None, embedded_of: None, embedded: Default::default(), recip_cols: Vec::new() })
+    Ok(MsgObj { folder, item: Some(view), class, associated, pending: PropMap::new(), deleted: Vec::new(), recips, recips_dirty: false, atts, atts_dirty: false, next_attach, read_only: false, ro_mode: false, import: None, scrubbed: false, embedded_of: None, embedded: Default::default(), recip_cols: Vec::new() })
 }
 
 /// Finds a directory recipient by its legacy DN: the DN of one of its addresses, or an `x500:` proxy address (the DN
@@ -1640,6 +1854,14 @@ async fn save_inner(env: &Env, m: &mut MsgObj) -> Result<i64, u32> {
             flags = flags.with(Flags::DRAFT);
         }
     }
+    for id in &deleted {
+        match *id {
+            view::id::FLAG_STATUS => flags = flags.with_follow_up(0),
+            view::id::ICON_INDEX | view::id::LAST_VERB if m.scrubbed => flags = flags.without(Flags::ANSWERED).without(Flags::FORWARDED),
+            x if Some(x) == keywords_id => keywords.retain(|k| view::is_protocol_keyword(k)),
+            _ => {}
+        }
+    }
     for (id, v) in &pending {
         match *id {
             0x0E07 => {
@@ -1668,19 +1890,19 @@ async fn save_inner(env: &Env, m: &mut MsgObj) -> Result<i64, u32> {
                 _ => {}
             },
             x if Some(x) == keywords_id => {
-                keywords = match v {
+                // The client is not shown the protocol keywords (`$MDNSent`), so its list says nothing about them.
+                keywords.retain(|k| view::is_protocol_keyword(k));
+                let sent: Vec<String> = match v {
                     PropValue::MvUnicode(l) => l.iter().take(1000).cloned().collect(),
                     PropValue::MvStr8(l) => l.iter().take(1000).map(|b| String::from_utf8_lossy(b).into_owned()).collect(),
                     _ => Vec::new(),
                 };
+                for k in sent {
+                    if !keywords.contains(&k) {
+                        keywords.push(k);
+                    }
+                }
             }
-            _ => {}
-        }
-    }
-    for id in &deleted {
-        match *id {
-            view::id::FLAG_STATUS => flags = flags.with_follow_up(0),
-            x if Some(x) == keywords_id => keywords.clear(),
             _ => {}
         }
     }
@@ -1709,6 +1931,15 @@ async fn save_inner(env: &Env, m: &mut MsgObj) -> Result<i64, u32> {
             Some(v) => v.doc(env).await.map(|d| (*d).clone()).unwrap_or_default(),
             None => MimeDoc::default(),
         };
+        // What a scrubbed message had, to leave its file alone when the client wrote it all as it was.
+        let before = m.scrubbed.then(|| doc.clone());
+        let bodies_kept = m.scrubbed && same_bodies(env, m).await;
+        if m.scrubbed {
+            (doc.from, doc.sender, doc.importance, doc.sensitivity) = (None, None, None, None);
+            (doc.message_id, doc.in_reply_to, doc.references, doc.read_receipt_to) = (None, None, None, None);
+            doc.reply_to.clear();
+            doc.subject.clear();
+        }
         for id in pending.keys().chain(deleted.iter()) {
             if is_mime_managed(*id) {
                 content_dirty = true;
@@ -1903,6 +2134,14 @@ async fn save_inner(env: &Env, m: &mut MsgObj) -> Result<i64, u32> {
                 props_json = Some(props);
             }
         }
+        if let Some(old) = before {
+            if bodies_kept {
+                (doc.text, doc.html) = (old.text.clone(), old.html.clone());
+            }
+            if same_content(&old, &doc) {
+                content_dirty = false;
+            }
+        }
         if content_dirty {
             raw = Some(doc.build(prev_raw.as_deref()));
         }
@@ -1920,14 +2159,19 @@ async fn save_inner(env: &Env, m: &mut MsgObj) -> Result<i64, u32> {
             pim_set.insert(0x0037, PropValue::Unicode(format!("{prefix}{norm}")));
             consumed.extend([0x0E1D, 0x003D].into_iter().filter(|i| pending.contains_key(i)));
         }
-        let applied = pim::apply(&class, &prev_subject, &prev_props, &pim_set, &deleted, &env.named);
+        // Several properties name one field of the item; one the client wrote is not removed by another it did not.
+        let mut pim_deleted = deleted.clone();
+        if m.scrubbed {
+            pim::keep_written_fields(&mut pim_deleted, &pim_set, &env.named);
+        }
+        let applied = pim::apply(&class, &prev_subject, &prev_props, &pim_set, &pim_deleted, &env.named);
         subject = Some(applied.subject);
         let mut applied_props = applied.props;
         if kind == Some(pim::Kind::Appointment) {
             pim::apply_exception_messages(&mut applied_props, &m.atts, &m.embedded, &env.named);
-            if m.atts_dirty {
-                pim::set_file_attachments(&mut applied_props, &m.atts);
-            }
+        }
+        if m.atts_dirty {
+            pim::set_file_attachments(&class, &mut applied_props, &m.atts);
         }
         if (m.recips_dirty || is_new) && kind == Some(pim::Kind::Appointment) {
             set_attendees(&mut applied_props, &m.recips);
@@ -2055,6 +2299,7 @@ async fn save_inner(env: &Env, m: &mut MsgObj) -> Result<i64, u32> {
     m.deleted.clear();
     m.recips_dirty = false;
     m.atts_dirty = false;
+    m.scrubbed = false;
     Ok(id)
 }
 

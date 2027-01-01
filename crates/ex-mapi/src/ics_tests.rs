@@ -1602,11 +1602,12 @@ async fn upload_change(e: &Env, c: &mut Cl<'_>, acct: i64, fid: StoreId, row: i6
     let mut w = Writer::new();
     w.u8(id::SYNCHRONIZATION_IMPORT_MESSAGE_CHANGE).u8(0).u8(2).u8(3).u8(0);
     let n = mid_for_item_row(row).globcnt;
+    let (chg, pcl) = outlook_version(e, acct, &pv::xid(&g, n), n + change).await;
     let vals = [
         (0x65E0u16, PropValue::Binary(pv::xid(&g, n))),
         (0x3008, PropValue::SysTime(pv::filetime(chrono::Utc::now()))),
-        (0x65E2, PropValue::Binary(pv::xid(&g, n + change))),
-        (0x65E3, PropValue::Binary(pv::pcl(&g, n + change))),
+        (0x65E2, PropValue::Binary(chg)),
+        (0x65E3, PropValue::Binary(pcl)),
     ];
     w.u16(vals.len() as u16);
     for (i, v) in &vals {
@@ -1652,6 +1653,23 @@ async fn upload_change(e: &Env, c: &mut Cl<'_>, acct: i64, fid: StoreId, row: i6
     c.ok(w.into_vec()).await;
 }
 
+/// The change key and PredecessorChangeList Outlook uploads a change with: its own replica's entry added to the
+/// PCL of the copy it has.
+async fn outlook_version(e: &Env, acct: i64, key: &[u8], change: u64) -> (Vec<u8>, Vec<u8>) {
+    let g = guid_of(e, acct);
+    let store = &e.state.store;
+    let chg = pv::xid(&Uuid::from_u128(0x3204_901E_5463_B54B_8915_FE9F_AD0B_947A), change);
+    let had = match store.item_by_source_key(acct, key).await.unwrap() {
+        Some(row) => {
+            let it = store.item_ics(acct, row).await.unwrap();
+            crate::ics::pcl_of(&g, &it.meta, it.meta.change_cn)
+        }
+        None => Vec::new(),
+    };
+    let pcl = crate::ics::pcl_merge(&had, &chg);
+    (chg, pcl)
+}
+
 /// Uploads an item the way Outlook in cached mode does (seen on the wire): ImportMessageChange, then CreateAttachment,
 /// SetProperties and SaveChangesAttachment for every file it has (content = name), then the properties of the item.
 #[allow(clippy::too_many_arguments)]
@@ -1663,11 +1681,12 @@ async fn upload_with_files(e: &Env, c: &mut Cl<'_>, acct: i64, folder: i64, key:
     c.ok(w.into_vec()).await;
     let mut w = Writer::new();
     w.u8(id::SYNCHRONIZATION_IMPORT_MESSAGE_CHANGE).u8(0).u8(2).u8(3).u8(0);
+    let (chg, pcl) = outlook_version(e, acct, &pv::xid(&g, key), change).await;
     let vals = [
         (0x65E0u16, PropValue::Binary(pv::xid(&g, key))),
         (0x3008, PropValue::SysTime(pv::filetime(chrono::Utc::now()))),
-        (0x65E2, PropValue::Binary(pv::xid(&g, change))),
-        (0x65E3, PropValue::Binary(pv::pcl(&g, change))),
+        (0x65E2, PropValue::Binary(chg)),
+        (0x65E3, PropValue::Binary(pcl)),
     ];
     w.u16(vals.len() as u16);
     for (i, v) in &vals {
@@ -2089,3 +2108,652 @@ async fn malformed_folder_uploads_are_refused() {
     assert_eq!(c.send(&hv).await, 0x8007_0057);
     assert_eq!(c.upload(&good).await, 0);
 }
+
+// ---- versions of uploaded message changes -----------------------------------------------------------------------
+
+/// A cached-mode client's copy of one folder: a contents collector and what it downloaded.
+struct Mirror<'a> {
+    c: Cl<'a>,
+    folder: StoreId,
+    st: IcsState,
+    next: u64,
+}
+
+const IGNORED: u32 = 0x8004_0801;
+const GONE: u32 = 0x8004_0800;
+const PARTIAL: u32 = 0x0004_0680;
+
+impl<'a> Mirror<'a> {
+    async fn start(e: &'a Env, row: i64) -> Mirror<'a> {
+        let folder = crate::ids::fid_for_folder_row(row);
+        let mut c = Cl::start(e).await;
+        c.open_folder(1, folder).await;
+        c.ok(vec![id::SYNCHRONIZATION_OPEN_COLLECTOR, 0, 1, 2, 1]).await;
+        Mirror { c, folder, st: IcsState::default(), next: 0x419 }
+    }
+
+    fn change(&mut self, of: &Copy, time: u64) -> Copy {
+        self.next += 1;
+        let chg = pv::xid(&Uuid::from_u128(0x3204_901E_5463_B54B_8915_FE9F_AD0B_947A), self.next);
+        Copy { time, pcl: crate::ics::pcl_merge(&of.pcl, &chg), chg, ..of.clone() }
+    }
+
+    fn new_message(&mut self) -> Copy {
+        let key = pv::xid(&self.c.guid, 0x7000 + self.next);
+        let blank = Copy { parent: Vec::new(), key, time: 0, chg: Vec::new(), pcl: Vec::new(), name: String::new() };
+        self.change(&blank, pv::filetime(chrono::Utc::now()))
+    }
+
+    fn values(f: &Copy) -> Vec<(u16, PropValue)> {
+        vec![
+            (0x65E0, PropValue::Binary(f.key.clone())),
+            (0x3008, PropValue::SysTime(f.time)),
+            (0x65E2, PropValue::Binary(f.chg.clone())),
+            (0x65E3, PropValue::Binary(f.pcl.clone())),
+        ]
+    }
+
+    async fn import(&mut self, flags: u8, hv: &[(u16, PropValue)]) -> u32 {
+        let mut w = Writer::new();
+        w.u8(id::SYNCHRONIZATION_IMPORT_MESSAGE_CHANGE).u8(0).u8(2).u8(3).u8(flags).u16(hv.len() as u16);
+        for (i, v) in hv {
+            v.write_tagged(&mut w, *i, Style::Rop);
+        }
+        let out = self.c.exec(w.into_vec()).await;
+        u32::from_le_bytes(out[2..6].try_into().unwrap())
+    }
+
+    /// ImportMessageChange, the properties, SaveChangesMessage: the two return codes.
+    async fn upload(&mut self, f: &Copy, props: &[(PropTag, PropValue)]) -> (u32, u32) {
+        let code = self.import(0, &Self::values(f)).await;
+        if code != 0 {
+            return (code, 0);
+        }
+        self.c.ok(crate::scenario_tests::set_props(3, props)).await;
+        let mut w = Writer::new();
+        w.u8(id::SAVE_CHANGES_MESSAGE).u8(0).u8(5).u8(3).u8(0x0A);
+        let out = self.c.exec(w.into_vec()).await;
+        self.c.release(3).await;
+        (code, u32::from_le_bytes(out[2..6].try_into().unwrap()))
+    }
+
+    async fn delete(&mut self, key: &[u8]) -> u32 {
+        let mut w = Writer::new();
+        w.u8(id::SYNCHRONIZATION_IMPORT_DELETES).u8(0).u8(2).u8(0).u16(1);
+        PropValue::MvBinary(vec![key.to_vec()]).write_tagged(&mut w, 0x0000, Style::Rop);
+        let out = self.c.exec(w.into_vec()).await;
+        u32::from_le_bytes(out[2..6].try_into().unwrap())
+    }
+
+    async fn mark(&mut self, key: &[u8], read: bool) {
+        let mut w = Writer::new();
+        w.u8(id::SYNCHRONIZATION_IMPORT_READ_STATE_CHANGES).u8(0).u8(2).u16(key.len() as u16 + 3).u16(key.len() as u16).bytes(key).u8(u8::from(read));
+        self.c.ok(w.into_vec()).await;
+    }
+
+    /// The change numbers of the uploads, which the client holds from then on.
+    async fn uploaded(&mut self) {
+        self.c.ok(vec![id::SYNCHRONIZATION_GET_TRANSFER_STATE, 0, 2, 3]).await;
+        let (bytes, _, _) = self.c.drain(3, 0x1000, 0).await;
+        self.c.release(3).await;
+        for (g, set) in parse_stream(&bytes).state.seen {
+            let all = self.st.seen.entry(g).or_default();
+            *all = all.union(&set);
+        }
+    }
+
+    /// An incremental download: the messages it sends, as the client then holds them.
+    async fn sync(&mut self) -> Vec<Copy> {
+        let h = self.c.download(self.folder, true, F_UNICODE | 0x0029, 0x05, &self.st, 0x4000).await;
+        self.c.release(8).await;
+        self.c.release(9).await;
+        self.st = h.state.clone();
+        let bin = |p: &[Tp], id| match get(p, id) {
+            Some(PropValue::Binary(b)) => b.clone(),
+            other => panic!("{id:04x}: {other:?}"),
+        };
+        h.changes
+            .iter()
+            .map(|c| Copy {
+                parent: Vec::new(),
+                key: bin(&c.header, 0x65E0),
+                time: match get(&c.header, 0x3008) {
+                    Some(PropValue::SysTime(t)) => *t,
+                    other => panic!("time: {other:?}"),
+                },
+                chg: bin(&c.header, 0x65E2),
+                pcl: bin(&c.header, 0x65E3),
+                name: String::new(),
+            })
+            .collect()
+    }
+}
+
+fn subject(s: &str) -> (PropTag, PropValue) {
+    (PropTag::new(0x0037, pt::UNICODE), PropValue::Unicode(s.into()))
+}
+
+fn class(s: &str) -> (PropTag, PropValue) {
+    (PropTag::new(0x001A, pt::UNICODE), PropValue::Unicode(s.into()))
+}
+
+fn flag_status(n: i32) -> (PropTag, PropValue) {
+    (PropTag::new(0x1090, pt::LONG), PropValue::I32(n))
+}
+
+/// A message the client uploaded to the Inbox and holds: (client, account, row, copy).
+async fn uploaded_message<'a>(e: &'a Env) -> (Mirror<'a>, i64, i64, Copy) {
+    let store = &e.state.store;
+    let acct = store.account_by_address(ALICE).await.unwrap().unwrap().id;
+    let inbox = store.folder_by_role(acct, FolderRole::Inbox).await.unwrap();
+    let mut c = Mirror::start(e, inbox.id).await;
+    c.sync().await;
+    let new = c.new_message();
+    assert_eq!(c.upload(&new, &[class("IPM.Note"), subject("ZZ mine"), flag_status(2)]).await, (0, 0));
+    c.uploaded().await;
+    assert!(c.sync().await.is_empty(), "its own change does not come back");
+    let row = store.item_by_source_key(acct, &new.key).await.unwrap().unwrap();
+    assert!(store.item(acct, row).await.unwrap().flags.contains(Flags::FLAGGED));
+    (c, acct, row, new)
+}
+
+/// Another client removes the flag, changes the categories or the body; the cached-mode client then uploads the copy it
+/// still has.
+#[tokio::test]
+async fn a_stale_upload_does_not_revert_a_change_made_elsewhere() {
+    for what in ["flag", "categories", "body"] {
+        let e = env().await;
+        let store = &e.state.store;
+        let (mut c, acct, row, mine) = uploaded_message(&e).await;
+        let item = store.item(acct, row).await.unwrap();
+        match what {
+            "flag" => {
+                store.set_flags(acct, row, item.flags.without(Flags::FLAGGED), None).await.unwrap();
+            }
+            "categories" => {
+                store.set_flags(acct, row, item.flags, Some(&["Blue".to_string()])).await.unwrap();
+            }
+            _ => {
+                store.update_message(acct, row, ex_store::MessageUpdate { raw: Some(mail("ZZ mine", "edited elsewhere")), ..Default::default() }).await.unwrap();
+            }
+        }
+        let server = store.item(acct, row).await.unwrap();
+        // The copy it uploaded, unchanged: the server has all of it.
+        assert_eq!(c.upload(&mine, &[subject("ZZ stale"), flag_status(2)]).await.0, IGNORED, "{what}");
+        // A change of its own made before the other client's: a conflict the server wins; the answers are successes.
+        let older = c.change(&mine, mine.time);
+        assert_eq!(c.upload(&older, &[subject("ZZ stale"), flag_status(2)]).await, (0, 0), "{what}");
+        let now = store.item_ics(acct, row).await.unwrap();
+        assert_eq!((&now.item.subject, now.item.flags, &now.item.keywords, &now.item.blob), (&server.subject, server.flags, &server.keywords, &server.blob), "{what}");
+        assert_eq!(now.item.modseq, server.modseq, "{what}: no new change number");
+        // The next download brings the server's version, whose PCL holds both changes.
+        c.uploaded().await;
+        let got = c.sync().await.into_iter().find(|f| f.key == mine.key).unwrap_or_else(|| panic!("{what}: not sent"));
+        assert!(crate::ics::pcl_covers(&got.pcl, &older.pcl) && !crate::ics::pcl_covers(&older.pcl, &got.pcl), "{what}");
+    }
+}
+
+/// Both changed it, the client later: its version is taken, with its change key and time, and does not come back.
+/// With FailOnConflict the conflict is an error either way.
+#[tokio::test]
+async fn the_later_side_wins_a_message_conflict() {
+    let e = env().await;
+    let store = &e.state.store;
+    let (mut c, acct, row, mine) = uploaded_message(&e).await;
+    let item = store.item(acct, row).await.unwrap();
+    store.set_flags(acct, row, item.flags.without(Flags::FLAGGED), None).await.unwrap();
+    let later = c.change(&mine, mine.time + HOUR);
+    assert_eq!(c.import(0x40, &Mirror::values(&later)).await, 0x8004_0802);
+    assert_eq!(c.upload(&later, &[subject("ZZ client later"), flag_status(2)]).await, (0, 0));
+    let now = store.item_ics(acct, row).await.unwrap();
+    assert_eq!(now.item.subject, "ZZ client later");
+    assert!(now.item.flags.contains(Flags::FLAGGED));
+    assert_eq!(now.meta.chg_key.as_deref(), Some(&later.chg[..]));
+    assert_eq!(now.meta.modified_ms as u64, (later.time - 116_444_736_000_000_000) / 10_000);
+    let pcl = now.meta.pcl.unwrap();
+    assert!(crate::ics::pcl_covers(&pcl, &later.pcl) && !crate::ics::pcl_covers(&later.pcl, &pcl), "both changes");
+    c.uploaded().await;
+    assert!(c.sync().await.is_empty());
+}
+
+/// Moved or deleted by another client meanwhile.
+#[tokio::test]
+async fn uploads_for_a_message_that_left_the_folder() {
+    let e = env().await;
+    let store = &e.state.store;
+    let (mut c, acct, row, mine) = uploaded_message(&e).await;
+    let drafts = store.folder_by_role(acct, FolderRole::Drafts).await.unwrap();
+    store.move_item(acct, row, drafts.id).await.unwrap();
+    let later = c.change(&mine, mine.time + HOUR);
+    assert_eq!(c.upload(&later, &[subject("ZZ late")]).await.0, GONE);
+    assert_eq!(c.delete(&mine.key).await, PARTIAL);
+    c.mark(&mine.key, false).await;
+    let it = store.item(acct, row).await.unwrap();
+    assert_eq!((it.folder_id, it.subject.as_str(), it.flags.contains(Flags::SEEN)), (drafts.id, "ZZ mine", true));
+    assert_eq!(store.items(acct, drafts.id).await.unwrap().len(), 1, "no second copy");
+
+    // Deleted elsewhere: a message the server made, then one whose row is gone altogether.
+    let inbox = store.folder_by_role(acct, FolderRole::Inbox).await.unwrap();
+    for purge in [false, true] {
+        let made = store.append_message(acct, inbox.id, &mail("ZZ gone", "x"), Flags::default(), &[], None).await.unwrap();
+        let got = c.sync().await.pop().unwrap();
+        store.delete_item(acct, made.id).await.unwrap();
+        if purge {
+            store.delete_item(acct, made.id).await.unwrap();
+        }
+        let edit = c.change(&got, got.time + HOUR);
+        assert_eq!(c.upload(&edit, &[subject("ZZ back")]).await.0, GONE, "purge {purge}");
+        assert_eq!(c.delete(&got.key).await, PARTIAL);
+        assert!(store.items(acct, inbox.id).await.unwrap().is_empty());
+        c.sync().await;
+    }
+    assert_eq!(c.delete(&pv::xid(&c.c.guid, 0x9999)).await, PARTIAL);
+}
+
+/// Changes of a client that holds the server's version are applied whatever its clock says: on a delivered message with
+/// no stored identity, after a change made elsewhere and downloaded, after a read flip elsewhere, and on a stored
+/// identity older than the item. Marks for a reply, read marks and deletes too.
+#[tokio::test]
+async fn current_message_changes_of_the_client_are_applied() {
+    let e = env().await;
+    let store = &e.state.store;
+    let acct = store.account_by_address(ALICE).await.unwrap().unwrap().id;
+    let inbox = store.folder_by_role(acct, FolderRole::Inbox).await.unwrap();
+    let mut c = Mirror::start(&e, inbox.id).await;
+    let row = store.append_message(acct, inbox.id, &mail("ZZ delivered", "x"), Flags::default(), &[], None).await.unwrap().id;
+    let got = c.sync().await.pop().unwrap();
+    let flagged = c.change(&got, got.time - 24 * HOUR);
+    assert_eq!(c.upload(&flagged, &[flag_status(2)]).await, (0, 0));
+    assert!(store.item(acct, row).await.unwrap().flags.contains(Flags::FLAGGED));
+
+    // Another change of its own before any download (offline work uploaded later).
+    let again = c.change(&flagged, got.time - 23 * HOUR);
+    assert_eq!(c.upload(&again, &[(PropTag::new(0x1081, pt::LONG), PropValue::I32(102))]).await, (0, 0));
+    c.uploaded().await;
+
+    // Changed elsewhere, downloaded, then changed by the client with a clock behind.
+    let it = store.item(acct, row).await.unwrap();
+    store.set_flags(acct, row, it.flags.without(Flags::FLAGGED), Some(&["Blue".to_string()])).await.unwrap();
+    let fresh = c.sync().await.pop().unwrap();
+    let next = c.change(&fresh, fresh.time - HOUR);
+    assert_eq!(c.upload(&next, &[subject("ZZ after")]).await, (0, 0));
+    assert_eq!(store.item(acct, row).await.unwrap().subject, "ZZ after");
+    c.uploaded().await;
+
+    // A read flip elsewhere is no change of the message.
+    let it = store.item(acct, row).await.unwrap();
+    store.set_flags(acct, row, it.flags.with(Flags::SEEN), None).await.unwrap();
+    let unseen = c.change(&next, next.time - HOUR);
+    assert_eq!(c.upload(&unseen, &[subject("ZZ after a read")]).await, (0, 0));
+    assert_eq!(store.item(acct, row).await.unwrap().subject, "ZZ after a read");
+
+    // A stored identity from an upload long ago, the item changed since.
+    store.set_item_identity(acct, row, &got.key, &unseen.chg, &unseen.pcl).await.unwrap();
+    let it = store.item(acct, row).await.unwrap();
+    store.set_flags(acct, row, it.flags.with(Flags::FLAGGED), None).await.unwrap();
+    c.uploaded().await;
+    let fresh = c.sync().await.pop().unwrap();
+    let last = c.change(&fresh, fresh.time - HOUR);
+    assert_eq!(c.upload(&last, &[subject("ZZ last")]).await, (0, 0));
+    assert_eq!(store.item(acct, row).await.unwrap().subject, "ZZ last");
+
+    c.mark(&last.key, false).await;
+    assert!(!store.item(acct, row).await.unwrap().flags.contains(Flags::SEEN));
+    assert_eq!(c.delete(&last.key).await, 0);
+    assert!(store.items(acct, inbox.id).await.unwrap().is_empty());
+}
+
+/// The same for the items of the calendar, contacts and tasks, and a draft: a change of the client's is applied, a
+/// stale one made before a change elsewhere is not.
+#[tokio::test]
+async fn calendar_contact_task_and_draft_changes_follow_the_same_rule() {
+    let e = env().await;
+    let store = &e.state.store;
+    let acct = store.account_by_address(ALICE).await.unwrap().unwrap().id;
+    for (role, kind) in [(FolderRole::Calendar, "IPM.Appointment"), (FolderRole::Contacts, "IPM.Contact"), (FolderRole::Tasks, "IPM.Task"), (FolderRole::Drafts, "IPM.Note")] {
+        let folder = store.folder_by_role(acct, role).await.unwrap();
+        let mut c = Mirror::start(&e, folder.id).await;
+        // Each folder's messages have their own keys.
+        c.next += folder.id as u64 * 100;
+        c.sync().await;
+        let new = c.new_message();
+        assert_eq!(c.upload(&new, &[class(kind), subject("ZZ one")]).await, (0, 0), "{kind}");
+        let row = store.item_by_source_key(acct, &new.key).await.unwrap().unwrap();
+        let edit = c.change(&new, new.time);
+        assert_eq!(c.upload(&edit, &[subject("ZZ two")]).await, (0, 0), "{kind}");
+        assert_eq!(store.item(acct, row).await.unwrap().subject, "ZZ two", "{kind}");
+
+        store.set_item_overlay(acct, row, &[crate::pv::to_blob(0x0017, &PropValue::I32(2))], &[]).await.unwrap();
+        let server = store.item(acct, row).await.unwrap();
+        let stale = c.change(&edit, edit.time);
+        assert_eq!(c.upload(&stale, &[subject("ZZ three")]).await, (0, 0), "{kind}");
+        assert_eq!(store.item(acct, row).await.unwrap().modseq, server.modseq, "{kind}");
+        assert_eq!(store.item(acct, row).await.unwrap().subject, "ZZ two", "{kind}");
+
+        c.uploaded().await;
+        let fresh = c.sync().await.into_iter().find(|f| f.key == new.key).unwrap();
+        let after = c.change(&fresh, fresh.time);
+        assert_eq!(c.upload(&after, &[subject("ZZ four")]).await, (0, 0), "{kind}");
+        assert_eq!(store.item(acct, row).await.unwrap().subject, "ZZ four", "{kind}");
+    }
+}
+
+#[tokio::test]
+async fn malformed_message_uploads_are_refused() {
+    let e = env().await;
+    let (mut c, _, _, mine) = uploaded_message(&e).await;
+    let good = c.change(&mine, mine.time);
+    let mut zero = good.key.clone();
+    zero[16..].fill(0);
+    for f in [
+        Copy { pcl: b"\x05abc".to_vec(), ..good.clone() },
+        Copy { chg: vec![1; 10], ..good.clone() },
+        Copy { key: vec![1; 10], ..good.clone() },
+        Copy { key: zero, ..good.clone() },
+    ] {
+        assert_eq!(c.import(0, &Mirror::values(&f)).await, 0x8007_0057);
+    }
+    assert_eq!(c.import(0x01, &Mirror::values(&good)).await, 0x8007_0057);
+    let mut hv = Mirror::values(&good);
+    hv.swap(0, 1);
+    assert_eq!(c.import(0, &hv).await, 0x8007_0057);
+    hv.swap(0, 1);
+    hv.pop();
+    assert_eq!(c.import(0, &hv).await, 0x8007_0057);
+}
+
+/// What a client holds of a message: every property it can read, the recipients and the files.
+struct Held {
+    props: Vec<(PropTag, PropValue)>,
+    recips: Vec<(u8, String, String)>,
+    files: Vec<(String, Vec<u8>)>,
+}
+
+async fn held(e: &crate::env::Env, folder: i64, row: i64) -> Held {
+    let mut m = crate::rop_msg::load_message(e, folder, row).await.unwrap();
+    let mut props = Vec::new();
+    for tag in crate::rop_msg::msg_tags(e, &mut m).await {
+        // What the server computes is not uploaded.
+        if crate::rop_prop::is_computed(tag.id()) || crate::ics_sync::is_internal(tag.id()) {
+            continue;
+        }
+        if let Some(v) = crate::rop_msg::msg_get(e, &mut m, tag).await {
+            props.push((tag, v));
+        }
+    }
+    props.push((PropTag::new(0x0E07, pt::LONG), crate::rop_msg::msg_get(e, &mut m, PropTag::new(0x0E07, pt::LONG)).await.unwrap()));
+    let recips = m.recips.iter().map(|r| (r.rtype, r.display().to_owned(), r.person().email)).collect();
+    let files = m.atts.iter().map(|(_, a, _)| (a.name.clone(), a.data.clone())).collect();
+    Held { props, recips, files }
+}
+
+impl Held {
+    fn without(&mut self, ids: &[u16]) {
+        self.props.retain(|(t, _)| !ids.contains(&t.id()));
+    }
+
+    fn set(&mut self, prop: (PropTag, PropValue)) {
+        self.without(&[prop.0.id()]);
+        self.props.push(prop);
+    }
+}
+
+impl Mirror<'_> {
+    /// ImportMessageChange, the recipients, the files and the properties; SaveChangesMessage only if `save`.
+    async fn upload_held(&mut self, f: &Copy, h: &Held, save: bool) -> (u32, u32) {
+        let code = self.import(0, &Self::values(f)).await;
+        if code != 0 {
+            return (code, 0);
+        }
+        if !h.recips.is_empty() {
+            let rows: Vec<_> = h.recips.iter().enumerate().map(|(i, (t, n, a))| (i as u32, *t, n.as_str(), a.as_str())).collect();
+            self.c.ok(crate::scenario_tests::modify_recipients(3, &rows)).await;
+        }
+        for (name, data) in &h.files {
+            self.c.ok(vec![id::CREATE_ATTACHMENT, 0, 3, 4]).await;
+            let props = [
+                (PropTag::new(0x3705, pt::LONG), PropValue::I32(1)),
+                (PropTag::new(0x3707, pt::UNICODE), PropValue::Unicode(name.clone())),
+                (PropTag::new(0x3701, pt::BINARY), PropValue::Binary(data.clone())),
+            ];
+            self.c.ok(crate::scenario_tests::set_props(4, &props)).await;
+            self.c.ok(vec![id::SAVE_CHANGES_ATTACHMENT, 0, 5, 4, 0x0A]).await;
+            self.c.release(4).await;
+        }
+        self.c.ok(crate::scenario_tests::set_props(3, &h.props)).await;
+        if !save {
+            self.c.release(3).await;
+            return (code, 0);
+        }
+        let mut w = Writer::new();
+        w.u8(id::SAVE_CHANGES_MESSAGE).u8(0).u8(5).u8(3).u8(0x0A);
+        let out = self.c.exec(w.into_vec()).await;
+        self.c.release(3).await;
+        (code, u32::from_le_bytes(out[2..6].try_into().unwrap()))
+    }
+}
+
+/// A delivered message with transport headers, two bodies, two recipients, an importance and a file.
+const DELIVERED: &[u8] = b"Received: from mx.x.test by mail.x.test; Mon, 2 Jan 2023 12:00:00 +0000\r\nX-Spam-Score: 0.1\r\nFrom: \"Sam Sender\" <sam@x.test>\r\n\
+To: Alice <alice@example.test>\r\nCc: \"Carl\" <carl@x.test>\r\nSubject: ZZ delivered\r\nMessage-ID: <zz1@x.test>\r\nIn-Reply-To: <zz0@x.test>\r\nImportance: high\r\nX-Priority: 1\r\n\
+Date: Mon, 02 Jan 2023 12:00:00 +0000\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"mix\"\r\n\r\n\
+--mix\r\nContent-Type: multipart/alternative; boundary=\"alt\"\r\n\r\n--alt\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nplain words\r\n\
+--alt\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<html><body>html words</body></html>\r\n--alt--\r\n\
+--mix\r\nContent-Type: text/plain; name=\"a.txt\"\r\nContent-Disposition: attachment; filename=\"a.txt\"\r\n\r\nfile text\r\n--mix--\r\n";
+
+async fn delivered_message<'a>(e: &'a Env) -> (Mirror<'a>, i64, i64, i64, Copy) {
+    let store = &e.state.store;
+    let acct = store.account_by_address(ALICE).await.unwrap().unwrap().id;
+    let inbox = store.folder_by_role(acct, FolderRole::Inbox).await.unwrap();
+    let mut c = Mirror::start(e, inbox.id).await;
+    let row = store.append_message(acct, inbox.id, DELIVERED, Flags::default(), &[], None).await.unwrap().id;
+    let got = c.sync().await.pop().unwrap();
+    (c, acct, inbox.id, row, got)
+}
+
+async fn raw_of(e: &Env, acct: i64, row: i64) -> Vec<u8> {
+    let it = e.state.store.item(acct, row).await.unwrap();
+    e.state.store.item_content(&it).await.unwrap()
+}
+
+/// What the
+/// client sends as it was stays as it was, byte for byte.
+#[tokio::test]
+async fn a_flag_set_on_a_received_message_leaves_the_message_as_it_was() {
+    let e = env().await;
+    let store = &e.state.store;
+    let (mut c, acct, folder, row, got) = delivered_message(&e).await;
+    let before = store.item(acct, row).await.unwrap();
+    let ics = store.item_ics(acct, row).await.unwrap().meta;
+    let mut h = held(&test_env(&e, acct).await, folder, row).await;
+    h.set(flag_status(2));
+    let next = c.change(&got, got.time + HOUR);
+    assert_eq!(c.upload_held(&next, &h, true).await, (0, 0));
+    let after = store.item(acct, row).await.unwrap();
+    assert!(after.flags.contains(Flags::FLAGGED) && !after.flags.contains(Flags::DRAFT) && !after.flags.contains(Flags::SEEN));
+    assert_eq!(String::from_utf8_lossy(&raw_of(&e, acct, row).await), String::from_utf8_lossy(DELIVERED));
+    assert_eq!((after.uid, after.received_at, after.sent_at, after.subject.as_str()), (before.uid, before.received_at, before.sent_at, "ZZ delivered"));
+    assert_eq!((after.id, after.conv_id, after.conv_index, after.message_id), (before.id, before.conv_id, before.conv_index, before.message_id));
+    let now = store.item_ics(acct, row).await.unwrap().meta;
+    assert_eq!((now.created_ms, now.src_key), (ics.created_ms, Some(got.key.clone())));
+}
+
+/// What the client removed offline is not in the upload, and is gone.
+#[tokio::test]
+async fn what_the_client_removed_from_a_received_message_is_gone() {
+    let e = env().await;
+    let (mut c, acct, folder, row, got) = delivered_message(&e).await;
+    let mut h = held(&test_env(&e, acct).await, folder, row).await;
+    h.without(&[0x0017]);
+    h.files.clear();
+    h.recips.retain(|(t, ..)| *t == 1);
+    let next = c.change(&got, got.time + HOUR);
+    assert_eq!(c.upload_held(&next, &h, true).await, (0, 0));
+    let raw = raw_of(&e, acct, row).await;
+    let doc = crate::mimeview::MimeDoc::parse(&raw);
+    assert_eq!((doc.importance, doc.attachments.len(), doc.cc.len(), doc.to.len()), (None, 0, 0, 1), "{}", String::from_utf8_lossy(&raw));
+    let text = String::from_utf8_lossy(&raw).into_owned();
+    for kept in ["Received: from mx.x.test", "X-Spam-Score: 0.1", "zz1@x.test", "zz0@x.test", "plain words", "html words", "sam@x.test", "2 Jan 2023"] {
+        assert!(text.contains(kept), "{kept}: {text}");
+    }
+    assert!(!text.contains("X-Priority") && !text.contains("Importance"), "{text}");
+}
+
+/// A sent message with a blind copy, changed: the blind copy, the dates and the identity of the message stay.
+#[tokio::test]
+async fn a_blind_copy_and_the_identity_of_a_message_outlive_a_change() {
+    let e = env().await;
+    let store = &e.state.store;
+    let acct = store.account_by_address(ALICE).await.unwrap().unwrap().id;
+    let sent = store.folder_by_role(acct, FolderRole::SentItems).await.unwrap();
+    let mut c = Mirror::start(&e, sent.id).await;
+    let raw = b"From: Alice <alice@example.test>\r\nTo: bo@x.test\r\nBcc: hidden@x.test\r\nSubject: ZZ sent\r\nMessage-ID: <zz2@x.test>\r\nDate: Mon, 2 Jan 2023 12:00:00 +0000\r\n\r\nwords\r\n";
+    let row = store.append_message(acct, sent.id, raw, Flags::SEEN, &[], None).await.unwrap().id;
+    let got = c.sync().await.pop().unwrap();
+    let before = store.item(acct, row).await.unwrap();
+    let mut h = held(&test_env(&e, acct).await, sent.id, row).await;
+    h.set((PropTag::new(0x0017, pt::LONG), PropValue::I32(2)));
+    let next = c.change(&got, got.time + HOUR);
+    assert_eq!(c.upload_held(&next, &h, true).await, (0, 0));
+    let after = store.item(acct, row).await.unwrap();
+    let doc = crate::mimeview::MimeDoc::parse(&raw_of(&e, acct, row).await);
+    assert_eq!((doc.importance, doc.bcc.len(), doc.message_id.as_deref()), (Some(2), 1, Some("zz2@x.test")));
+    assert!(after.flags.contains(Flags::SEEN) && !after.flags.contains(Flags::DRAFT));
+    assert_eq!((after.id, after.received_at, after.sent_at, after.conv_id), (before.id, before.received_at, before.sent_at, before.conv_id));
+}
+
+/// A message with a flag, a category, an importance, a reminder, task data, a file and a recipient, uploaded again
+/// without them.
+#[tokio::test]
+async fn an_upload_without_a_property_removes_it() {
+    let e = env().await;
+    let store = &e.state.store;
+    let acct = store.account_by_address(ALICE).await.unwrap().unwrap().id;
+    let inbox = store.folder_by_role(acct, FolderRole::Inbox).await.unwrap();
+    let me = test_env(&e, acct).await;
+    let defs = [crate::view::keywords_def(), &crate::named_defs::LID_REMINDER_SET, &crate::named_defs::LID_REMINDER_DELTA, &crate::named_defs::LID_FLAG_REQUEST, &crate::named_defs::LID_TASK_STATUS, &crate::named_defs::LID_LOCATION, &crate::named_defs::LID_APPOINTMENT_START_WHOLE, &crate::named_defs::LID_APPOINTMENT_END_WHOLE];
+    me.named.ids_for(store, acct, &defs.map(|d| d.key()), true).await;
+    let mut c = Mirror::start(&e, inbox.id).await;
+    c.sync().await;
+    let named = |d: &crate::named::NamedDef, ty| PropTag::new(me.named.id_of(d).unwrap(), ty);
+    let new = c.new_message();
+    let html = PropValue::Binary(b"<html><body>kept</body></html>".to_vec());
+    let full = Held {
+        props: vec![
+            class("IPM.Note"),
+            subject("ZZ full"),
+            (PropTag::new(0x1013, pt::BINARY), html.clone()),
+            flag_status(2),
+            (PropTag::new(0x0017, pt::LONG), PropValue::I32(2)),
+            (PropTag::new(0x0036, pt::LONG), PropValue::I32(2)),
+            (named(crate::view::keywords_def(), pt::UNICODE | 0x1000), PropValue::MvUnicode(vec!["ZZ cat".into()])),
+            (named(&crate::named_defs::LID_REMINDER_SET, pt::BOOLEAN), PropValue::Bool(true)),
+            (named(&crate::named_defs::LID_FLAG_REQUEST, pt::UNICODE), PropValue::Unicode("Follow up".into())),
+            (named(&crate::named_defs::LID_TASK_STATUS, pt::LONG), PropValue::I32(1)),
+        ],
+        recips: vec![(1, "Carl".into(), "carl@x.test".into())],
+        files: vec![("a.txt".into(), b"a".to_vec())],
+    };
+    assert_eq!(c.upload_held(&new, &full, true).await, (0, 0));
+    let row = store.item_by_source_key(acct, &new.key).await.unwrap().unwrap();
+    let had = store.item(acct, row).await.unwrap();
+    assert!(had.flags.contains(Flags::FLAGGED) && had.keywords == ["ZZ cat"]);
+
+    let less = Held { props: vec![class("IPM.Note"), subject("ZZ less"), (PropTag::new(0x1013, pt::BINARY), html)], recips: vec![], files: vec![] };
+    let edit = c.change(&new, new.time + HOUR);
+    assert_eq!(c.upload_held(&edit, &less, true).await, (0, 0));
+    let now = store.item(acct, row).await.unwrap();
+    assert!(!now.flags.contains(Flags::FLAGGED), "flag");
+    assert!(now.keywords.is_empty(), "categories: {:?}", now.keywords);
+    let raw = raw_of(&e, acct, row).await;
+    let doc = crate::mimeview::MimeDoc::parse(&raw);
+    assert_eq!((doc.subject.as_str(), doc.importance, doc.sensitivity, doc.attachments.len(), doc.to.len()), ("ZZ less", None, None, 0, 0), "{}", String::from_utf8_lossy(&raw));
+    assert!(doc.html.unwrap().contains("kept"));
+    let left = held(&me, inbox.id, row).await;
+    let gone = [crate::view::keywords_def(), &crate::named_defs::LID_REMINDER_SET, &crate::named_defs::LID_FLAG_REQUEST, &crate::named_defs::LID_TASK_STATUS].map(|d| me.named.id_of(d).unwrap());
+    for (t, v) in &left.props {
+        assert!(!gone.contains(&t.id()) || matches!(v, PropValue::Bool(false)), "{:08x} {v:?}", t.0);
+        assert!(t.id() != 0x1090, "flag status {v:?}");
+    }
+}
+
+/// The same for an appointment: reminder, location, categories and body the client removed.
+#[tokio::test]
+async fn an_appointment_upload_without_a_property_removes_it() {
+    let e = env().await;
+    let store = &e.state.store;
+    let acct = store.account_by_address(ALICE).await.unwrap().unwrap().id;
+    let calendar = store.folder_by_role(acct, FolderRole::Calendar).await.unwrap();
+    let me = test_env(&e, acct).await;
+    let defs = [crate::view::keywords_def(), &crate::named_defs::LID_REMINDER_SET, &crate::named_defs::LID_REMINDER_DELTA, &crate::named_defs::LID_FLAG_REQUEST, &crate::named_defs::LID_TASK_STATUS, &crate::named_defs::LID_LOCATION, &crate::named_defs::LID_APPOINTMENT_START_WHOLE, &crate::named_defs::LID_APPOINTMENT_END_WHOLE];
+    me.named.ids_for(store, acct, &defs.map(|d| d.key()), true).await;
+    let mut c = Mirror::start(&e, calendar.id).await;
+    c.sync().await;
+    let named = |d: &crate::named::NamedDef, ty| PropTag::new(me.named.id_of(d).unwrap(), ty);
+    let at = |h: u32| PropValue::SysTime(pv::filetime(crate::scenario_tests::delivery(2027, 3, h)));
+    let times = || vec![class("IPM.Appointment"), subject("ZZ meet"), (named(&crate::named_defs::LID_APPOINTMENT_START_WHOLE, pt::SYSTIME), at(9)), (named(&crate::named_defs::LID_APPOINTMENT_END_WHOLE, pt::SYSTIME), at(10))];
+    let new = c.new_message();
+    let mut props = times();
+    props.extend([
+        (named(&crate::named_defs::LID_LOCATION, pt::UNICODE), PropValue::Unicode("room".into())),
+        (named(&crate::named_defs::LID_REMINDER_SET, pt::BOOLEAN), PropValue::Bool(true)),
+        (named(&crate::named_defs::LID_REMINDER_DELTA, pt::LONG), PropValue::I32(15)),
+        (named(crate::view::keywords_def(), pt::UNICODE | 0x1000), PropValue::MvUnicode(vec!["ZZ cat".into()])),
+        (PropTag::new(0x1000, pt::UNICODE), PropValue::Unicode("agenda".into())),
+    ]);
+    assert_eq!(c.upload_held(&new, &Held { props, recips: vec![], files: vec![] }, true).await, (0, 0));
+    let row = store.item_by_source_key(acct, &new.key).await.unwrap().unwrap();
+    let before = ex_pim::CalendarItem::from_props(&store.item(acct, row).await.unwrap().props);
+    assert_eq!((before.location.as_str(), before.reminder_minutes, before.categories.len(), before.body.is_some()), ("room", Some(15), 1, true));
+
+    let edit = c.change(&new, new.time + HOUR);
+    assert_eq!(c.upload_held(&edit, &Held { props: times(), recips: vec![], files: vec![] }, true).await, (0, 0));
+    let now = ex_pim::CalendarItem::from_props(&store.item(acct, row).await.unwrap().props);
+    assert_eq!((now.location.as_str(), now.reminder_minutes, now.categories.len(), now.body.is_some()), ("", None, 0, false));
+    assert_eq!((now.uid, now.start, now.end), (before.uid, before.start, before.end));
+}
+
+/// Scrub changes the open message only: an upload never saved, and one that loses the conflict, take nothing away.
+#[tokio::test]
+async fn a_scrubbed_message_that_is_not_applied_loses_nothing() {
+    let e = env().await;
+    let store = &e.state.store;
+    let (mut c, acct, _folder, row, got) = delivered_message(&e).await;
+    store.set_flags(acct, row, Flags::FLAGGED, Some(&["Blue".to_string()])).await.unwrap();
+    let before = store.item(acct, row).await.unwrap();
+    let bare = Held { props: vec![class("IPM.Note")], recips: vec![], files: vec![] };
+    // Never saved.
+    let next = c.change(&got, got.time + HOUR);
+    assert_eq!(c.upload_held(&next, &bare, false).await, (0, 0));
+    assert_eq!(store.item(acct, row).await.unwrap().modseq, before.modseq);
+    // The server's version is the later one.
+    let older = c.change(&got, got.time - HOUR);
+    assert_eq!(c.upload_held(&older, &bare, true).await, (0, 0));
+    let after = store.item(acct, row).await.unwrap();
+    assert_eq!((after.flags, after.keywords, after.uid, after.subject), (before.flags, before.keywords, before.uid, before.subject));
+    assert_eq!(String::from_utf8_lossy(&raw_of(&e, acct, row).await), String::from_utf8_lossy(DELIVERED));
+}
+
+/// RopDeleteMessages, then RopHardDeleteMessages naming the same message in the folder it has left.
+#[tokio::test]
+async fn a_hard_delete_of_a_message_that_left_the_folder_keeps_it() {
+    let e = env().await;
+    let store = &e.state.store;
+    let (mut c, acct, row, new) = uploaded_message(&e).await;
+    let folder = store.item(acct, row).await.unwrap().folder_id;
+    let mid = crate::ids::mid_for_item_row(row);
+    for (rop, partial) in [(id::DELETE_MESSAGES, 0), (id::HARD_DELETE_MESSAGES, 1)] {
+        let out = c.c.exec(crate::scenario_tests::simple(rop, 1, &[&[0, 0][..], &crate::scenario_tests::mid_list(&[mid])].concat())).await;
+        assert_eq!((u32::from_le_bytes(out[2..6].try_into().unwrap()), out[6]), (0, partial));
+    }
+    let item = store.item(acct, row).await.expect("the message is still there");
+    assert_ne!(item.folder_id, folder);
+    let edit = c.change(&new, new.time + HOUR);
+    assert_eq!(c.upload(&edit, &[subject("ZZ again")]).await, (GONE, 0));
+}
+
+#[path = "ics_category_photo_tests.rs"]
+mod category_photo;
+
+#[path = "ics_download_props_tests.rs"]
+mod download_props;

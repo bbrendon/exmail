@@ -590,6 +590,16 @@ pub async fn collect(env: &Env, regs: &[Registration], objects: &mut HashMap<u32
     if shared.has_queued() {
         shared.still_pending();
     }
+    // A change that gives a message no change number (`Store::clear_receipt_flags`) names no folder: the event tells
+    // which rows it modified.
+    let modified = match seen {
+        Some((event_account, after)) if dirty.contains(&None) => {
+            let mut page = store.events_after(event_account, after, MAX_EVENTS as u32).await.unwrap_or_default();
+            page.retain(|e| e.kind == events::MODIFIED && !e.is_folder);
+            page
+        }
+        _ => Vec::new(),
+    };
     // Tables: their row changes (Exchange MapiViewMessage / MapiViewFolder.OnNotification).
     let mut changes: HashMap<i64, Option<ex_store::Changes>> = HashMap::new();
     let folders_changed = dirty.contains(&None) && regs.iter().any(|r| r.scope == Scope::Rows);
@@ -605,7 +615,7 @@ pub async fn collect(env: &Env, regs: &[Registration], objects: &mut HashMap<u32
             break;
         }
         if let Some(Obj::Table(t)) = objects.get_mut(&r.handle) {
-            table_rows(env, t, r, &dirty, hierarchy.as_deref(), &tree, since, &mut changes, budget, out, &mut events).await;
+            table_rows(env, t, r, &dirty, hierarchy.as_deref(), &tree, &modified, since, &mut changes, budget, out, &mut events).await;
         }
     }
     let _ = pv::filetime;
@@ -641,6 +651,7 @@ async fn table_rows(
     dirty: &[Option<i64>],
     hierarchy: Option<&[ex_store::Folder]>,
     tree: &[events::Event],
+    modified: &[events::Event],
     since: i64,
     changes: &mut HashMap<i64, Option<ex_store::Changes>>,
     budget: usize,
@@ -716,7 +727,8 @@ async fn table_rows(
             (false, true)
         }
         Source::Contents { folder, .. } => {
-            if !dirty.contains(&Some(folder)) {
+            let touched = || modified.iter().filter(move |e| e.parent_id == folder);
+            if !dirty.contains(&Some(folder)) && touched().next().is_none() {
                 return;
             }
             // A contents table reports one event per changed row and the response carries at most MAX_EVENTS, so
@@ -727,6 +739,11 @@ async fn table_rows(
             }
             for it in &ch.changed {
                 evs.push((if it.created_modseq > since { TABLE_ROW_ADDED } else { TABLE_ROW_MODIFIED }, it.id, Some(folder)));
+            }
+            for e in touched() {
+                if !evs.iter().any(|(_, k, _)| *k == e.object_id) {
+                    evs.push((TABLE_ROW_MODIFIED, e.object_id, Some(folder)));
+                }
             }
             (false, false)
         }

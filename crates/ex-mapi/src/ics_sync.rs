@@ -796,7 +796,8 @@ pub fn write_message_content<'a>(
             // store writes the message's own times, priority, read-receipt flag and parent source key (lab: the stream of a
             // note lists PidTagLastModificationTime and PidTagParentSourceKey after the header, and the properties in
             // ascending property id order).
-            tags.retain(|t| t.id() != 0x0E1B);
+            // The display lists are left out too (`ExcludePropertiesForFxMessageCommon`), and MessageStatus (lab).
+            tags.retain(|t| !matches!(t.id(), 0x0E1B | 0x0E02..=0x0E04 | 0x0E17));
             for (id, ptype) in [(0x0026u16, pt::LONG), (0x0029, pt::BOOLEAN), (0x3008, pt::SYSTIME), (0x65E1, pt::BINARY)] {
                 if !tags.iter().any(|t| t.id() == id) && allowed(filter, id) {
                     tags.push(fx_tag(id, ptype));
@@ -886,10 +887,11 @@ pub fn write_recipients(env: &Env, w: &mut FxWriter, recips: &[Recip], del_prop:
     }
 }
 
-/// The files of an item without a message file: an appointment's attachments, a contact's photo.
+/// The files of an item without a message file: a contact's photo, then the attachments of the item.
 fn pim_attachments(item: &Item) -> Vec<AttSnap> {
-    let files = crate::pim::file_attachments(&item.item_class, &item.props, 0);
-    files.into_iter().chain(crate::pim::contact_photo_attachments(&item.item_class, &item.props)).map(|(_, a, extra)| (a, extra, None)).collect()
+    let photo = crate::pim::contact_photo_attachments(&item.item_class, &item.props);
+    let files = crate::pim::file_attachments(&item.item_class, &item.props, photo.len() as u32);
+    photo.into_iter().chain(files).map(|(_, a, extra)| (a, extra, None)).collect()
 }
 
 /// An attachment as written to a transfer: the attachment, the properties the client set on it, and (for an attached

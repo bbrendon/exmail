@@ -9,7 +9,7 @@ use crate::named_defs as nd;
 use crate::props::PropValue;
 use crate::pv::{self, PropMap};
 use chrono::{DateTime, Utc};
-use ex_pim::{Body, BodyKind, BusyStatus, CalendarItem, Contact, Importance, Note, PostalAddress, Sensitivity, Task};
+use ex_pim::{Body, BodyKind, BusyStatus, CalendarItem, Contact, Importance, Note, PostalAddress, ResponseStatus, Sensitivity, Task};
 use serde_json::Value;
 
 pub use ex_pim::{CLASS_APPOINTMENT, CLASS_CONTACT, CLASS_NOTE, CLASS_TASK};
@@ -253,13 +253,22 @@ fn contact_photo(c: &Contact) -> Option<(Vec<u8>, &'static str)> {
     Some((data, ty))
 }
 
-/// The files of an appointment, numbered from `first`.
+/// The attached files the model of an appointment, contact or task keeps.
+fn model_files(class: &str, props: &Value) -> Vec<ex_pim::PimAttachment> {
+    match kind_of(class) {
+        Some(Kind::Appointment) => CalendarItem::from_props(props).attachments,
+        Some(Kind::Contact) => Contact::from_props(props).attachments,
+        Some(Kind::Task) => Task::from_props(props).attachments,
+        _ => Vec::new(),
+    }
+}
+
+/// The files of an appointment, contact or task, numbered from `first`.
 pub fn file_attachments(class: &str, props: &Value, first: u32) -> Vec<(u32, crate::mimeview::Att, PropMap)> {
     if !has_files(class, props, |_| true) {
         return Vec::new();
     }
-    let files = CalendarItem::from_props(props).attachments;
-    files
+    model_files(class, props)
         .iter()
         .map(ex_assist::meeting::Attachment::from_pim)
         .zip(first..)
@@ -274,52 +283,80 @@ pub fn is_appointment(class: &str) -> bool {
 /// Numbers of the files [`unseen_files`] keeps: out of the way of the numbers a client gives its attachments.
 const UNSEEN: u32 = 0x8000_0000;
 
-/// The files of an appointment Outlook was never shown: those stored before MAPI listed them (copied from the old server)
+/// The files of an item Outlook was never shown: those stored before MAPI listed them (copied from the old server)
 /// have no id. An upload replaces the attachments with those Outlook has, so its list says nothing about these.
 pub fn unseen_files(class: &str, props: &Value) -> Vec<(u32, crate::mimeview::Att, PropMap)> {
     let files = file_attachments(class, props, UNSEEN);
-    files.into_iter().zip(CalendarItem::from_props(props).attachments).filter(|(_, f)| f.id.is_empty()).map(|(a, _)| a).collect()
+    files.into_iter().zip(model_files(class, props)).filter(|(_, f)| f.id.is_empty()).map(|(a, _)| a).collect()
 }
 
-/// Stores the attachments a client saved with an appointment. The attachments that stand for modified occurrences are part
+/// Stores the attachments a client saved with an appointment, contact or task. A contact's photo is the attachment the
+/// client flagged `PidTagAttachmentContactPhoto`. The attachments that stand for modified occurrences are part
 /// of the recurrence, not files. A file that was there before keeps its id.
 // The attachments of a calendar item are those the client saved; `IsCalendarException` is
 // `AttachmentPropertyBag.IsCalendarExceptionFlag` (AttachCalendarFlags & 6).
 // The flags alone tell: Outlook writes the exception start and end time on every attachment.
-pub fn set_file_attachments(props: &mut Value, atts: &[(u32, crate::mimeview::Att, PropMap)]) {
+// Every attachment is stored, whatever the item's class; the photo is the one with `IsContactPhoto`
+// (`Contact.GetPhotoStream`).
+pub fn set_file_attachments(class: &str, props: &mut Value, atts: &[(u32, crate::mimeview::Att, PropMap)]) {
+    let contact = kind_of(class) == Some(Kind::Contact);
+    let photo = |extra: &PropMap| contact && matches!(extra.get(&0x7FFF), Some(PropValue::Bool(true)));
     let exception = |a: &crate::mimeview::Att, extra: &PropMap| is_exception_attachment(a) || extra.get(&0x7FFD).and_then(int_of).is_some_and(|f| f & 6 != 0);
-    let mut c = CalendarItem::from_props(props);
-    let mut old = std::mem::take(&mut c.attachments);
-    let (kept, sent): (Vec<_>, Vec<_>) = atts.iter().filter(|(_, a, extra)| !exception(a, extra) && !(a.is_message && a.data.is_empty())).partition(|(n, _, _)| *n >= UNSEEN);
+    let mut old = model_files(class, props);
+    let mut files = Vec::new();
+    let (kept, sent): (Vec<_>, Vec<_>) = atts.iter().filter(|(_, a, extra)| !photo(extra) && !exception(a, extra) && !(a.is_message && a.data.is_empty())).partition(|(n, _, _)| *n >= UNSEEN);
     // What the client sent comes first: a kept file it turns out to have is not stored twice.
     for (n, a, _) in sent.into_iter().chain(kept) {
         let new = ex_assist::meeting::Attachment { name: a.name.clone(), content_type: a.content_type.clone(), content_id: a.content_id.clone(), inline: a.inline, is_message: a.is_message, data: a.data.clone() };
         let same = old.iter().position(|o| o.name == a.name && ex_assist::meeting::Attachment::from_pim(o).data == a.data).map(|i| old.remove(i));
         match same {
-            Some(o) if *n >= UNSEEN => c.attachments.push(o),
+            Some(o) if *n >= UNSEEN => files.push(o),
             None if *n >= UNSEEN => {}
             Some(o) => {
                 let new = new.to_pim();
                 let id = if o.id.is_empty() { new.id } else { o.id };
-                c.attachments.push(ex_pim::PimAttachment { id, content_id: new.content_id, inline: new.inline, ..o });
+                files.push(ex_pim::PimAttachment { id, content_id: new.content_id, inline: new.inline, ..o });
             }
-            None => c.attachments.push(new.to_pim()),
+            None => files.push(new.to_pim()),
         }
     }
-    *props = c.to_props();
+    match kind_of(class) {
+        Some(Kind::Appointment) => {
+            let mut c = CalendarItem::from_props(props);
+            c.attachments = files;
+            *props = c.to_props();
+        }
+        Some(Kind::Contact) => {
+            use base64::Engine as _;
+            let mut c = Contact::from_props(props);
+            c.attachments = files;
+            let picture = atts.iter().find(|(_, a, extra)| photo(extra) && !a.data.is_empty()).map(|(_, a, _)| &a.data);
+            // The same picture keeps its stored text.
+            if contact_photo(&c).map(|(d, _)| d).as_ref() != picture {
+                c.picture = picture.map(|d| base64::engine::general_purpose::STANDARD.encode(d));
+            }
+            *props = c.to_props();
+        }
+        Some(Kind::Task) => {
+            let mut t = Task::from_props(props);
+            t.attachments = files;
+            *props = t.to_props();
+        }
+        _ => {}
+    }
 }
 
-/// Whether the appointment has a file a client lists as an attachment (a picture of the body is none).
+/// Whether the item has a file a client lists as an attachment (a picture of the body is none).
 pub fn has_file_attachments(class: &str, props: &Value) -> bool {
     has_files(class, props, |a| a.get("inline").and_then(Value::as_bool) != Some(true))
 }
 
 // Looks at the stored value itself: a table asks this for every row, and the files can be large.
 fn has_files(class: &str, props: &Value, wanted: impl Fn(&Value) -> bool) -> bool {
-    kind_of(class) == Some(Kind::Appointment) && props.get("attachments").and_then(Value::as_array).is_some_and(|l| l.iter().any(wanted))
+    matches!(kind_of(class), Some(Kind::Appointment | Kind::Contact | Kind::Task)) && props.get("attachments").and_then(Value::as_array).is_some_and(|l| l.iter().any(wanted))
 }
 
-/// The attachments a PIM item shows: the photo of a contact, a file attachment named `ContactPicture.jpg` flagged
+/// The photo attachment of a contact: a file attachment named `ContactPicture.jpg` flagged
 /// `PidTagAttachmentContactPhoto`.
 pub fn contact_photo_attachments(class: &str, props: &Value) -> Vec<(u32, crate::mimeview::Att, PropMap)> {
     if kind_of(class) != Some(Kind::Contact) {
@@ -327,6 +364,8 @@ pub fn contact_photo_attachments(class: &str, props: &Value) -> Vec<(u32, crate:
     }
     let Some((data, content_type)) = contact_photo(&Contact::from_props(props)) else { return Vec::new() };
     let mut extra = PropMap::new();
+    // PidTagAttachmentHidden: Outlook writes it beside the photo flag, and the store keeps it (lab).
+    extra.insert(0x7FFE, PropValue::Bool(true));
     extra.insert(0x7FFF, PropValue::Bool(true));
     vec![(0, crate::mimeview::Att { name: "ContactPicture.jpg".into(), content_type: content_type.into(), data, ..Default::default() }, extra)]
 }
@@ -346,7 +385,7 @@ fn task_recurrence_blob(t: &Task) -> Option<Vec<u8>> {
 /// Properties of PIM items a client may write itself: a value in the overlay (not consumed by [`apply`]) is the client's
 /// and wins over the one the projection derives, which is only the default Exchange writes.
 pub fn client_may_own(def: &NamedDef) -> bool {
-    [&nd::LID_TASK_F_RECURRING, &nd::LID_IS_RECURRING, &nd::LID_TASK_RECURRENCE, &nd::LID_TASK_DEAD_OCCURRENCE, &nd::LID_HAS_PICTURE, &nd::LID_FILE_UNDER_ID, &nd::LID_EMAIL1_ORIGINAL_ENTRY_ID, &nd::LID_EMAIL2_ORIGINAL_ENTRY_ID, &nd::LID_EMAIL3_ORIGINAL_ENTRY_ID]
+    [&nd::LID_TASK_F_RECURRING, &nd::LID_IS_RECURRING, &nd::LID_TASK_RECURRENCE, &nd::LID_TASK_DEAD_OCCURRENCE, &nd::LID_HAS_PICTURE, &nd::LID_FILE_UNDER_ID, &nd::LID_EMAIL1_ORIGINAL_ENTRY_ID, &nd::LID_EMAIL2_ORIGINAL_ENTRY_ID, &nd::LID_EMAIL3_ORIGINAL_ENTRY_ID, &nd::LID_F_INVITED, &nd::LID_INTENDED_BUSY_STATUS]
         .iter()
         .any(|d| d.key() == def.key())
 }
@@ -400,6 +439,44 @@ pub fn to_props_with(class: &str, subject: &str, props: &Value, named: &NamedMap
             put(named_id(named, &nd::LID_APPOINTMENT_SEQUENCE), Some(PropValue::I32(c.sequence as i32)));
             put(named_id(named, &nd::LID_APPOINTMENT_SUB_TYPE), Some(PropValue::Bool(c.all_day)));
             put(named_id(named, &nd::LID_BUSY_STATUS), Some(PropValue::I32(c.busy.eas() as i32)));
+            // The calendar item says
+            // whether it is a received meeting (AppointmentStateFlags), the mailbox's answer (ResponseType: a meeting of
+            // its own is the organizer's), whether an answer is asked, and who organizes it.
+            put(named_id(named, &nd::LID_APPOINTMENT_STATE_FLAGS), Some(PropValue::I32(c.eas_meeting_status() as i32)));
+            let response = match c.my_response {
+                _ if c.eas_meeting_status() == 0 => 0,
+                _ if !c.is_received => ResponseStatus::Organizer.eas(),
+                Some(r) if r != ResponseStatus::Unknown => r.eas(),
+                _ => ResponseStatus::NotResponded.eas(),
+            };
+            put(named_id(named, &nd::LID_RESPONSE_STATUS), Some(PropValue::I32(response as i32)));
+            if c.eas_meeting_status() != 0 {
+                let requested = c.response_requested != Some(false);
+                put(Some(0x0063), Some(PropValue::Bool(requested)));
+                put(Some(0x0C17), Some(PropValue::Bool(requested)));
+                put(named_id(named, &nd::LID_F_INVITED), Some(PropValue::Bool(!c.is_received && c.meeting_request_sent)));
+                if c.recurrence.is_none() {
+                    put(named_id(named, &nd::LID_RECURRING), Some(PropValue::Bool(false)));
+                }
+                if c.is_received {
+                    put(named_id(named, &nd::LID_INTENDED_BUSY_STATUS), c.extra.get("intended_busy").and_then(Value::as_str).and_then(intended_busy).map(PropValue::I32));
+                }
+                if let Some(o) = c.organizer.as_ref().filter(|o| !o.email.is_empty()) {
+                    let name = if o.name.is_empty() { &o.email } else { &o.name };
+                    for [n, kind, address, entry, key, smtp] in [[0x0042u16, 0x0064, 0x0065, 0x0041, 0x003B, 0x5D02], [0x0C1A, 0x0C1E, 0x0C1F, 0x0C19, 0x0C1D, 0x5D01]] {
+                        put(Some(n), text(name));
+                        put(Some(kind), text("SMTP"));
+                        put(Some(address), text(&o.email));
+                        put(Some(entry), Some(PropValue::Binary(pv::one_off_entry_id(name, "SMTP", &o.email))));
+                        put(Some(key), Some(PropValue::Binary(pv::smtp_search_key(&o.email))));
+                        put(Some(smtp), text(&o.email));
+                    }
+                }
+                let (to, cc) = attendee_strings(&c);
+                put(named_id(named, &nd::LID_ALL_ATTENDEES_STRING), Some(PropValue::Unicode([to.as_str(), cc.as_str()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("; "))));
+                put(named_id(named, &nd::LID_TO_ATTENDEES_STRING), Some(PropValue::Unicode(to)));
+                put(named_id(named, &nd::LID_CC_ATTENDEES_STRING), Some(PropValue::Unicode(cc)));
+            }
             put(named_id(named, &nd::LID_REMINDER_SET), Some(PropValue::Bool(c.reminder_minutes.is_some())));
             put(named_id(named, &nd::LID_REMINDER_DELTA), Some(PropValue::I32(c.reminder_minutes.map_or(15, |m| m as i32))));
             put(Some(0x0036), Some(PropValue::I32(c.sensitivity.eas() as i32)));
@@ -576,7 +653,7 @@ pub fn to_props_with(class: &str, subject: &str, props: &Value, named: &NamedMap
             if let Some(info) = props.get(ex_assist::meeting::KEY).and_then(|v| serde_json::from_value::<ex_assist::meeting::MeetingInfo>(v.clone()).ok())
                 && ex_assist::meeting::is_meeting_class(class)
             {
-                m = meeting_props(&info, named);
+                m = meeting_props(class, &info, named);
             }
         }
     }
@@ -585,7 +662,7 @@ pub fn to_props_with(class: &str, subject: &str, props: &Value, named: &NamedMap
 
 /// The properties Exchange keeps on a meeting message from its calendar part (the `MeetingMessage` schema:
 /// `CalendarItemProperties` copied to the message by the Calendar Attendant and by `CalendarItemBase.SendMeetingMessages`).
-pub fn meeting_props(info: &ex_assist::meeting::MeetingInfo, named: &NamedMap) -> PropMap {
+pub fn meeting_props(class: &str, info: &ex_assist::meeting::MeetingInfo, named: &NamedMap) -> PropMap {
     let mut m = PropMap::new();
     let mut put = |def: &NamedDef, v: Option<PropValue>| {
         if let (Some(id), Some(v)) = (named_id(named, def), v) {
@@ -611,7 +688,44 @@ pub fn meeting_props(info: &ex_assist::meeting::MeetingInfo, named: &NamedMap) -
     if let Some(r) = info.response_status {
         put(&nd::LID_RESPONSE_STATUS, i32::try_from(r).ok().map(PropValue::I32));
     }
+    // A request and a cancellation carry the meeting's state (1 meeting, 2 received, 4 cancelled) and what
+    // VEvent.SetDefaultProperties / PromoteContents / PromoteAttendees give the item of a calendar part.
+    let class = class.to_ascii_lowercase();
+    let request = class.starts_with("ipm.schedule.meeting.request");
+    let cancellation = class.starts_with("ipm.schedule.meeting.canceled");
+    if request || cancellation {
+        put(&nd::LID_APPOINTMENT_STATE_FLAGS, Some(PropValue::I32(if request { 3 } else { 7 })));
+        put(&nd::LID_APPOINTMENT_MESSAGE_CLASS, text("IPM.Appointment"));
+        put(&nd::LID_WHERE, text(&info.location));
+        put(&nd::LID_RECURRING, Some(PropValue::Bool(info.is_recurring)));
+        if let (Some(a), Some(b)) = (info.start_whole, info.end_whole) {
+            put(&nd::LID_APPOINTMENT_DURATION, Some(PropValue::I32((b - a).num_minutes().clamp(0, i64::from(i32::MAX)) as i32)));
+        }
+    }
+    if request {
+        put(&nd::LID_F_INVITED, Some(PropValue::Bool(true)));
+        put(&nd::LID_INTENDED_BUSY_STATUS, info.intended_busy.as_deref().and_then(intended_busy).map(PropValue::I32));
+        put(&nd::LID_TO_ATTENDEES_STRING, Some(PropValue::Unicode(info.to_attendees.clone())));
+        put(&nd::LID_CC_ATTENDEES_STRING, Some(PropValue::Unicode(info.cc_attendees.clone())));
+        put(&nd::LID_ALL_ATTENDEES_STRING, Some(PropValue::Unicode([info.to_attendees.as_str(), info.cc_attendees.as_str()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("; "))));
+        // PidTagResponseRequested and PidTagReplyRequested.
+        m.insert(0x0063, PropValue::Bool(info.response_requested));
+        m.insert(0x0C17, PropValue::Bool(info.response_requested));
+    }
     m
+}
+
+/// `BusyType` of an iCalendar `X-MICROSOFT-CDO-INTENDEDSTATUS` value.
+fn intended_busy(v: &str) -> Option<i32> {
+    ["FREE", "TENTATIVE", "BUSY", "OOF", "WORKINGELSEWHERE"].iter().position(|n| n.eq_ignore_ascii_case(v)).map(|p| p as i32)
+}
+
+/// The names of the required and of the optional attendees, as PidLidToAttendeesString / CcAttendeesString list them.
+fn attendee_strings(c: &CalendarItem) -> (String, String) {
+    let of = |kind: ex_pim::AttendeeKind| {
+        c.attendees.iter().filter(|a| a.kind == kind && a.response != ResponseStatus::Organizer).map(|a| if a.name.is_empty() { a.email.as_str() } else { a.name.as_str() }).collect::<Vec<_>>().join("; ")
+    };
+    (of(ex_pim::AttendeeKind::Required), of(ex_pim::AttendeeKind::Optional))
 }
 
 fn dl_one_off(name: &str, addr_type: &str, address: &str) -> Vec<u8> {
@@ -831,6 +945,21 @@ fn apply_recurrence(c: &mut CalendarItem, set: &PropMap, named: &NamedMap, consu
     }
 }
 
+/// Takes out of `deleted` the other names of a field that `set` writes: [`apply`] takes them one after the other.
+pub fn keep_written_fields(deleted: &mut Vec<u16>, set: &PropMap, named: &NamedMap) {
+    let ids = |fixed: &[u16], defs: &[&crate::named::NamedDef]| fixed.iter().copied().chain(defs.iter().filter_map(|d| named.id_of(d))).collect::<Vec<u16>>();
+    for same in [
+        ids(&[0x0060], &[&nd::LID_APPOINTMENT_START_WHOLE, &nd::LID_COMMON_START]),
+        ids(&[0x0061], &[&nd::LID_APPOINTMENT_END_WHOLE, &nd::LID_COMMON_END]),
+        ids(&[0x0037, 0x0E1D, 0x003D], &[]),
+        ids(&[0x1000, 0x1013, 0x1009], &[]),
+    ] {
+        if same.iter().any(|id| set.contains_key(id)) {
+            deleted.retain(|id| !same.contains(id));
+        }
+    }
+}
+
 /// Applies set and deleted properties to the model of an existing (or new, `props` null) PIM item.
 pub fn apply(class: &str, subject: &str, props: &Value, set: &PropMap, deleted: &[u16], named: &NamedMap) -> Applied {
     let mut consumed: Vec<u16> = Vec::new();
@@ -947,6 +1076,40 @@ pub fn apply(class: &str, subject: &str, props: &Value, set: &PropMap, deleted: 
                     c.uid = g.uid();
                 }
                 c.global_object_id = Some(g.to_base64());
+            }
+            if let Some(Some(v)) = take(named_id(named, &nd::LID_APPOINTMENT_STATE_FLAGS))
+                && let Some(v) = int_of(&v)
+            {
+                c.set_eas_meeting_status(v);
+            }
+            if let Some(Some(v)) = take(named_id(named, &nd::LID_RESPONSE_STATUS)) {
+                c.my_response = match int_of(&v) {
+                    Some(1) => Some(ResponseStatus::Organizer),
+                    Some(2) => Some(ResponseStatus::Tentative),
+                    Some(3) => Some(ResponseStatus::Accepted),
+                    Some(4) => Some(ResponseStatus::Declined),
+                    Some(5) => Some(ResponseStatus::NotResponded),
+                    _ => None,
+                };
+            }
+            if let Some(Some(v)) = take(Some(0x0063)) {
+                c.response_requested = bool_of(&v);
+            }
+            // Derived from the fields above and from the attendees.
+            take(Some(0x0C17));
+            for d in [&nd::LID_ALL_ATTENDEES_STRING, &nd::LID_TO_ATTENDEES_STRING, &nd::LID_CC_ATTENDEES_STRING] {
+                take(named_id(named, d));
+            }
+            // The organizer, as the client copies it from the item it read: an SMTP address names it.
+            if c.eas_meeting_status() != 0 {
+                let of = |id: u16| set.get(&id).and_then(string_of).filter(|s| !s.is_empty());
+                if let Some(email) = [0x5D02, 0x0065].into_iter().filter_map(of).find(|a| a.contains('@')) {
+                    let name = of(0x0042).unwrap_or_default();
+                    c.organizer = Some(ex_pim::Person { name, email });
+                    for id in [0x0042, 0x0064, 0x0065, 0x0041, 0x003B, 0x5D02, 0x0C1A, 0x0C1E, 0x0C1F, 0x0C19, 0x0C1D, 0x5D01] {
+                        take(Some(id));
+                    }
+                }
             }
             apply_recurrence(&mut c, set, named, &mut consumed);
             if c.uid.is_empty() {

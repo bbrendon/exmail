@@ -462,6 +462,15 @@ async fn tasks_are_t_task_items_and_contacts_have_photos_and_attachments() {
     let (_, _, d) = call_as(&w.e, "alice@example.test", &format!(r#"<m:CreateAttachment><m:ParentItemId Id="{cid}"/><m:Attachments><t:FileAttachment><t:Name>ContactPicture.png</t:Name><t:IsContactPhoto>true</t:IsContactPhoto><t:Content>{png}</t:Content></t:FileAttachment></m:Attachments></m:CreateAttachment>"#)).await;
     assert_eq!(codes(&d), vec!["NoError"], "{d:?}");
     let att_id = first(&d, "AttachmentId").attr("Id").unwrap().to_owned();
+    // What MAPI had written for HasPicture does not outlive a change of the photo made here.
+    let store = &w.e.state.store;
+    let acct = store.account_by_address("alice@example.test").await.unwrap().unwrap().id;
+    let folder = store.folder_by_role(acct, ex_store::FolderRole::Contacts).await.unwrap().id;
+    let row = store.items(acct, folder).await.unwrap().iter().find(|i| i.subject.contains("Photo")).unwrap().id;
+    let key = ex_store::NamedPropKey::Lid { guid: uuid::Uuid::from_u128(0x0006_2004_0000_0000_c000_0000_0000_0046), lid: 0x8015 };
+    let has = store.named_property_ids(acct, &[key], true).await.unwrap()[0].unwrap();
+    let written = ex_store::PropBlob { tag: (u32::from(has) << 16) | 0x000B, value: vec![1] };
+    store.update_message(acct, row, ex_store::MessageUpdate { overlay_set: vec![written], ..Default::default() }).await.unwrap();
     let (_, _, d) = call_as(&w.e, "alice@example.test", &format!(r#"<m:GetItem><m:ItemShape><t:BaseShape>AllProperties</t:BaseShape></m:ItemShape><m:ItemIds><t:ItemId Id="{cid}"/></m:ItemIds></m:GetItem>"#)).await;
     assert_eq!(first(&d, "HasAttachments").trimmed(), "true");
     assert_eq!(first(&d, "IsContactPhoto").trimmed(), "true");
@@ -473,6 +482,7 @@ async fn tasks_are_t_task_items_and_contacts_have_photos_and_attachments() {
     assert_eq!(codes(&d), vec!["NoError"], "{d:?}");
     let (_, _, d) = call_as(&w.e, "alice@example.test", &format!(r#"<m:GetItem><m:ItemShape><t:BaseShape>AllProperties</t:BaseShape></m:ItemShape><m:ItemIds><t:ItemId Id="{cid}"/></m:ItemIds></m:GetItem>"#)).await;
     assert_eq!(first(&d, "HasAttachments").trimmed(), "false");
+    assert!(store.item_overlay(acct, row).await.unwrap().iter().all(|p| p.tag >> 16 != u32::from(has)));
 }
 
 fn base64_png() -> String {

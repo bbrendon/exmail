@@ -463,11 +463,26 @@ pub(crate) async fn submit_meeting(env: &Env, host: &dyn Host, mailbox: &Mailbox
             let target = m.recips.iter().find(|r| !r.email.is_empty()).map(Recip::person).ok_or(Failure::NoRecipients)?;
             let mut item = item_from(env, m, entry.as_ref().map(|e| &e.cal), mailbox, &goid);
             item.attendees.retain(|a| mailbox.owns(&a.email));
+            // The subject of the answer ("Accepted: Planning") is not the meeting's: the reply names it after the
+            // meeting of the calendar, and the message keeps the subject the client wrote.
+            match entry.as_ref().filter(|e| !e.cal.subject.is_empty()) {
+                Some(e) => item.subject = e.cal.subject.clone(),
+                None => {
+                    if let Some(rest) = ["Accepted: ", "Tentative: ", "Declined: ", "New Time Proposed: "].iter().find_map(|p| item.subject.strip_prefix(p)) {
+                        item.subject = rest.to_owned();
+                    }
+                }
+            }
             if item.organizer.as_ref().is_none_or(|o| o.email.is_empty()) {
                 item.organizer = Some(Person { name: target.name.clone(), email: target.email.clone() });
             }
             item.is_received = true;
-            let comment = m.body.as_deref().filter(|b| !b.is_empty());
+            // Outlook writes the comment as HTML: the message keeps it, and the reply's COMMENT is its text.
+            let html = m.doc.as_ref().and_then(|d| d.html.clone());
+            let text = m.body.clone().filter(|b| !b.trim().is_empty()).or_else(|| html.as_deref().map(|h| crate::view::strip_html(h).trim().to_owned()));
+            let text = text.filter(|t| !t.is_empty());
+            let html = html.filter(|_| text.is_some());
+            let comment = text.as_deref();
             let counter = flag(prop(env, m, &nd::LID_APPOINTMENT_COUNTER_PROPOSAL));
             let reply = if counter {
                 let (Some(s), Some(e)) = (time(prop(env, m, &nd::LID_APPOINTMENT_PROPOSED_START_WHOLE)), time(prop(env, m, &nd::LID_APPOINTMENT_PROPOSED_END_WHOLE))) else {
@@ -478,8 +493,11 @@ pub(crate) async fn submit_meeting(env: &Env, host: &dyn Host, mailbox: &Mailbox
             } else {
                 itip::respond(&item, &mailbox.address, status, comment, &opts).map_err(|_| Failure::Invalid)?.reply
             };
-            let Some(reply) = reply else { return Err(Failure::NoRecipients) };
-            let raw = meeting::compose(&reply, &mailbox.display_name, now, host.hostname(), comment.map(str::to_owned), None).map_err(|_| Failure::Failed)?;
+            let Some(mut reply) = reply else { return Err(Failure::NoRecipients) };
+            if !m.subject.is_empty() {
+                reply.subject = m.subject.to_owned();
+            }
+            let raw = meeting::compose(&reply, &mailbox.display_name, now, host.hostname(), comment.map(str::to_owned), html).map_err(|_| Failure::Failed)?;
             host.send(acting, raw, reply.to.clone()).await.map_err(|e| {
                 tracing::info!(error = %e, "MAPI meeting response refused");
                 Failure::Failed

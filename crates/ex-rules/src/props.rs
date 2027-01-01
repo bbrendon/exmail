@@ -124,6 +124,10 @@ pub mod ec {
     pub const NOT_FOUND: u32 = 0x8004_010F;
     /// ecSyncObjectDeleted: the object an ICS import names is gone.
     pub const SYNC_OBJECT_DELETED: u32 = 0x8004_0800;
+    /// ecSyncConflict: both sides changed the object and the client asked to be told (FailOnConflict).
+    pub const SYNC_CONFLICT: u32 = 0x8004_0802;
+    /// MAPI_W_PARTIAL_COMPLETION: some of the objects the operation names were not handled.
+    pub const PARTIAL_COMPLETION: u32 = 0x0004_0680;
     /// ecSyncIgnore: the server already holds the imported change.
     pub const SYNC_IGNORE: u32 = 0x8004_0801;
     /// ecSyncNoParent: the parent folder an ICS import names is not there.

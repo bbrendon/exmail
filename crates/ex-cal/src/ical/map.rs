@@ -620,10 +620,14 @@ fn read_event(e: &Event, rd: &mut Reader, method: Option<&Method>) -> CalendarIt
     c.is_meeting = !att.is_empty();
     c.attendees = att;
     c.attendee_details = details;
-    if e.attendees.iter().any(|a| a.rsvp == Some(true)) {
-        c.response_requested = Some(true);
-    } else if !e.attendees.is_empty() && e.attendees.iter().all(|a| a.rsvp == Some(false)) {
-        c.response_requested = Some(false);
+    // An answer is asked when an attendee that is no resource has it asked
+    // (CalendarAttendee.IsResponseRequested: true unless RSVP says FALSE); a request for resources only asks when one of
+    // them has it (ResponseRequestedForResourceOnlyMeetings); a request without attendees asks none.
+    let request = matches!(method, Some(Method::Request));
+    let asked = |resource: bool| e.attendees.iter().filter(|a| a.is_resource() == resource).map(|a| a.rsvp != Some(false)).reduce(|a, b| a || b);
+    let requested = asked(false).or_else(|| if request { asked(true) } else { None }).unwrap_or(false);
+    if request || !e.attendees.is_empty() {
+        c.response_requested = Some(requested);
     }
     c.reminder_minutes = reminder_of(e, method, c.start, c.end);
     if let Some(b) = e.x("X-MICROSOFT-DISALLOW-COUNTER").and_then(boolean_from_string) {

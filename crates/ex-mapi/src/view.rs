@@ -43,6 +43,11 @@ pub const MSGFLAG_HASATTACH: i32 = 0x10;
 pub const MSGFLAG_FROMME: i32 = 0x20;
 pub const MSGFLAG_ASSOCIATED: i32 = 0x40;
 
+/// Whether a keyword of an item is a flag another protocol keeps there (`$MDNSent`, `\Seen`), not a category.
+pub(crate) fn is_protocol_keyword(k: &str) -> bool {
+    k.starts_with('$') || k.starts_with('\\')
+}
+
 /// A multi-value property id for the keyword (category) list: PidNameKeywords in PS_PUBLIC_STRINGS.
 pub fn keywords_def() -> &'static crate::named::NamedDef {
     &crate::named_defs::NAME_KEYWORDS
@@ -422,6 +427,13 @@ impl ItemView {
         if f.contains(ex_store::Flags::ASSOCIATED) {
             v |= MSGFLAG_ASSOCIATED;
         }
+        // A pending receipt shows as mfNotifyRead / mfNotifyUnread (lab: 0x322 until it is sent or dropped).
+        if !env.public && f.contains(ex_store::Flags::READ_RECEIPT_PENDING) {
+            v |= 0x100;
+        }
+        if !env.public && f.contains(ex_store::Flags::NOT_READ_RECEIPT_PENDING) {
+            v |= 0x200;
+        }
         if self.has_attachments(env).await {
             v |= MSGFLAG_HASATTACH;
         }
@@ -588,8 +600,11 @@ impl ItemView {
         let it = &self.item;
         match idn {
             // The state is in the index bits (`Flags::FLAGGED`, `Flags::FLAG_COMPLETE`), which IMAP, EAS and EWS write too.
+            // A message nobody flagged has no PidTagFlagStatus (lab: ecNotFound). A value of 0 makes a Cached Mode client
+            // take it for the server's state and drop a flag it set offline.
             id::FLAG_STATUS => {
-                return Some(i(it.flags.follow_up_status()));
+                let status = it.flags.follow_up_status();
+                return (status != 0).then(|| i(status));
             }
             id::ICON_INDEX => {
                 if let Some(v) = self.overlay.get(&idn) {
@@ -631,7 +646,14 @@ impl ItemView {
             // By name: a `const` definition has no single address, so a pointer comparison depends on the optimizer.
             && def.canonical == keywords_def().canonical
         {
-            return if it.keywords.is_empty() { None } else { Some(PropValue::MvUnicode(it.keywords.clone())) };
+            let list: Vec<String> = self.categories().cloned().collect();
+            if !list.is_empty() {
+                return Some(PropValue::MvUnicode(list));
+            }
+            // An appointment, contact or task another protocol stored may have them in its model only.
+            if self.is_mime() {
+                return None;
+            }
         }
         // An encrypted message keeps its type in the Internet headers set (lab: tests/live/smime_probe.py).
         if idn >= 0x8000 && self.is_mime() && env.named.id_of(&crate::named_defs::NAME_CONTENT_TYPE) == Some(idn) {
@@ -647,7 +669,7 @@ impl ItemView {
                 return Some(v);
             }
             // The meeting properties of a meeting message (the calendar part is converted to properties).
-            if ex_assist::meeting::is_meeting_class(&self.item.item_class) && idn >= 0x8000 {
+            if ex_assist::meeting::is_meeting_class(&self.item.item_class) {
                 self.ensure_names(env).await;
                 if let Some(v) = self.pim_map(&env.named).get(&idn) {
                     return Some(v.clone());
@@ -814,6 +836,20 @@ impl ItemView {
         if self.conversation_id().is_some() {
             ids.push(t::CONVERSATION_ID);
         }
+        // These are stored properties of the message (`PropertySchemaPopulation` default mappings, e.g.
+        // FlagStatus) or ones `MapiMessage.InternalGetAllProperties` adds, so the list holds each that has a value. Here
+        // they come from the item row, its flag bits or its content. A Cached Mode client replaces its copy with the
+        // list a download sends: what is left out is gone there.
+        for (id, ptype) in DERIVED {
+            let tag = PropTag::new(id, ptype);
+            if self.get_raw(env, tag).await.is_some() {
+                ids.push(tag);
+            }
+        }
+        // The sender of an appointment without a message file (`non_mime_defaults`).
+        if !self.is_mime() && pim::kind_of(&self.item.item_class) == Some(pim::Kind::Appointment) {
+            ids.extend([t::SENDER_NAME, t::SENDER_EMAIL_ADDRESS, t::SENDER_ADDRESS_TYPE, t::SENDER_SMTP_ADDRESS, t::SENT_REPRESENTING_NAME, t::SENT_REPRESENTING_EMAIL_ADDRESS, t::SENT_REPRESENTING_ADDRESS_TYPE, t::SENT_REPRESENTING_SMTP_ADDRESS]);
+        }
         if self.is_mime() {
             let doc = self.doc(env).await;
             // A Cached Mode client copies the message with this list, and Outlook builds a reply's
@@ -860,6 +896,13 @@ impl ItemView {
         if dumpster_folder_of(env, self.item.folder_id).is_some() {
             ids.push(t::DELETED_ON);
         }
+        // The categories are a stored property of the item (`InternalSchema.Categories`, PS_PUBLIC_STRINGS
+        // "Keywords"), whoever set them: MapiMessage.InternalGetAllProperties lists it and a download carries it.
+        if self.categories().next().is_some()
+            && let Some(Some(id)) = env.named.ids_for(env.store(), env.account(), &[keywords_def().key()], true).await.first()
+        {
+            ids.push(PropTag::new(*id, pt::UNICODE | pt::MV));
+        }
         for (id, v) in &self.overlay {
             ids.push(PropTag::new(*id, v.ptype()));
         }
@@ -867,7 +910,19 @@ impl ItemView {
         ids.retain(|t| seen.insert(t.id()));
         ids
     }
+
+    /// The item's keywords without those the other protocols keep their flags in (`$Forwarded`, `\Seen`, ...).
+    fn categories(&self) -> impl Iterator<Item = &String> {
+        self.item.keywords.iter().filter(|k| !is_protocol_keyword(k))
+    }
 }
+
+/// Priority, read receipt asked, DisplayBcc, DisplayCc, DisplayTo, MessageStatus, the time the message was delivered
+/// or renewed, IconIndex, LastVerbExecuted, FlagStatus and the search key.
+const DERIVED: [(u16, u16); 11] = [
+    (0x0026, pt::LONG), (0x0029, pt::BOOLEAN), (0x0E02, pt::UNICODE), (0x0E03, pt::UNICODE), (0x0E04, pt::UNICODE), (0x0E17, pt::LONG),
+    (0x0F02, pt::SYSTIME), (id::ICON_INDEX, pt::LONG), (id::LAST_VERB, pt::LONG), (id::FLAG_STATUS, pt::LONG), (0x300B, pt::BINARY),
+];
 
 fn display_list(l: &[Person]) -> String {
     l.iter().map(|p| p.display().to_owned()).collect::<Vec<_>>().join("; ")
@@ -1217,7 +1272,8 @@ pub fn attach_prop(num: u32, a: &Att, extra: &PropMap, tag: PropTag, cpid: u32) 
         0x370E => s(a.content_type.clone()),
         0x3712 => s(a.content_id.clone()?),
         0x3713 => s(a.content_location.clone()?),
-        0x7FFE => b(a.inline),
+        // A contact photo is hidden without being inline.
+        0x7FFE => extra.get(&0x7FFE).cloned().unwrap_or_else(|| b(a.inline)),
         0x370B => extra.get(&0x370B).cloned().unwrap_or(i(-1)),
         0x3714 => i(if a.inline { 4 } else { 0 }),
         0x7FFD => i(if a.inline { 8 } else { 0 }),

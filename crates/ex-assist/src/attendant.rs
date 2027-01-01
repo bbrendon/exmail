@@ -89,6 +89,11 @@ pub(crate) fn message_info(outcome: Option<&Outcome>, cal: &Calendar, imp: Optio
     info.organizer = imp.and_then(|i| i.item.organizer.as_ref().map(|o| o.email.clone())).unwrap_or_default();
     info.external = !d.internal;
     info.response_requested = imp.is_none_or(|i| i.item.response_requested != Some(false));
+    if let Some(i) = imp {
+        let names = |kind: ex_pim::AttendeeKind| i.item.attendees.iter().filter(|a| a.kind == kind).map(|a| if a.name.is_empty() { a.email.as_str() } else { a.name.as_str() }).collect::<Vec<_>>().join("; ");
+        (info.to_attendees, info.cc_attendees) = (names(ex_pim::AttendeeKind::Required), names(ex_pim::AttendeeKind::Optional));
+        info.intended_busy = i.item.extra.get("intended_busy").and_then(|v| v.as_str()).map(str::to_owned);
+    }
     (info.has_body, info.has_attachments) = meeting::body_and_attachments(d.raw);
     Some((props.message_class.to_owned(), info))
 }

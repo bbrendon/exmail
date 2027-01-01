@@ -949,6 +949,9 @@ impl Store {
         if let Some(t) = &index {
             Self::index_put(&mut tx, id, t).await?;
         }
+        if matches!(origin, Origin::Delivered) {
+            crate::delivered_to::set_delivery_props(&mut tx, account_id, id, flags).await?;
+        }
         match origin {
             Origin::Saved => events::item_event(&mut tx, events::CREATED, id, None).await?,
             Origin::Delivered => {
@@ -1156,6 +1159,29 @@ impl Store {
         let item = self.item(account_id, item_id).await?;
         self.notify(account_id, Some(item.folder_id), modseq);
         Ok(item)
+    }
+
+    /// Drops pending receipt bits of `flags` and nothing else: the message keeps its modseq (no change number, change
+    /// key or sync change), and watchers are told it was modified.
+    pub async fn clear_receipt_flags(&self, account_id: i64, item_id: i64, flags: Flags) -> Result<()> {
+        let bits = flags.0 & (Flags::READ_RECEIPT_PENDING.0 | Flags::NOT_READ_RECEIPT_PENDING.0);
+        let mut tx = self.begin_write().await?;
+        let n = sqlx::query("UPDATE item SET flags = flags & ~?1 WHERE account_id = ?2 AND id = ?3 AND flags & ?1 <> 0")
+            .bind(bits)
+            .bind(account_id)
+            .bind(item_id)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        if n == 0 {
+            return Ok(());
+        }
+        events::item_event(&mut tx, events::MODIFIED, item_id, None).await?;
+        tx.commit().await?;
+        // No folder: nothing of any folder changed, only the event is to be read.
+        let modseq = self.modseq(account_id).await?;
+        self.notify(account_id, None, modseq);
+        Ok(())
     }
 
     /// [`Store::set_flags`] (keywords unchanged) for many items of the mailbox in one transaction: every item gets its own

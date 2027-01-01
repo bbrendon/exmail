@@ -129,3 +129,30 @@ async fn deleting_the_flag_status_property_removes_the_flag() {
     update(delete("0x1090")).await;
     assert_eq!(state().await.0, "NotFlagged");
 }
+
+#[tokio::test]
+async fn the_reminder_a_client_stored_on_a_message_is_answered() {
+    let e = env().await;
+    let store = e.state.store.clone();
+    let a = store.account_by_address("alice@example.test").await.unwrap().unwrap();
+    let inbox = store.folder_by_role(a.id, FolderRole::Inbox).await.unwrap();
+    let item = store.append_message(a.id, inbox.id, &mail("reminder", 2), Flags(0), &[], None).await.unwrap();
+    let id = crate::ids::encode_item(&idctx(), item.id);
+    let get = format!(r#"<m:GetItem><m:ItemShape><t:BaseShape>AllProperties</t:BaseShape></m:ItemShape><m:ItemIds><t:ItemId Id="{id}"/></m:ItemIds></m:GetItem>"#);
+    assert!(!call(&e, &get).await.1.contains("ReminderIsSet"), "a message without a reminder has no member");
+    // PidLidReminderSet, ReminderTime, ReminderSignalTime and ReminderDelta, as Outlook stores them.
+    for set in ["true", "false"] {
+        let fields: String = [(34051, "Boolean", set), (34050, "SystemTime", "2027-03-01T09:00:00Z"), (34144, "SystemTime", "2027-03-01T09:00:00Z"), (34049, "Integer", "0")]
+            .iter()
+            .map(|(lid, ty, v)| {
+                let uri = format!(r#"<t:ExtendedFieldURI DistinguishedPropertySetId="Common" PropertyId="{lid}" PropertyType="{ty}"/>"#);
+                format!("<t:SetItemField>{uri}<t:Message><t:ExtendedProperty>{uri}<t:Value>{v}</t:Value></t:ExtendedProperty></t:Message></t:SetItemField>")
+            })
+            .collect();
+        let r = call(&e, &format!(r#"<m:UpdateItem ConflictResolution="AlwaysOverwrite" MessageDisposition="SaveOnly"><m:ItemChanges><t:ItemChange><t:ItemId Id="{id}"/><t:Updates>{fields}</t:Updates></t:ItemChange></m:ItemChanges></m:UpdateItem>"#)).await.1;
+        assert!(r.contains("NoError"), "{r}");
+        let g = call(&e, &get).await.1;
+        let want = format!("<t:ReminderDueBy>2027-03-01T09:00:00Z</t:ReminderDueBy><t:ReminderIsSet>{set}</t:ReminderIsSet><t:ReminderNextTime>2027-03-01T09:00:00Z</t:ReminderNextTime><t:ReminderMinutesBeforeStart>0</t:ReminderMinutesBeforeStart><t:DisplayCc");
+        assert!(g.contains(&want), "{g}");
+    }
+}

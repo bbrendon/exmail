@@ -415,6 +415,19 @@ impl Store {
         )
     }
 
+    /// Whether that message is in the folder `folder_id`: a key can name more than one (uploads of moved messages
+    /// used to make a second one).
+    pub async fn item_by_source_key_in(&self, account_id: i64, folder_id: i64, key: &[u8]) -> Result<Option<i64>> {
+        Ok(
+            sqlx::query_scalar("SELECT id FROM item WHERE account_id = ? AND src_key = ? AND folder_id = ?")
+                .bind(account_id)
+                .bind(key)
+                .bind(folder_id)
+                .fetch_optional(self.pool())
+                .await?,
+        )
+    }
+
     /// The folder whose imported SourceKey is `key`.
     pub async fn folder_by_source_key(&self, account_id: i64, key: &[u8]) -> Result<Option<i64>> {
         Ok(sqlx::query_scalar(
@@ -446,6 +459,33 @@ impl Store {
             .await?
             .rows_affected();
         if n == 0 { Err(Error::NotFound) } else { Ok(()) }
+    }
+
+    /// A new change key and PredecessorChangeList for a message, in force until it changes again; its SourceKey,
+    /// content and change numbers stay.
+    pub async fn set_item_versions(&self, account_id: i64, item_id: i64, chg_key: &[u8], pcl: &[u8]) -> Result<()> {
+        let n = sqlx::query("UPDATE item SET chg_key = ?, pcl = ?, ics_cn = change_cn WHERE account_id = ? AND id = ?")
+            .bind(chg_key)
+            .bind(pcl)
+            .bind(account_id)
+            .bind(item_id)
+            .execute(self.writer())
+            .await?
+            .rows_affected();
+        if n == 0 { Err(Error::NotFound) } else { Ok(()) }
+    }
+
+    /// Whether the message was deleted or moved out of the folder (the folder's MidsetDeleted).
+    pub async fn deleted_from_folder(&self, account_id: i64, folder_id: i64, item_id: i64) -> Result<bool> {
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM tombstone t JOIN folder f ON f.id = t.folder_id \
+             WHERE f.account_id = ? AND t.folder_id = ? AND t.item_id = ?)",
+        )
+        .bind(account_id)
+        .bind(folder_id)
+        .bind(item_id)
+        .fetch_one(self.pool())
+        .await?)
     }
 
     /// Records the identity a client imported for a folder (valid for the folder's current `modseq`).

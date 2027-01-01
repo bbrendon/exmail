@@ -36,6 +36,7 @@ pub mod pim;
 mod ptags;
 mod schema;
 pub mod pv;
+mod read_flag;
 pub mod rights;
 pub mod rop;
 pub mod rop_folder;
@@ -114,6 +115,8 @@ mod table_incremental_tests;
 mod table_lazy_tests;
 #[cfg(test)]
 mod read_flags_tests;
+#[cfg(test)]
+mod report_tests;
 #[cfg(test)]
 mod ics_lean_tests;
 #[cfg(test)]
