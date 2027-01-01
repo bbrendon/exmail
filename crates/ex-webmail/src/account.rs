@@ -95,6 +95,8 @@ fn env(state: &AppState) -> Env {
         data_dir: config.data_dir.clone(),
         devices: None,
         inbox_rules: None,
+        dkim: None,
+        certificates: None,
     }
 }
 

@@ -47,6 +47,8 @@ async fn the_server_and_the_command_line_keep_each_others_changes() {
         data_dir: data.clone(),
         devices: None,
         inbox_rules: None,
+        dkim: None,
+        certificates: None,
     };
     let bob = store.create_account("bob@example.com", "Bob", None).await.unwrap().id;
     // The lists are there before anyone changes them.

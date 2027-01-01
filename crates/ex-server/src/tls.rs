@@ -48,20 +48,60 @@ fn stamp(path: &Path) -> Stamp {
     Some((m.modified().ok()?, m.len()))
 }
 
+/// Largest file read here. Certificates and the files of acme.rs are far smaller.
+const MAX_FILE: u64 = 8 * 1024 * 1024;
+
+/// Reads a whole file. The cmdlets do this as root in a directory of the service user, and the server at any time: neither a pipe nor a
+/// device nor an endless file may hold them up.
+pub fn read_file(path: &Path) -> std::io::Result<Vec<u8>> {
+    use std::{io::Read, os::unix::fs::OpenOptionsExt};
+    let f = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(path)?;
+    if !f.metadata()?.is_file() {
+        return Err(std::io::Error::other("it is not a regular file"));
+    }
+    let mut data = Vec::new();
+    f.take(MAX_FILE + 1).read_to_end(&mut data)?;
+    if data.len() as u64 > MAX_FILE {
+        return Err(std::io::Error::other("it is too large"));
+    }
+    Ok(data)
+}
+
 /// The certificate in use and where it comes from; reloads it on request.
 #[derive(Debug)]
 pub struct CertStore {
     current: Arc<Current>,
-    cert: PathBuf,
-    key: PathBuf,
-    /// What the files looked like when they were last read (successfully or not).
-    seen: Mutex<(Stamp, Stamp)>,
+    /// The files of [`certificate_files`]. The first certificate that exists is used.
+    files: Vec<(PathBuf, PathBuf)>,
+    /// Which one is in use, and what the files looked like when they were last read (successfully or not).
+    seen: Mutex<(usize, Vec<(Stamp, Stamp)>)>,
+}
+
+/// The files with the certificate and its key, in the order in which they are tried: those of `[tls]` and no others; or the ACME
+/// certificate (one file with both, acme.rs), also when no more are requested, and then the self-signed one.
+pub fn certificate_files(config: &Config) -> Vec<(PathBuf, PathBuf)> {
+    match &config.tls {
+        Some(t) => vec![(t.cert.clone(), t.key.clone())],
+        None => own_files(config).into(),
+    }
+}
+
+/// The files that the server writes itself: the ACME certificate and the self-signed one.
+pub fn own_files(config: &Config) -> [(PathBuf, PathBuf); 2] {
+    let acme = crate::acme::certificate_file(config);
+    [(acme.clone(), acme), (config.data_dir.join("selfsigned.crt"), config.data_dir.join("selfsigned.key"))]
 }
 
 impl CertStore {
-    fn read(cert: &Path, key_path: &Path) -> anyhow::Result<CertifiedKey> {
-        let certs = load_certs(cert)?;
-        let key = load_key(key_path)?;
+    pub(crate) fn read(cert: &Path, key_path: &Path) -> anyhow::Result<CertifiedKey> {
+        let data = |p: &Path| read_file(p).with_context(|| format!("reading {}", p.display()));
+        Self::parse((cert, &data(cert)?), (key_path, &data(key_path)?))
+    }
+
+    /// The certificate and the key in the content of their files.
+    pub(crate) fn parse((cert, chain): (&Path, &[u8]), (key_path, key): (&Path, &[u8])) -> anyhow::Result<CertifiedKey> {
+        let certs = load_certs(cert, chain)?;
+        let key = load_key(key_path, key)?;
         let ck = CertifiedKey::from_der(certs, key, &aws_lc_rs::default_provider())
             .with_context(|| format!("{} and {} do not form a usable certificate", cert.display(), key_path.display()))?;
         // The private key must belong to the first certificate: a renewal that replaced one file and not
@@ -70,55 +110,83 @@ impl CertStore {
         Ok(ck)
     }
 
+    fn stamps(&self) -> Vec<(Stamp, Stamp)> {
+        self.files.iter().map(|(cert, key)| (stamp(cert), stamp(key))).collect()
+    }
+
+    /// The files to read now: the first that exist, but never ones that come after those in use. A certificate that was deleted
+    /// stays in use until the next start.
+    fn to_read(&self, in_use: usize) -> Option<usize> {
+        if self.files.len() == 1 { Some(0) } else { (0..=in_use).find(|i| self.files[*i].0.exists()) }
+    }
+
     /// Reads the certificate chain and key again. On any error (missing or unreadable file, bad PEM, key not
     /// matching the certificate) the certificate in use stays and the error is returned.
     pub fn reload(&self) -> anyhow::Result<()> {
-        *self.seen.lock().unwrap_or_else(|e| e.into_inner()) = (stamp(&self.cert), stamp(&self.key));
-        let ck = Self::read(&self.cert, &self.key)?;
+        // Held until the certificate is in place: two reloads at once (the watcher and the ACME task) must not end
+        // with the older file in use and the newer one marked as seen.
+        let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+        seen.1 = self.stamps();
+        let i = self.to_read(seen.0).with_context(|| format!("{} does not exist", self.files[seen.0].0.display()))?;
+        let ck = Self::read(&self.files[i].0, &self.files[i].1)?;
         *self.current.0.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(ck);
+        seen.0 = i;
         Ok(())
     }
 
-    /// True when either file changed since it was last read.
+    /// True when a file changed since it was last read.
     pub fn files_changed(&self) -> bool {
-        *self.seen.lock().unwrap_or_else(|e| e.into_inner()) != (stamp(&self.cert), stamp(&self.key))
+        self.seen.lock().unwrap_or_else(|e| e.into_inner()).1 != self.stamps()
     }
 
     /// The reload as the server logs it.
     fn reload_logged(&self, why: &str) {
-        match self.reload() {
-            Ok(()) => info!(cert = %self.cert.display(), why, "TLS certificate reloaded"),
-            Err(e) => error!(cert = %self.cert.display(), why, error = format!("{e:#}"), "TLS certificate NOT reloaded; keeping the previous one"),
+        let result = self.reload();
+        let cert = &self.files[self.seen.lock().unwrap_or_else(|e| e.into_inner()).0].0;
+        match result {
+            Ok(()) => info!(cert = %cert.display(), why, "TLS certificate reloaded"),
+            Err(e) => error!(cert = %cert.display(), why, error = format!("{e:#}"), "TLS certificate NOT reloaded; keeping the previous one"),
         }
     }
 }
 
+/// The self-signed certificate for `hostname` kept in `data_dir/selfsigned.{crt,key}`, made when it is not there.
+fn self_signed(config: &Config) -> anyhow::Result<(PathBuf, PathBuf)> {
+    let [_, (cert, key)] = own_files(config);
+    if !cert.exists() || !key.exists() {
+        warn!(hostname = %config.hostname, "no [tls] configured; generating a self-signed certificate");
+        let names = vec![config.hostname.clone(), format!("autodiscover.{}", domain_of(&config.hostname))];
+        let ck = rcgen::generate_simple_self_signed(names)?;
+        write_private(&key, ck.signing_key.serialize_pem().as_bytes())?;
+        std::fs::write(&cert, ck.cert.pem())?;
+    }
+    Ok((cert, key))
+}
+
 /// Builds the TLS acceptor from the configured PEM files, or a self-signed certificate for `hostname`
-/// kept in `data_dir/selfsigned.{crt,key}` so it stays the same across restarts. The returned store reloads
-/// the files into the same acceptor (see [`watch`]).
+/// kept in `data_dir/selfsigned.{crt,key}` so it stays the same across restarts. Once an ACME certificate was issued it is that one:
+/// the start never waits for the certificate authority. The
+/// returned store reloads the files into the same acceptor (see [`watch`]).
 pub async fn acceptor(config: &Config) -> anyhow::Result<(TlsAcceptor, Arc<CertStore>)> {
-    let (cert_path, key_path) = match &config.tls {
-        Some(t) => (t.cert.clone(), t.key.clone()),
-        None => {
-            let cert = config.data_dir.join("selfsigned.crt");
-            let key = config.data_dir.join("selfsigned.key");
-            if !cert.exists() || !key.exists() {
-                warn!(hostname = %config.hostname, "no [tls] configured; generating a self-signed certificate");
-                let names = vec![config.hostname.clone(), format!("autodiscover.{}", domain_of(&config.hostname))];
-                let ck = rcgen::generate_simple_self_signed(names)?;
-                write_private(&key, ck.signing_key.serialize_pem().as_bytes())?;
-                std::fs::write(&cert, ck.cert.pem())?;
+    let files = certificate_files(config);
+    let (in_use, first) = if config.tls.is_some() {
+        (0, CertStore::read(&files[0].0, &files[0].1)?)
+    } else {
+        let acme = &files[0].0;
+        match CertStore::read(acme, acme) {
+            Ok(ck) => (0, ck),
+            Err(e) => {
+                if acme.exists() {
+                    error!(cert = %acme.display(), error = format!("{e:#}"), "the ACME certificate cannot be used; starting with the self-signed one");
+                }
+                let (cert, key) = self_signed(config)?;
+                (1, CertStore::read(&cert, &key)?)
             }
-            (cert, key)
         }
     };
-    let first = CertStore::read(&cert_path, &key_path)?;
-    let store = Arc::new(CertStore {
-        current: Arc::new(Current(RwLock::new(Arc::new(first)))),
-        seen: Mutex::new((stamp(&cert_path), stamp(&key_path))),
-        cert: cert_path.clone(),
-        key: key_path,
-    });
+    let store = CertStore { current: Arc::new(Current(RwLock::new(Arc::new(first)))), files, seen: Mutex::default() };
+    *store.seen.lock().unwrap_or_else(|e| e.into_inner()) = (in_use, store.stamps());
+    let (store, cert_path) = (Arc::new(store), certificate_files(config).swap_remove(in_use).0);
     let mut cfg = ServerConfig::builder().with_no_client_auth().with_cert_resolver(store.current.clone());
     // HTTP/1.1 only: Exchange clients (EAS, EWS, MAPI/HTTP) all speak HTTP/1.1.
     cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
@@ -277,16 +345,19 @@ fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
     std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path)?.write_all(data)
 }
 
-fn load_certs(path: &Path) -> anyhow::Result<Vec<CertificateDer<'static>>> {
-    let data = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
-    let certs = rustls_pemfile::certs(&mut data.as_slice()).collect::<Result<Vec<_>, _>>()?;
+/// The parser's own text quotes the line it stumbled over, which can be a private key.
+fn not_pem(path: &Path) -> anyhow::Error {
+    anyhow::anyhow!("{} is not a valid PEM file", path.display())
+}
+
+fn load_certs(path: &Path, mut data: &[u8]) -> anyhow::Result<Vec<CertificateDer<'static>>> {
+    let certs = rustls_pemfile::certs(&mut data).collect::<Result<Vec<_>, _>>().map_err(|_| not_pem(path))?;
     anyhow::ensure!(!certs.is_empty(), "no certificates in {}", path.display());
     Ok(certs)
 }
 
-fn load_key(path: &Path) -> anyhow::Result<PrivateKeyDer<'static>> {
-    let data = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
-    rustls_pemfile::private_key(&mut data.as_slice())?.with_context(|| format!("no private key in {}", path.display()))
+fn load_key(path: &Path, mut data: &[u8]) -> anyhow::Result<PrivateKeyDer<'static>> {
+    rustls_pemfile::private_key(&mut data).map_err(|_| not_pem(path))?.with_context(|| format!("no private key in {}", path.display()))
 }
 
 /// How long a client may take to send a request head (slowloris guard; also bounds an idle keep-alive

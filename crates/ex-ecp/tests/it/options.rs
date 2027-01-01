@@ -109,6 +109,8 @@ async fn junk_of(s: &Site, who: &str) -> (Vec<String>, bool) {
         data_dir: s.dir.path().to_path_buf(),
         devices: None,
         inbox_rules: None,
+        dkim: None,
+        certificates: None,
     };
     let r = ex_directory::shell::invoke::invoke(&s.state.store, &env, "Get-MailboxJunkEmailConfiguration", &[("Identity", ex_directory::shell::Value::Str(format!("{who}@example.test")))]).await.unwrap();
     let o = &r.objects[0];
@@ -329,6 +331,8 @@ async fn op(s: &Site, cmdlet: &str, params: &[(&str, ex_directory::shell::Value)
         data_dir: s.dir.path().to_path_buf(),
         devices: None,
         inbox_rules: None,
+        dkim: None,
+        certificates: None,
     };
     ex_directory::shell::invoke::invoke(&s.state.store, &env, cmdlet, params).await.unwrap_or_else(|e| panic!("{cmdlet}: {e:?}"));
 }
@@ -444,6 +448,8 @@ async fn message_of(s: &Site, who: &str, props: &[&str]) -> Vec<String> {
         data_dir: s.dir.path().to_path_buf(),
         devices: None,
         inbox_rules: None,
+        dkim: None,
+        certificates: None,
     };
     let r = ex_directory::shell::invoke::invoke(&s.state.store, &env, "Get-MailboxMessageConfiguration", &[("Identity", ex_directory::shell::Value::Str(format!("{who}@example.test")))]).await.unwrap();
     let o = &r.objects[0];
@@ -632,6 +638,8 @@ async fn devices_of(s: &Site, who: &str) -> Vec<String> {
         data_dir: s.dir.path().to_path_buf(),
         devices: Some(std::sync::Arc::new(ex_eas::EasDevices::new(s.state.config.data_dir.clone()).with_state(s.state.clone()))),
         inbox_rules: None,
+        dkim: None,
+        certificates: None,
     };
     match ex_directory::shell::invoke::invoke(&s.state.store, &env, "Get-MobileDeviceStatistics", &[("Mailbox", sv(&format!("{who}@example.test")))]).await {
         Ok(r) => r.objects.iter().map(|o| format!("{:?}", o.get("DeviceID"))).collect(),

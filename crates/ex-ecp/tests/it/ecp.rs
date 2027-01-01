@@ -429,6 +429,8 @@ async fn the_shell_page_is_rendered_from_the_operators_files_for_an_administrato
         data_dir: e._dir.path().to_path_buf(),
         devices: None,
         inbox_rules: None,
+        dkim: None,
+        certificates: None,
     };
     let args: Vec<String> = ["Add-RoleGroupMember", "Organization Management", "-Member", "alice@example.test"].iter().map(|s| (*s).to_owned()).collect();
     ex_directory::shell::run(&e.state.store, &shell_env, &args, &mut Vec::new(), &mut Vec::new()).await.unwrap();

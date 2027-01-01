@@ -137,8 +137,7 @@ fn find_group(ctx: &Ctx<'_>, rbac: &Rbac, ident: &str) -> Result<RoleGroupView, 
 fn role_obj(ctx: &Ctx<'_>, r: &'static m::RoleDef) -> Obj {
     let s = r.scopes();
     let entries: Vec<String> = r
-        .entries
-        .iter()
+        .all_entries()
         .map(|e| {
             let mut t = format!("(Microsoft.Exchange.Management.PowerShell.E2010) {}", e.cmdlet);
             for p in e.params.split(',').filter(|p| !p.is_empty()) {
@@ -203,7 +202,7 @@ pub(crate) async fn get_management_role(ctx: &mut Ctx<'_>, b: Bound) -> Result<O
         }
         // One entry must match the name and every parameter pattern.
         if cmdlet.is_some() || !params.is_empty() {
-            let ok = r.entries.iter().any(|e| {
+            let ok = r.all_entries().any(|e| {
                 cmdlet.as_deref().is_none_or(|c| name_matches(c, e.cmdlet))
                     && params.iter().all(|p| e.params.split(',').any(|x| name_matches(p, x)))
             });

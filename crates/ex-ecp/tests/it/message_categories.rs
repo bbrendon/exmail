@@ -235,6 +235,8 @@ async fn a_user_sees_her_own_categories_only_and_a_user_without_the_role_none() 
         data_dir: s.state.config.data_dir.clone(),
         devices: None,
         inbox_rules: None,
+        dkim: None,
+        certificates: None,
     };
     let mut out = Vec::new();
     let mut err = Vec::new();

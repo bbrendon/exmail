@@ -62,6 +62,8 @@ pub(super) async fn org_mgmt_roles() -> (tempfile::TempDir, ex_directory::rbac_q
         data_dir: dir.path().to_path_buf(),
         devices: None,
         inbox_rules: None,
+        dkim: None,
+        certificates: None,
     };
     let args: Vec<String> = ["Add-RoleGroupMember", "Organization Management", "-Member", "ann@contoso.com"].iter().map(|s| (*s).to_owned()).collect();
     run(&store, &env, &args, &mut Vec::new(), &mut Vec::new()).await.unwrap();

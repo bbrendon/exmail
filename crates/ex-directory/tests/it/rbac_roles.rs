@@ -26,6 +26,8 @@ async fn lab() -> Lab {
         data_dir: dir.path().to_path_buf(),
         devices: None,
         inbox_rules: None,
+        dkim: None,
+        certificates: None,
     };
     for (a, n) in [("ann@contoso.com", "Ann"), ("bob@contoso.com", "Bob"), ("cy@contoso.com", "Cy")] {
         store.create_account(a, n, None).await.unwrap();
@@ -236,7 +238,7 @@ fn every_shell_cmdlet_has_a_role_entry() {
     // Cmdlets no canned role has an entry for (so the evaluator denies them to everybody; the shell run without RBAC still works).
     // `*-RecipientPermission`: only the datacenter's `CannedRoles_Tenant` lists them; `CannedRoles_Enterprise` has no entry.
     let no_canned_role: &[&str] = &["Add-RecipientPermission", "Get-RecipientPermission", "Remove-RecipientPermission"];
-    let have: std::collections::HashSet<String> = ex_directory::rbac_data::ROLES.iter().flat_map(|r| r.entries.iter().map(|e| e.cmdlet.to_ascii_lowercase())).collect();
+    let have: std::collections::HashSet<String> = ex_directory::rbac_data::ROLES.iter().flat_map(|r| r.all_entries().map(|e| e.cmdlet.to_ascii_lowercase())).collect();
     let missing: Vec<&str> = ex_directory::shell::cmdlets()
         .into_iter()
         .filter(|c| !have.contains(&c.to_ascii_lowercase()) && !no_canned_role.iter().any(|n| n.eq_ignore_ascii_case(c)))

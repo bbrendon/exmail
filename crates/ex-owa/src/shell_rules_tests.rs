@@ -43,6 +43,8 @@ fn shell_env(e: &Env) -> ShellEnv {
         data_dir: e.dir.path().to_path_buf(),
         devices: None,
         inbox_rules: Some(Arc::new(crate::ShellInboxRules::new(e.state.clone()))),
+        dkim: None,
+        certificates: None,
     }
 }
 

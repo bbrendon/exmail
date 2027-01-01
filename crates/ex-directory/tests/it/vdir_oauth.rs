@@ -22,6 +22,8 @@ async fn oauth_setting_round_trips_per_virtual_directory() {
         data_dir: dir.path().to_path_buf(),
         devices: None,
         inbox_rules: None,
+        dkim: None,
+        certificates: None,
     };
     for (noun, name, key) in [
         ("Autodiscover", "Autodiscover (Default Web Site)", "autodiscover"),
@@ -70,6 +72,8 @@ async fn activesync_client_cert_auth_round_trips() {
         data_dir: dir.path().to_path_buf(),
         devices: None,
         inbox_rules: None,
+        dkim: None,
+        certificates: None,
     };
     let ident = "Microsoft-Server-ActiveSync (Default Web Site)";
     let out = go(&store, &env, &["Get-ActiveSyncVirtualDirectory", "--fl", "ClientCertAuth"]).await.unwrap();

@@ -4,7 +4,7 @@ use crate::{
     track,
     BoxIo, Limits, Mode, antispam,
     delivery::{self, Inbound, Rcpt, TlsInfo},
-    dsn, mime, route,
+    dsn, email_auth, mime, route,
 };
 use ex_auth::Credentials;
 use ex_directory::transport::receive;
@@ -12,6 +12,7 @@ use ex_directory::transport::protocollog::LogSession;
 use ex_http::AppState;
 use std::{
     net::SocketAddr,
+    sync::Arc,
     time::{Duration, Instant},
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1361,8 +1362,29 @@ impl Session {
         }
         // The reply counts the bytes received, not the headers added below.
         let received = data.len();
+        // One look at the anti-phish policy for the whole message. A store that cannot be read gives the last known one. With
+        // none at all nobody knows whether the administrator asked for protection: a message of a stranger waits at the
+        // sender's server, which neither loses it nor lets a forged one through. Mail of users is not checked. All that
+        // depends on the policy there is whether results in this server's name are removed, and to remove them is safe.
+        let policy = match self.state.store.anti_phish_policy().await {
+            Ok(p) => p,
+            Err(_) if self.auth.is_some() => Arc::new(email_auth::AntiPhishPolicy { enabled: true, ..Default::default() }),
+            Err(_) => {
+                if let Some(text) = email_auth::PUT_OFF.put_off(Instant::now()) {
+                    tracing::error!("{text}");
+                }
+                return self.say(451, "4.3.0 Temporary server error. Please try again later.");
+            }
+        };
+        // A DKIM signature covers the bytes as they came, so they are kept from before the changes below.
+        let outside = policy.enabled && self.mode == Mode::Relay && self.auth.is_none();
+        let original = (outside && !self.has_right(receive::right::BYPASS_ANTI_SPAM)).then(|| Arc::new(data.clone()));
         let data = mime::normalize_headers(data);
-        let data = mime::patch_received(data, &txn.sender, &self.state.config.hostname);
+        let mut data = mime::patch_received(data, &txn.sender, &self.state.config.hostname);
+        // From users too: a reader trusts what is written in this server's name.
+        if policy.enabled {
+            data = email_auth::remove_own_results(data, &self.state.config.hostname);
+        }
         let helo = self.helo.clone().unwrap_or_default();
         let authenticated = self.auth.is_some();
         // The header firewall comes first: the agents must not see (or trust) organization headers a sender made up.
@@ -1401,6 +1423,22 @@ impl Session {
             inb.refused = out.rejected;
             rcpts = out.deliver.iter().map(|a| rcpt_like(&rcpts_in, a)).collect();
             quarantined = out.quarantined.iter().map(|a| rcpt_like(&rcpts_in, a)).collect();
+        }
+        if let Some(received) = original {
+            let msg = email_auth::Message { peer: self.peer.ip(), helo: &inb.helo, mail_from: &txn.sender, received, stored: &data };
+            let out = email_auth::check(&self.state, &policy, &msg).await;
+            match out.action {
+                email_auth::Action::Reject(text) => return self.say(550, &text),
+                email_auth::Action::Defer(text) => return self.say(451, &text),
+                email_auth::Action::Junk => {
+                    email_auth::junk_stamp(&self.state, &mut inb.stamps);
+                    // The envelope sender is probably forged as well: whatever happens to the message, he gets no report.
+                    inb.dsn.no_reports = !out.sender_proven;
+                }
+                email_auth::Action::Deliver => {}
+            }
+            // In front of the message, so below the `Received` headers of this server: the place RFC 8601 gives it.
+            data.splice(0..0, out.header.into_bytes());
         }
         let acct = self.auth.as_ref().map(|a| a.account.id);
         if let Some(user) = acct {

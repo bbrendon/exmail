@@ -27,6 +27,8 @@ async fn owa_virtual_directory_authentication_flags() {
         data_dir: dir.path().to_path_buf(),
         devices: None,
         inbox_rules: None,
+        dkim: None,
+        certificates: None,
     };
     let (out, _) = go(&store, &env, "Get-OwaVirtualDirectory").await.unwrap();
     assert!(

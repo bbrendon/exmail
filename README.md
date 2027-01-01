@@ -48,6 +48,9 @@ The screenshots show a local test server with made-up demo mailboxes.
   Exchange's calendar assistant.
 - **Transport**: SMTP receive and send connectors, the outbound queue, inbox rules, Exchange's anti-spam agents
   (Connection Filtering, Sender ID/SPF, Content Filter) and the Junk E-mail rule.
+- **Beyond Exchange Server**, off by default: DKIM signatures on outgoing mail with the cmdlets of Exchange Online
+  (`docs/dkim.md`), SPF, DKIM and DMARC checks of incoming mail, also with its cmdlets (`docs/dmarc.md`), and certificates
+  from Let's Encrypt (`docs/acme.md`).
 - **Directory**: local users (argon2) or Active Directory logon over LDAP, NTLM and Kerberos, groups, permissions,
   and OpenID Connect sign-in for the browser clients (`docs/authentik.md`).
 - **Retention**: retention policies and tags, In-Place Archives, litigation hold, and deleted mailboxes kept for 30 days.
@@ -67,7 +70,7 @@ cp config/exmail.example.toml exmail.toml      # edit hostname, domains, [tls]
 ```
 
 Without a `[tls]` section exmail generates a self-signed certificate (testing only; phones and Outlook need a
-trusted certificate for the host name).
+trusted certificate for the host name). `Set-AcmeConfig` has it request one from Let's Encrypt (`docs/acme.md`).
 
 Other admin commands: `user passwd <addr>`, `user alias <addr> <alias>`, `user list`, `user auth <addr> ldap|local`,
 `user test-login <addr>`. Shared and resource mailboxes, groups, permissions, connectors and the rest are managed
@@ -107,7 +110,7 @@ deploy/package.sh                                   # writes dist/exmail-<versio
 
 Step by step (certificates, backups, upgrades, logs) and the Docker image: `docs/install.md`. Behind HAProxy:
 `docs/haproxy.md`. DNS records for mail flow and automatic client setup: `docs/dns.md`. Anti-spam settings:
-`docs/antispam.md`.
+`docs/antispam.md`. DKIM and DMARC: `docs/dkim.md`, `docs/dmarc.md`. Certificates from Let's Encrypt: `docs/acme.md`.
 
 ## Storage
 
@@ -119,6 +122,7 @@ Everything lives under `data_dir` (default `/var/lib/exmail`):
 | `blobs/ab/cd/…` | raw messages, one file per distinct message, named by SHA-256 (optionally zstd-compressed) |
 | `eas/eas.db` | ActiveSync per-device sync state |
 | `queue/` | outbound mail waiting for delivery |
+| `acme/` | the certificate from Let's Encrypt and its private key, when `Set-AcmeConfig` turned it on |
 
 Back up with `sqlite3 store.db ".backup store.bak"` (and the same for `eas/eas.db`), then copy `blobs/`; files there
 never change after they are written. One SQLite store is meant for small and medium installs (up to low thousands

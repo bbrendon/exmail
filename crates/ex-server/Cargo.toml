@@ -8,6 +8,8 @@ publish.workspace = true
 [dependencies]
 anyhow = "1.0.105"
 axum = "0.8.9"
+base64 = "0.23.1"
+chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
 clap = { version = "4.6.10", features = ["derive"] }
 ex-auth = { version = "0.1.0", path = "../ex-auth" }
 ex-assist = { version = "0.1.0", path = "../ex-assist" }
@@ -26,20 +28,27 @@ ex-smtp = { version = "0.1.0", path = "../ex-smtp" }
 ex-store = { version = "0.1.0", path = "../ex-store" }
 ex-webmail = { version = "0.1.0", path = "../ex-webmail" }
 futures-util = "0.3.34"
-hyper-util = { version = "0.1.21", features = ["tokio", "server-auto", "service"] }
+httpdate = "1.0.3"
+hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "tls12"] }
+hyper-util = { version = "0.1.21", features = ["tokio", "server-auto", "service", "client-legacy", "http1"] }
+libc = "0.2"
 rcgen = "0.14.11"
 rpassword = "7.5.5"
 rustls-pemfile = "2.2.0"
 tokio = { version = "1.54.1", features = ["full"] }
 tokio-rustls = "0.26.6"
-toml = "1.2.3"
 tower-service = "0.3.3"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+instant-acme = { version = "0.8.6", features = ["time", "x509-parser"] }
+rustls-native-certs = "0.8.5"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1.0.154"
+sha1 = "0.11.0"
+x509-parser = "0.18"
 
 [dev-dependencies]
 aws-lc-rs = "1"
-serde_json = "1.0.154"
-base64 = "0.23.1"
+rcgen = { version = "0.14.11", features = ["x509-parser"] }
 tempfile = "3"
 time = "0.3"

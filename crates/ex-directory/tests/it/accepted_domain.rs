@@ -21,6 +21,8 @@ async fn lab() -> Lab {
         data_dir: dir.path().to_path_buf(),
         devices: None,
         inbox_rules: None,
+        dkim: None,
+        certificates: None,
     };
     Lab { _dir: dir, store, env }
 }
@@ -239,5 +241,7 @@ fn lab_env(l: &Lab) -> Env {
         data_dir: l._dir.path().to_path_buf(),
         devices: None,
         inbox_rules: None,
+        dkim: None,
+        certificates: None,
     }
 }

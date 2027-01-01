@@ -80,11 +80,16 @@ pub struct Envelope {
     pub helo: String,
     /// Unix seconds the message was accepted (`Arrival-Date`).
     pub arrival: i64,
+    /// The envelope sender is probably forged (the message failed DMARC and goes to Junk Email): no report of any kind goes to
+    /// him, whatever becomes of the message and of the copies made of it. The queue does not store this; its recipients get
+    /// `NOTIFY=NEVER` instead ([`crate::queue::enqueue_dsn`]).
+    #[serde(skip)]
+    pub no_reports: bool,
 }
 
 impl Envelope {
     pub fn new(ret: Ret, envid: Option<String>, helo: &str) -> Self {
-        Self { ret, envid, helo: helo.to_owned(), arrival: chrono::Utc::now().timestamp() }
+        Self { ret, envid, helo: helo.to_owned(), arrival: chrono::Utc::now().timestamp(), no_reports: false }
     }
 }
 
@@ -587,6 +592,16 @@ pub async fn send(state: &AppState, account_id: Option<i64>, r: &Report<'_>) {
     if to.is_empty() {
         return;
     }
+    if r.env.no_reports {
+        for c in r.rcpts {
+            tracing::info!(sender = %to, recipient = %c.address, kind = ?r.kind, response = %c.diagnostic, "no report to the sender, because the message failed DMARC");
+        }
+        if r.kind == Kind::Failed {
+            let rcpts: Vec<String> = r.rcpts.iter().map(|c| c.address.clone()).collect();
+            crate::track::badmail(state, r.original, &rcpts, "DSN suppressed, orig message failed DMARC");
+        }
+        return;
+    }
     if r.kind == Kind::Failed && mime::header_value(r.original, "x-ms-exchange-message-is-ndr").is_some() {
         let rcpts: Vec<String> = r.rcpts.iter().map(|c| c.address.clone()).collect();
         crate::track::badmail(state, r.original, &rcpts, "NDRing already generated NDR");
@@ -668,6 +683,7 @@ pub async fn send(state: &AppState, account_id: Option<i64>, r: &Report<'_>) {
                 Kind::Delivered => Some(delivery::MsgType::Dr),
                 _ => None,
             },
+            own: true,
             ..Default::default()
         },
     };

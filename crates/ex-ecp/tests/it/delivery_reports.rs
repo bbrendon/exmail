@@ -374,6 +374,8 @@ async fn the_pages_send_search_report_and_detail_for_a_user_and_an_administrator
         data_dir: s.state.config.data_dir.clone(),
         devices: None,
         inbox_rules: None,
+        dkim: None,
+        certificates: None,
     };
     let args: Vec<String> = ["Add-RoleGroupMember", "Organization Management", "-Member", "admin@example.test"].iter().map(|s| (*s).to_owned()).collect();
     ex_directory::shell::run(&s.state.store, &env, &args, &mut Vec::new(), &mut Vec::new()).await.unwrap();
@@ -484,6 +486,8 @@ async fn the_administrators_answers_have_the_members_of_the_lab_answers() {
         data_dir: s.state.config.data_dir.clone(),
         devices: None,
         inbox_rules: None,
+        dkim: None,
+        certificates: None,
     };
     let args: Vec<String> = ["Add-RoleGroupMember", "Organization Management", "-Member", "admin@example.test"].iter().map(|s| (*s).to_owned()).collect();
     ex_directory::shell::run(&s.state.store, &env, &args, &mut Vec::new(), &mut Vec::new()).await.unwrap();
@@ -562,6 +566,8 @@ async fn shell(s: &Site, args: &[&str]) {
         data_dir: s.state.config.data_dir.clone(),
         devices: None,
         inbox_rules: None,
+        dkim: None,
+        certificates: None,
     };
     let args: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
     let mut err = Vec::new();

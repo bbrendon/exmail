@@ -155,6 +155,8 @@ pub async fn report(state: &AppState, inb: &Inbound, snap: &Snapshot, sender: &s
     let mut sys = system_inbound(state);
     sys.forwarding.journal.skip = true;
     sys.forwarding.journal.report = true;
+    // The report carries the From of the journaled message, so it is only as much ours as that message is.
+    sys.forwarding.own = delivery::originates(snap, inb, raw);
     tracing::info!(targets = targets.len(), recipients = routed.len(), "journal report");
     if let Err(e) = Box::pin(delivery::deliver(state, &sys, &from, from_account, &rcpts, &body)).await {
         tracing::warn!(error = %e, "delivering a journal report failed");

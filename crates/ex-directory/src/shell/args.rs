@@ -341,7 +341,7 @@ fn parse_bool(v: &str) -> Option<bool> {
 fn empty_text_ok(p: &Param) -> bool {
     // the `SecureString` parameters of `Set-Mailbox` take an empty one (length 0: not set); the URL parameters of the
     // virtual directories are refused by their own check (lab text)
-    p.mandatory.is_empty() && (EMPTY_TEXT_PARAMS.contains(&p.name) || matches!(p.name, "OldPassword" | "NewPassword" | "InternalUrl" | "ExternalUrl"))
+    p.mandatory.is_empty() && (EMPTY_TEXT_PARAMS.contains(&p.name) || matches!(p.name, "OldPassword" | "NewPassword" | "InternalUrl" | "ExternalUrl" | "ContactEmail" | "DirectoryUrl" | "HttpListen" | "RootCertificateFile"))
 }
 
 /// What the lab answers for `""` to a parameter that refuses it (`Set-<X> -<Param> ''`, svc-rea sessions 2026-12-23 and -24). A

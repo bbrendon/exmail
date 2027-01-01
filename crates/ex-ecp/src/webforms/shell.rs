@@ -114,6 +114,10 @@ fn resource(env: &Env, spec: &str) -> Res<String> {
 /// `XmlSiteMapProvider` with security trimming: the accessible nodes only.
 fn build_node(env: &Env, cfg: &Config, x: &Xml) -> Res<Option<NavNode>> {
     let url = x.attr("url").unwrap_or("");
+    // Its role is there for `Get-ExchangeCertificate`, but nearly none of the page's other cmdlets and services is.
+    if url.eq_ignore_ascii_case("CertMgmt/Certificates.aspx") {
+        return Ok(None);
+    }
     if !url.is_empty() && !cfg.url_allowed(env.roles, url) {
         return Ok(None);
     }
@@ -140,7 +144,7 @@ fn build_node(env: &Env, cfg: &Config, x: &Xml) -> Res<Option<NavNode>> {
 }
 
 /// `_Default.CreateNavTree`.
-fn create_nav_tree(env: &Env, cfg: &Config) -> Res<NavNode> {
+pub(super) fn create_nav_tree(env: &Env, cfg: &Config) -> Res<NavNode> {
     let sm = cfg.site_map().ok_or_else(|| Unsupported("Web.sitemap missing".into()))?;
     let root = sm.child("siteMapNode").ok_or_else(|| Unsupported("Web.sitemap without a root".into()))?;
     match build_node(env, cfg, root)? {

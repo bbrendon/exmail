@@ -278,7 +278,7 @@ impl RbacContext {
                 continue;
             }
             role_types.insert(a.role.role_type.to_owned());
-            for e in a.role.entries {
+            for e in a.role.all_entries() {
                 entries.push(CtxEntry {
                     name: format!("{}\\{}", e.snapin, e.cmdlet).to_ascii_lowercase(),
                     params: e.params.split(',').filter(|p| !p.is_empty()).map(str::to_ascii_lowercase).collect(),

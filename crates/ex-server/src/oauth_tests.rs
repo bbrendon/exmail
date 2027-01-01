@@ -104,6 +104,8 @@ async fn cmd_args(srv: &Server, args: Vec<String>) {
         data_dir: std::env::temp_dir(),
         devices: None,
         inbox_rules: None,
+        dkim: None,
+        certificates: None,
     };
     let (mut out, mut err) = (Vec::new(), Vec::new());
     run(&srv.store, &env, &args, &mut out, &mut err).await.unwrap_or_else(|e| panic!("{line}: {}", e.0));

@@ -108,6 +108,10 @@ pub struct Forwarding {
     pub journal: crate::journal::State,
     /// The message is one an inbox rule generated (tracking: `RECEIVE` of source `MAILBOXRULE` instead of `SUBMIT`).
     pub rule: Option<InboxRule>,
+    /// The content is this server's own: a mailbox submitted it and its From was checked, or the server wrote it itself.
+    /// `store_submit`, `system` and `auth_as` do not say that: a rule's redirect of outside mail and the release of a moderated
+    /// message have them too. Only what is set here (or passes the check of [`originates`]) may be DKIM-signed.
+    pub own: bool,
 }
 
 /// What the message tracking row of a rule-generated message says about the rule.
@@ -290,7 +294,7 @@ pub(crate) fn timespan(d: std::time::Duration) -> String {
 }
 
 /// Header fields of a block, each with its folded continuation lines.
-fn split_fields(head: &[u8]) -> Vec<&[u8]> {
+pub(crate) fn split_fields(head: &[u8]) -> Vec<&[u8]> {
     let mut out: Vec<&[u8]> = vec![];
     let (mut start, mut pos) = (0, 0);
     for line in head.split_inclusive(|&b| b == b'\n') {
@@ -628,6 +632,24 @@ pub fn domain_of(addr: &str) -> &str {
     addr.rsplit_once('@').map_or("", |(_, d)| d)
 }
 
+/// Does the message originate here, so that the domain of its From may vouch for it (DKIM)? True for what
+/// [`Forwarding::own`] marks, and for what an authenticated SMTP client sent with a From it may use. False for everything
+/// else, first of all outside mail that is only passed on (forwarding, groups, contacts, relay domains), whatever its From says.
+///
+/// The receive connector's check ([`crate::route::verify_client`]) is not enough: it judges the Sender header when there is
+/// one, and as in Exchange lets a meeting request, or a From that is no object of ours, pass with somebody else's From. The
+/// permission is that of the client (`auth_as`), not of the sender account, which forwarding replaces with the mailbox.
+pub(crate) fn originates(snap: &ex_directory::Snapshot, inb: &Inbound, raw: &[u8]) -> bool {
+    if inb.forwarding.own {
+        return true;
+    }
+    if inb.system || inb.store_submit {
+        return false;
+    }
+    let Some(client) = inb.auth_as.as_deref().and_then(|a| snap.account_for_address(a)) else { return false };
+    crate::dkim::from_address(raw).is_some_and(|from| snap.send_permission(client, &from) != SendPermission::Denied)
+}
+
 /// Resolves the recipients like the transport categorizer, delivers one copy to every local mailbox and
 /// mail-enabled public folder, queues the remote addresses (contacts and non-local domains) and sends the sender
 /// an NDR for the recipients that were refused (group restrictions, folder permission, unknown address of one of
@@ -653,6 +675,9 @@ pub async fn deliver(
         let incoming = crate::moderation::Incoming { vote: inb.forwarding.vote.as_ref(), msg_type: inb.forwarding.msg_type };
         if let crate::moderation::Verdict::Refused(response) = crate::moderation::decision(state, &snap, sender, internal, &incoming, raw).await {
             let failed: Vec<(String, String)> = arb.iter().map(|r| (r.addr.clone(), response.to_owned())).collect();
+            if inb.dsn.no_reports {
+                crate::track::failed(state, &ids, raw, "ROUTING", sender, &failed);
+            }
             queue::send_failure_ndr(state, sender, sender_account, &failed, raw, &inb.dsn, &[]).await;
         }
         if rest.is_empty() {
@@ -702,7 +727,7 @@ pub async fn deliver(
     // (`250 2.1.5 Resolver.MT.StartModeration`, no report), or the recipient fails.
     let mut moderation_failed: Vec<(String, String)> = vec![];
     for m in &cat.moderated {
-        if let Err(response) = crate::moderation::start(state, &snap, m, sender, raw).await {
+        if let Err(response) = crate::moderation::start(state, &snap, m, sender, raw, originates(&snap, inb, raw), inb.dsn.no_reports).await {
             // A loop fails the recipient with DsnRequested Never.
             if response == crate::moderation::LOOP {
                 tracing::info!(recipient = %m.address, "moderation loop: recipient failed without a report");
@@ -860,8 +885,9 @@ pub async fn deliver(
     // duplicate a local copy, never lose a remote one.
     if !remote.is_empty() {
         let out = stamp(state, inb, sender, raw, false, &net_id, None);
+        let own = originates(&snap, inb, &out);
         for (domain, addrs) in remote {
-            queue::enqueue_dsn(state, sender, sender_account, &domain, addrs, &out, &inb.dsn, &req).await?;
+            queue::enqueue_dsn(state, sender, sender_account, &domain, addrs, &out, &inb.dsn, &req, own).await?;
         }
     }
     // Mailboxes the Redirection Agent forwards are delivered (if at all) by the resubmitted copy.
@@ -914,6 +940,8 @@ pub async fn deliver(
             // The Inbox rules of the mailbox. choose the folder and what else happens.
             let account = state.store.account(id).await?;
             let mut plan = crate::inbox_rules::plan(state, &account, sender, &copy, &inb.rule_history).await;
+            // A redirect passes the message on as it is; it stays this server's own only if it was before.
+            plan.own = !plan.jobs.is_empty() && originates(&snap, inb, raw);
             if let Some(code) = plan.bounce {
                 let (smtp, text) = match code {
                     13 => ("552 5.2.3", "Message too large"),
@@ -1481,7 +1509,11 @@ pub async fn submit_with_history(
             .into_iter()
             .collect();
         let ctx = crate::outbound::Ctx { display_name: &names, sender_domain: domain_of(&account.primary_address), representing, conversation_index, languages };
-        crate::outbound::render(raw, &ctx)
+        let rendered = crate::outbound::render(raw, &ctx);
+        // Nobody else writes results in this server's name, a mailbox client neither (see `Session::finish` for SMTP).
+        // With a policy that is not known they are removed, which is the safe side, and the message goes on.
+        let remove = state.store.anti_phish_policy().await.map_or(true, |p| p.enabled);
+        if remove { crate::email_auth::remove_own_results(rendered, &state.config.hostname) } else { rendered }
     };
     let cleaned = mime::remove_header(&copy, "bcc");
     let rule = forwarding.rule.clone();
@@ -1501,7 +1533,8 @@ pub async fn submit_with_history(
         submission_hop: true,
         system: false,
         rule_history,
-        forwarding,
+        // The From was checked above and `render` wrote it.
+        forwarding: Forwarding { own: true, ..forwarding },
     };
     // Message tracking: a mailbox client submitted the message.
     // The store driver hands the message to the transport over SMTP, which logs its `RECEIVE` under the new mail

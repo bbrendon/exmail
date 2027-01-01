@@ -95,6 +95,8 @@ async fn cmdlet(e: &Env, line: &[&str]) {
         data_dir: e.state.config.data_dir.clone(),
         devices: None,
         inbox_rules: None,
+        dkim: None,
+        certificates: None,
     };
     let args: Vec<String> = line.iter().map(|s| (*s).to_owned()).collect();
     let (mut out, mut err) = (Vec::new(), Vec::new());
@@ -516,6 +518,8 @@ async fn guid_of(e: &Env, who: &str) -> String {
         data_dir: e.state.config.data_dir.clone(),
         devices: None,
         inbox_rules: None,
+        dkim: None,
+        certificates: None,
     };
     let r = ex_directory::shell::invoke::invoke(&e.state.store, &env, "Get-Recipient", &[("Identity", ex_directory::shell::Value::Str(who.into()))]).await.unwrap();
     r.objects[0].get("Guid").and_then(|g| g.as_str()).unwrap().to_owned()

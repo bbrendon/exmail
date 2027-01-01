@@ -13,6 +13,15 @@ mod pim_item;
 mod session;
 mod utf7;
 
+/// The authors the ENVELOPE of a message shows, as `mailbox@host`. For the tests of the DMARC checks, which must have judged
+/// everybody a client shows.
+#[doc(hidden)]
+pub fn envelope_authors(raw: &[u8]) -> Vec<String> {
+    let headers = mime::parse_headers(raw, 0, raw.len());
+    let list = mime::header(&headers, "from").map(mime::parse_addresses).unwrap_or_default();
+    list.into_iter().filter_map(|a| Some(format!("{}@{}", a.mailbox?, a.host?))).collect()
+}
+
 use conn::Conn;
 use ex_http::AppState;
 use ex_directory::popimap::{Limits, Protocol, ServerSettings, Slot};

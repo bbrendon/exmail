@@ -14,6 +14,24 @@ fn parameters_exist_on_the_exchange_cmdlets() {
     ))
     .unwrap();
     real.extend(decompiled);
+    // Exchange Server does not have these. The parameters are those of the cmdlets' pages on Microsoft Learn (Exchange Online).
+    for (cmdlet, params) in [
+        ("Get-AntiPhishPolicy", "Identity"),
+        ("Set-AntiPhishPolicy", "Identity,AdminDisplayName,DmarcQuarantineAction,DmarcRejectAction,Enabled,HonorDmarcPolicy"),
+        ("Get-DkimSigningConfig", "Identity"),
+        ("New-DkimSigningConfig", "DomainName,Enabled,AdminDisplayName,BodyCanonicalization,HeaderCanonicalization,KeySize"),
+        ("Rotate-DkimSigningConfig", "Identity,KeySize"),
+        ("Set-DkimSigningConfig", "Identity,AdminDisplayName,BodyCanonicalization,Enabled,HeaderCanonicalization,PublishTxtRecords"),
+        // Exchange Server has the first two (Microsoft Learn); -Acme and the other two cmdlets are ours, for what Exchange cannot do.
+        ("Get-ExchangeCertificate", "Identity,Thumbprint,DomainController,DomainName,Instance,Server"),
+        ("New-ExchangeCertificate", "Acme,Force"),
+        ("Get-AcmeConfig", ""),
+        ("Set-AcmeConfig", "AcceptTermsOfService,ContactEmail,DirectoryUrl,DomainName,Enabled,Force,HttpListen,RootCertificateFile"),
+    ] {
+        real.insert(cmdlet.into(), params.split(',').map(str::to_owned).collect());
+    }
+    // Ours, on no page of Microsoft.
+    real.get_mut("Rotate-DkimSigningConfig").unwrap().push("Force".into());
     let common = [
         "Confirm",
         "WhatIf",

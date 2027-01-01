@@ -17,6 +17,8 @@ async fn lab() -> (Env, i64, [String; 2]) {
         data_dir: e.state.config.data_dir.clone(),
         devices: None,
         inbox_rules: None,
+        dkim: None,
+        certificates: None,
     };
     for line in [
         &["New-RetentionPolicyTag", "all30", "-Type", "All", "-RetentionEnabled", "$true", "-AgeLimitForRetention", "30", "-RetentionAction", "DeleteAndAllowRecovery"][..],
@@ -228,6 +230,8 @@ async fn archive_lab() -> (Env, i64) {
         data_dir: e.state.config.data_dir.clone(),
         devices: None,
         inbox_rules: None,
+        dkim: None,
+        certificates: None,
     };
     for line in ["Enable-Mailbox alice -Archive", "Set-Mailbox alice -RetentionPolicy Default_MRM_Policy"] {
         let line: Vec<String> = line.split(' ').map(|s| s.replace('_', " ")).collect();

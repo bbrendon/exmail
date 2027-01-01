@@ -22,6 +22,8 @@ async fn lab() -> Lab {
         data_dir: dir.path().to_path_buf(),
         devices: None,
         inbox_rules: None,
+        dkim: None,
+        certificates: None,
     };
     let ann = store.create_account("ann@contoso.com", "Ann", None).await.unwrap().id;
     Lab { _dir: dir, store, env, ann }

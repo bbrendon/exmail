@@ -64,6 +64,10 @@ pub struct Entry {
     /// (`SmtpResponse.MessageDeletedByAdministrativeAction`).
     #[serde(default)]
     pub remove_with_ndr: bool,
+    /// The message originates here (`delivery::originates`), so it may get the DKIM signature of its From domain when it
+    /// is transmitted. An entry written before signing existed does not say so and stays unsigned.
+    #[serde(default)]
+    pub originates: bool,
 }
 
 impl Entry {
@@ -112,10 +116,12 @@ pub async fn enqueue(
     rcpts: Vec<String>,
     raw: &[u8],
 ) -> std::io::Result<()> {
-    enqueue_dsn(state, sender, account_id, domain, rcpts, raw, &Envelope::new(Ret::Default, None, &state.config.hostname), &[]).await
+    enqueue_dsn(state, sender, account_id, domain, rcpts, raw, &Envelope::new(Ret::Default, None, &state.config.hostname), &[], false).await
 }
 
-/// [`enqueue`] with the DSN request of the message and its recipients.
+/// [`enqueue`] with the DSN request of the message and its recipients, and whether the message originates here. A message
+/// without reports ([`Envelope::no_reports`]) is queued with `NOTIFY=NEVER` for every recipient: that outlives a restart, and the
+/// next server is asked for the same.
 #[allow(clippy::too_many_arguments)]
 pub async fn enqueue_dsn(
     state: &AppState,
@@ -126,6 +132,7 @@ pub async fn enqueue_dsn(
     raw: &[u8],
     env: &Envelope,
     requests: &[(String, RcptDsn)],
+    originates: bool,
 ) -> std::io::Result<()> {
     let dir = queue_dir(state);
     tokio::fs::create_dir_all(&dir).await?;
@@ -142,7 +149,7 @@ pub async fn enqueue_dsn(
         attempts: 0,
         next_attempt: 0,
         last_error: None,
-        dsn: rcpts_requests(&entry_rcpts, requests),
+        dsn: if env.no_reports { never(&entry_rcpts, requests) } else { rcpts_requests(&entry_rcpts, requests) },
         env: env.clone(),
         delay_sent: false,
         queue: None,
@@ -151,12 +158,18 @@ pub async fn enqueue_dsn(
         internal_id: ids.internal,
         network_id: ids.network,
         remove_with_ndr: false,
+        originates,
     };
     write_atomic(&dir, &format!("{id}.eml"), raw).await?;
     write_atomic(&dir, &format!("{id}.json"), &serde_json::to_vec(&entry)?).await?;
     wake().notify_waiters();
     wake().notify_one();
     Ok(())
+}
+
+fn never(rcpts: &[String], requests: &[(String, RcptDsn)]) -> Vec<(String, RcptDsn)> {
+    let orcpt = |r: &str| delivery::request_for(requests, r).and_then(|d| d.orcpt.clone());
+    rcpts.iter().map(|r| (r.clone(), RcptDsn { notify: dsn::Notify(dsn::Notify::NEVER), orcpt: orcpt(r) })).collect()
 }
 
 fn rcpts_requests(rcpts: &[String], requests: &[(String, RcptDsn)]) -> Vec<(String, RcptDsn)> {
@@ -574,9 +587,11 @@ async fn attempt(state: &AppState, opts: &QueueOptions, e: &Entry, data: &[u8]) 
     };
     let connector = queue.connector.clone().unwrap_or_default();
     let mut last = String::from("4.4.1 No host accepted the connection");
+    // Signed for the transmission only: reports, tracking and the queue keep the message as it was accepted.
+    let wire = crate::dkim::outgoing(&state.store, e.originates, data).await;
     for t in targets {
         for addr in &t.addrs {
-            match deliver_to(state, *addr, &t.host, e, data, conn.as_ref()).await {
+            match deliver_to(state, *addr, &t.host, e, &wire, conn.as_ref()).await {
                 Ok(res) => {
                     // Exchange records each hand-off in the message tracking log (SEND / FAIL events).
                     for (rcpt, r) in &res {
@@ -1053,7 +1068,7 @@ async fn smtp_auth(c: &mut Conn, cap: &[String], conn: &SendConnector) -> Result
 }
 
 /// Normalises line endings to CRLF, dot-stuffs and appends the terminator.
-fn dot_stuff(data: &[u8]) -> Vec<u8> {
+pub(crate) fn dot_stuff(data: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(data.len() + 64);
     let mut at_line_start = true;
     let mut prev = 0u8;
@@ -1081,6 +1096,9 @@ fn dot_stuff(data: &[u8]) -> Vec<u8> {
 /// (`NOTIFY` without FAILURE).
 async fn send_ndr(state: &AppState, e: &Entry, failed: &[(String, String)], original: &[u8]) {
     let list = failure_rcpts(failed, &e.dsn);
+    for (rcpt, why) in failed.iter().filter(|(r, _)| !list.iter().any(|l| l.address == *r)) {
+        tracing::info!(id = %e.id, sender = %e.sender, %rcpt, %why, "delivery failed; no report to the sender, because none was asked for (NOTIFY) or the message failed DMARC");
+    }
     if list.is_empty() {
         return;
     }

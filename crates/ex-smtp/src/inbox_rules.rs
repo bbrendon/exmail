@@ -45,6 +45,8 @@ pub struct Plan {
     pub send_nrn: bool,
     /// PidTagRuleTriggerHistory of the message as it arrived (kept on the stored copies).
     pub history: Vec<u8>,
+    /// The message originates here (`delivery::originates`): a redirect passes this on.
+    pub own: bool,
 }
 
 /// A message seen as MAPI properties.
@@ -382,12 +384,12 @@ const PS_PUBLIC_STRINGS: uuid::Uuid = uuid::Uuid::from_u128(0x0002_0329_0000_000
 pub async fn plan(state: &AppState, account: &Account, envelope_sender: &str, raw: &[u8], history: &[u8]) -> Plan {
     let inbox = match state.store.folder_by_role(account.id, FolderRole::Inbox).await {
         Ok(f) => f.id,
-        Err(_) => return Plan { folder: 0, raw: raw.to_vec(), flags: Flags::default(), keywords: vec![], copies: vec![], dropped: false, bounce: None, jobs: vec![], replies: vec![], send_nrn: false, history: history.to_vec() },
+        Err(_) => return Plan { folder: 0, raw: raw.to_vec(), flags: Flags::default(), keywords: vec![], copies: vec![], dropped: false, bounce: None, jobs: vec![], replies: vec![], send_nrn: false, history: history.to_vec(), own: false },
     };
-    let mut plan = Plan { folder: inbox, raw: raw.to_vec(), flags: Flags::default(), keywords: vec![], copies: vec![], dropped: false, bounce: None, jobs: vec![], replies: vec![], send_nrn: false, history: history.to_vec() };
+    let mut plan = Plan { folder: inbox, raw: raw.to_vec(), flags: Flags::default(), keywords: vec![], copies: vec![], dropped: false, bounce: None, jobs: vec![], replies: vec![], send_nrn: false, history: history.to_vec(), own: false };
     if let Err(e) = evaluate(state, account, envelope_sender, raw, &mut plan).await {
         tracing::warn!(error = %e, account = account.id, "evaluating inbox rules failed; delivering to the Inbox");
-        plan = Plan { folder: inbox, raw: raw.to_vec(), flags: Flags::default(), keywords: vec![], copies: vec![], dropped: false, bounce: None, jobs: vec![], replies: vec![], send_nrn: false, history: history.to_vec() };
+        plan = Plan { folder: inbox, raw: raw.to_vec(), flags: Flags::default(), keywords: vec![], copies: vec![], dropped: false, bounce: None, jobs: vec![], replies: vec![], send_nrn: false, history: history.to_vec(), own: false };
     }
     plan
 }
@@ -600,7 +602,7 @@ pub async fn execute(state: &AppState, account: &Account, envelope_sender: &str,
         tracing::warn!(error = %e, account = account.id, "not-read notification failed");
     }
     for job in &plan.jobs {
-        if let Err(e) = forward(state, account, raw, job, &agent).await {
+        if let Err(e) = forward(state, account, raw, job, &agent, plan.own).await {
             tracing::warn!(error = %e, rule = %job.rule_name, account = account.id, "inbox rule forward failed");
         }
     }
@@ -620,8 +622,8 @@ fn header_one_line(raw: &[u8], name: &str) -> String {
     mime::header_value(raw, name).unwrap_or_default().replace(['\r', '\n'], " ")
 }
 
-/// OP_FORWARD / OP_DELEGATE.
-async fn forward(state: &AppState, account: &Account, raw: &[u8], job: &Job, agent: &AgentStamp) -> anyhow::Result<()> {
+/// OP_FORWARD / OP_DELEGATE. `own`: the message originates here (a redirect keeps its content and its From).
+async fn forward(state: &AppState, account: &Account, raw: &[u8], job: &Job, agent: &AgentStamp, own: bool) -> anyhow::Result<()> {
     let ActionData::Recipients(rows) = &job.action.data else { return Ok(()) };
     let mut to = recipient_addresses(rows);
     let snap = crate::route::directory(state).snapshot().await?;
@@ -668,7 +670,7 @@ async fn forward(state: &AppState, account: &Account, raw: &[u8], job: &Job, age
             submission_hop: false,
             system: false,
             rule_history: job.rule_history.clone(),
-            forwarding,
+            forwarding: delivery::Forwarding { own, ..forwarding },
         };
         let rcpts: Vec<delivery::Rcpt> = to.iter().map(|a| delivery::Rcpt::new(a)).collect();
         // Its own mail item in the tracking log: the redirect is not part of the original sender's delivery report

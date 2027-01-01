@@ -1211,6 +1211,34 @@ impl Antispam {
     }
 }
 
+// --------------------------------------------------------------------------------- names and URLs
+
+/// A DNS name as it may stand in a DNS record or a certificate: ASCII letters, digits, `-` and `_` in
+/// non-empty labels (an internationalized name in its `xn--` form).
+pub fn is_dns_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 253
+        && s.split('.').all(|l| (1..=63).contains(&l.len()) && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
+}
+
+/// An absolute https URL with a host (a name or an address), an optional port and nothing that a URL cannot contain.
+pub fn is_https_url(s: &str) -> bool {
+    let Some(rest) = s.strip_prefix("https://") else { return false };
+    let (authority, path) = rest.split_at(rest.find(['/', '?']).unwrap_or(rest.len()));
+    let (host, port) = match authority.rsplit_once(':') {
+        // The colons of an IPv6 address stand inside the brackets.
+        Some((h, p)) if !p.ends_with(']') => (h, Some(p)),
+        _ => (authority, None),
+    };
+    let host = match host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
+        Some(v6) => v6.parse::<std::net::Ipv6Addr>().is_ok(),
+        None => is_dns_name(host),
+    };
+    host && port.is_none_or(|p| p.bytes().all(|b| b.is_ascii_digit()) && p.parse::<u16>().is_ok_and(|p| p > 0))
+        && s.len() <= 2000
+        && path.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._~:/?@!$&'()*+,;=%".contains(&b))
+}
+
 impl Config {
     pub fn from_toml(text: &str) -> Result<Self, toml::de::Error> {
         use serde::de::Error;
@@ -1426,4 +1454,5 @@ mod tests {
         assert!(parse("[proxy]\nproxy_protocol = [\"smtp\"]").is_err(), "PROXY header without a trusted proxy");
         assert!(parse("[proxy]\ntrusted = [\"10.0.0.5\"]\nbogus = 1").is_err());
     }
+
 }

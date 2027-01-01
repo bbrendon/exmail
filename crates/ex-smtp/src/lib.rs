@@ -15,9 +15,11 @@ pub mod template_body;
 mod delivery;
 pub mod deferred;
 pub mod antispam;
+pub mod dkim;
 mod dns;
 mod dsn;
 mod eight_to_seven;
+mod email_auth;
 pub mod receipts;
 mod mime;
 mod tnef;
@@ -255,6 +257,8 @@ pub(crate) async fn accept_loop(
 pub async fn run_queue(state: AppState) -> anyhow::Result<()> {
     // The retention of the approval items of moderated recipients (the ELC move the Approval Assistant sees).
     tokio::spawn(moderation::run_expiry(state.clone()));
+    tokio::spawn(dkim::run(state.clone()));
+    tokio::spawn(email_auth::follow_policy(state.store.clone()));
     queue::run(state).await
 }
 

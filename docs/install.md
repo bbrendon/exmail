@@ -44,6 +44,8 @@ pct start 120
   | 110, 995 | POP3 (STARTTLS, TLS) | exmail directly |
   | 443 | HTTPS: Outlook, phones, Autodiscover, EWS | **HAProxy**, which forwards to exmail's HTTP port (8080) |
 
+  With the automatic certificate (`acme.md`) also port 80, to exmail directly.
+
   Only HAProxy should reach the plain-HTTP port (8080); keep it off the internet (`haproxy.md`, "Firewall"). Port 25
   outbound must be open for the container (many ISPs block it).
 
@@ -131,9 +133,15 @@ client at the host name. Active Directory passwords instead of local ones: `acti
 ## 4. Certificates
 
 Phones and Outlook need a certificate they trust, issued for the host name (and `autodiscover.<domain>`, as a
-subject alternative name). As with Exchange's `Import-ExchangeCertificate`, you bring the certificate (from your CA, or
-your internal PKI) and tell the server where it is; exmail does not request certificates. Without a `[tls]` section
-exmail makes a self-signed one, which is for testing only.
+subject alternative name). There are two ways:
+
+* **Your own certificate** (`[tls]`, described here). As with Exchange's `Import-ExchangeCertificate`, you bring the certificate
+  (from your CA, your internal PKI, or certbot) and tell the server where it is.
+* **From Let's Encrypt, automatically** (`Set-AcmeConfig`, `acme.md`). exmail requests the certificate and renews it. Port 80 of every name
+  must be reachable from the internet. This suits a server without HAProxy; HAProxy on 443 needs the certificate itself.
+
+Without either of them exmail makes a self-signed certificate, which is for testing only. `exmail Get-ExchangeCertificate` shows the
+certificates and which services use them.
 
 One certificate serves both places: exmail (465/993/995, and STARTTLS on the other mail ports) and HAProxy (443).
 
@@ -171,7 +179,8 @@ Details, and the check with `openssl s_client`: `haproxy.md`, "Certificates".
 
 * HAProxy for HTTPS, long timeouts for ActiveSync/EWS, health checks: `haproxy.md` (its `haproxy.cfg` is the one the
   tests use; HTTP backend `10.0.0.20:8080`).
-* DNS records (MX, Autodiscover, SPF, PTR): `dns.md`. Anti-spam agents and the Junk E-mail rule: `antispam.md`.
+* DNS records (MX, Autodiscover, SPF, DKIM, DMARC, PTR): `dns.md`. Anti-spam agents and the Junk E-mail rule: `antispam.md`.
+* DKIM signatures on outgoing mail, set up with cmdlets: `dkim.md`. DMARC checks of incoming mail, with cmdlets too: `dmarc.md`. Both are off by default.
 * Passwords checked against Active Directory: `active-directory.md`.
 * Copying the mailboxes from Exchange 2016 with `exmail-migrate`: `migration.md`. It needs a state directory and
   writes into the data directory, so run it as the service user:
@@ -182,6 +191,8 @@ Details, and the check with `openssl s_client`: `haproxy.md`, "Certificates".
 Everything is under `/var/lib/exmail` (the ZFS dataset): `store.db` (SQLite, WAL), `blobs/` (message files, never modified
 once written), `eas/eas.db`, `queue/`. The container's root disk holds only the binaries and `/etc/exmail`
 (configuration and certificates): back that up with vzdump, and copy `/etc/exmail` somewhere safe.
+
+The store also contains the private keys of the DKIM signatures (`dkim.md`): who can read a backup can sign mail for your domains.
 
 **Snapshots** (on the Proxmox host), for example hourly for a day, daily for a month. With a tool such as `sanoid`, or
 by hand:
@@ -216,6 +227,8 @@ A single mailbox state or file, without losing newer changes: stop exmail, then 
 `store.db*`, `eas/` and `blobs/` as a set (`rsync -a`), as the container's uid mapping requires with the same owner
 (`chown -R 100999:100999` if exmail is uid 999 in the container). To test a restore without touching production:
 `zfs clone rpool/data/exmail@<name> rpool/data/exmail-test`, point a second container at it.
+If the automatic certificate is enabled, the copy would open port 80 and request certificates for the production names. Run
+`exmail Set-AcmeConfig -Enabled '$false'` in the second container before exmail starts there for the first time (`acme.md`).
 
 After a restore check that it starts (`journalctl -u exmail -n 30`) and that `user list` shows the mailboxes. IMAP clients
 resynchronise by themselves when the mailbox moved back in time.

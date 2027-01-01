@@ -3,11 +3,14 @@
 //! as a test program of its own (analysis/121-build-time-and-disk.md).
 
 mod accepted_domain;
+mod antiphish;
 mod archive;
 mod cas_switches;
 mod concurrent_writes;
 mod directory;
 mod disconnected;
+mod certificate;
+mod dkim;
 mod journal;
 mod mailbox_folder;
 mod mailtip;

@@ -15,6 +15,7 @@ ex-directory = { version = "0.1.0", path = "../ex-directory" }
 ex-eas = { version = "0.1.0", path = "../ex-eas" }
 ex-http = { version = "0.1.0", path = "../ex-http" }
 ex-owa = { version = "0.1.0", path = "../ex-owa" }
+ex-smtp = { version = "0.1.0", path = "../ex-smtp" }
 ex-store = { version = "0.1.0", path = "../ex-store" }
 flate2 = "1.1.11"
 form_urlencoded = "1.2.2"
@@ -31,7 +32,6 @@ unicode-normalization = "0.1.26"
 sqlx = { version = "0.9.1", default-features = false, features = ["sqlite", "runtime-tokio"] }
 tracing-subscriber = "0.3.23"
 ex-rules = { version = "0.1.0", path = "../ex-rules" }
-ex-smtp = { version = "0.1.0", path = "../ex-smtp" }
 tempfile = "3.27.0"
 base64 = "0.23.1"
 ex-wbxml = { version = "0.1.0", path = "../ex-wbxml" }

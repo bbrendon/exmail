@@ -276,6 +276,7 @@ Next steps (guides are in $DOC_DIR/, or docs/ of the source tree; start with ins
  1. DNS (MX, A/PTR, Autodiscover)              dns.md
  2. TLS certificate for $HN: set [tls] cert/key in $CONF,
     readable by the $SERVICE_USER user; reload with 'systemctl reload exmail'   install.md#certificates
+    or Set-AcmeConfig for an automatic one from Let's Encrypt (port 80 open)   acme.md
     (until then a self-signed certificate is used: testing only)
  3. First mailbox:      $X user add user@${DM:-example.com} --name "Full Name"
  4. HAProxy for HTTPS (--http-listen/--trusted-proxy above)  haproxy.md

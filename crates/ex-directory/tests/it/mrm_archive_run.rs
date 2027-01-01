@@ -36,6 +36,8 @@ impl Lab {
             data_dir: dir.path().to_path_buf(),
             devices: None,
             inbox_rules: None,
+            dkim: None,
+            certificates: None,
         };
         let mut l = Lab { dir, store, env, ann: 0, archive: 0 };
         l.ok(&["New-Mailbox", "-Name", "ann", "-UserPrincipalName", "ann@contoso.com", "-Password", "secret1"]).await;
