@@ -1,9 +1,10 @@
 # Anti-spam: the Exchange agents and the Junk E-mail rule
 
-exmail has the anti-spam features of an on-premises Exchange 2016/2019 Mailbox server, and nothing else: the
-transport agents that `Install-AntiSpamAgents.ps1` installs, and the Junk E-mail rule of the mailbox. It does not
-sign outgoing mail, evaluates no sender policy beyond Sender ID (SPF), and writes no authentication results header,
-exactly like Exchange on-premises.
+This page is about the anti-spam features of an on-premises Exchange 2016/2019 Mailbox server, which exmail has too: the
+transport agents that `Install-AntiSpamAgents.ps1` installs, and the Junk E-mail rule of the mailbox. Exchange signs no
+outgoing mail and evaluates no sender policy beyond Sender ID (SPF). exmail can do both, independently of the agents and only
+when you turn it on: DKIM signatures with the cmdlets of Exchange Online (`dkim.md`), and SPF, DKIM and DMARC checks of incoming
+mail with `Set-AntiPhishPolicy` (`dmarc.md`).
 
 Everything is configured in one `[antispam]` section whose sub-tables mirror the cmdlet objects (property names in
 snake_case, the cmdlets' defaults). Like Exchange before the script is run, **the agents are not installed**: set

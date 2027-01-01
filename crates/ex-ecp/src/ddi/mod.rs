@@ -47,6 +47,8 @@ impl LiveHost {
             devices: Some(std::sync::Arc::new(ex_eas::EasDevices::new(state.config.data_dir.clone()).with_state(state.clone()))),
             // the mailbox rules of the user (`Get-InboxRule` of the Inbox rules page), the store OWA's rules actions use
             inbox_rules: Some(std::sync::Arc::new(ex_owa::ShellInboxRules::new(state.clone()))),
+            dkim: Some(std::sync::Arc::new(ex_smtp::dkim::ShellDkim::new(state.config.dns.clone()))),
+            certificates: None,
         };
         let dir = ex_directory::Directory::with_options(state.store.clone(), ex_directory::Options { poll_interval: std::time::Duration::ZERO });
         let snap = dir.snapshot().await.map_err(|e| e.to_string())?;

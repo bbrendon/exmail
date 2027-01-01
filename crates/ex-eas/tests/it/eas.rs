@@ -5288,6 +5288,8 @@ mod wipe {
             data_dir: e._dir.path().to_path_buf(),
             devices: Some(Arc::new(ex_eas::EasDevices::new(e._dir.path().to_path_buf()))),
             inbox_rules: None,
+            dkim: None,
+            certificates: None,
         };
         let args: Vec<String> = line.split(' ').map(str::to_owned).collect();
         let (mut out, mut err) = (Vec::new(), Vec::new());
@@ -5492,6 +5494,8 @@ mod wipe {
             data_dir: e._dir.path().to_path_buf(),
             devices: Some(Arc::new(ex_eas::EasDevices::new_isolated(e._dir.path().to_path_buf()))),
             inbox_rules: None,
+            dkim: None,
+            certificates: None,
         };
         let args: Vec<String> = line.split(' ').map(str::to_owned).collect();
         let (mut out, mut err) = (Vec::new(), Vec::new());
@@ -5610,6 +5614,8 @@ mod wipe {
             data_dir: e._dir.path().to_path_buf(),
             devices: Some(Arc::new(ex_eas::EasDevices::new(e._dir.path().to_path_buf()))),
             inbox_rules: None,
+            dkim: None,
+            certificates: None,
         };
         let args: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
         let (mut out, mut err) = (Vec::new(), Vec::new());
@@ -5889,6 +5895,8 @@ mod wipe {
             data_dir: e._dir.path().to_path_buf(),
             devices: Some(Arc::new(ex_eas::EasDevices::new(e._dir.path().to_path_buf()).with_state(state))),
             inbox_rules: None,
+            dkim: None,
+            certificates: None,
         };
         let args: Vec<String> = line.split(' ').map(str::to_owned).collect();
         let (mut out, mut err) = (Vec::new(), Vec::new());
@@ -5913,6 +5921,8 @@ async fn oof_set_clamps_the_external_audience_for_internal_only_mailboxes() {
         data_dir: std::env::temp_dir(),
         devices: None,
         inbox_rules: None,
+        dkim: None,
+        certificates: None,
     };
     let args: Vec<String> = ["Set-Mailbox", "bob@example.com", "-ExternalOofOptions", "InternalOnly"].iter().map(|s| s.to_string()).collect();
     let (mut out, mut err) = (Vec::new(), Vec::new());
@@ -5994,6 +6004,8 @@ async fn a_moderator_votes_with_sendmail_and_a_tnef_part() {
         data_dir: e.state.config.data_dir.clone(),
         devices: None,
         inbox_rules: None,
+        dkim: None,
+        certificates: None,
     };
     let args: Vec<String> = ["Set-Mailbox", "dave", "-ModerationEnabled", "$true", "-ModeratedBy", "bob@example.com"].iter().map(|s| s.to_string()).collect();
     ex_directory::shell::run(&e.store, &shell, &args, &mut Vec::new(), &mut Vec::new()).await.unwrap();
@@ -6048,6 +6060,8 @@ mod mobile_policy {
             data_dir: e._dir.path().to_path_buf(),
             devices: Some(Arc::new(ex_eas::EasDevices::new(e._dir.path().to_path_buf()))),
             inbox_rules: None,
+            dkim: None,
+            certificates: None,
         };
         let args: Vec<String> = line.split(' ').map(str::to_owned).collect();
         let (mut out, mut err) = (Vec::new(), Vec::new());

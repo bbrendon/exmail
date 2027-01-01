@@ -68,6 +68,8 @@ async fn cmdlet(e: &Env, line: &[&str]) {
         data_dir: e.state.config.data_dir.clone(),
         devices: None,
         inbox_rules: None,
+        dkim: None,
+        certificates: None,
     };
     let args: Vec<String> = line.iter().map(|s| (*s).to_owned()).collect();
     let (mut out, mut err) = (Vec::new(), Vec::new());
@@ -135,7 +137,7 @@ async fn populate(e: &Env) {
         &["Enable-MailPublicFolder", "\\ZZWalkPfMail"],
         &["New-RemoteDomain", "-Name", "ZZ walk remote", "-DomainName", "zz-walkremote.test"],
     ];
-    let env = ex_directory::shell::Env { hostname: HOST.into(), domains: vec!["example.test".into()], hash_password: Box::new(ex_auth::hash_password), nt_hash: Box::new(ex_auth::nt_hash), data_dir: e.state.config.data_dir.clone(), devices: None, inbox_rules: None };
+    let env = ex_directory::shell::Env { hostname: HOST.into(), domains: vec!["example.test".into()], hash_password: Box::new(ex_auth::hash_password), nt_hash: Box::new(ex_auth::nt_hash), data_dir: e.state.config.data_dir.clone(), devices: None, inbox_rules: None, dkim: None, certificates: None };
     for line in lines {
         let args: Vec<String> = line.iter().map(|s| (*s).to_owned()).collect();
         let (mut out, mut err) = (Vec::new(), Vec::new());

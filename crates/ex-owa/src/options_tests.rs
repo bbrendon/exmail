@@ -718,6 +718,8 @@ async fn quick_oof_of_an_internal_only_mailbox_saves_no_external_audience() {
         data_dir: std::env::temp_dir(),
         devices: None,
         inbox_rules: None,
+        dkim: None,
+        certificates: None,
     };
     let args: Vec<String> = ["Set-Mailbox", "alice@example.test", "-ExternalOofOptions", "InternalOnly"].iter().map(|s| s.to_string()).collect();
     let (mut out, mut err) = (Vec::new(), Vec::new());

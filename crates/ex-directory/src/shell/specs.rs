@@ -61,6 +61,7 @@ pub static ACCEPTED_DOMAIN_TYPE: EnumDef = EnumDef {
     ty: "Microsoft.Exchange.Data.Directory.SystemConfiguration.AcceptedDomainType",
     names: &["Authoritative", "ExternalRelay", "InternalRelay"],
 };
+static CANONICALIZATION_TYPE: EnumDef = EnumDef { ty: "CanonicalizationType", names: &["Simple", "Relaxed"] };
 pub static ALLOWED_OOF_TYPE: EnumDef = EnumDef {
     ty: "Microsoft.Exchange.Data.Directory.SystemConfiguration.AllowedOOFType",
     names: &["External", "ExternalLegacy", "None", "InternalLegacy"],
@@ -1724,6 +1725,64 @@ fn build() -> HashMap<&'static str, &'static Spec> {
         );
         add("Remove-AcceptedDomain", vec![p("Identity", Kind::Str).req()], &[], &["Identity"]);
     }
+
+    // ---- certificates (`Get-/Set-AcmeConfig` and `-Acme` are ours; the parameters of Exchange that would do nothing here are not there)
+    {
+        add(
+            "Get-ExchangeCertificate",
+            vec![p("Identity", Kind::Str).sets(&["Identity"]), p("Thumbprint", Kind::Str).sets(&["Thumbprint"]), p("DomainName", Kind::List), p("Server", Kind::Str)],
+            &["Identity", "Thumbprint"],
+            &["Identity"],
+        );
+        add("New-ExchangeCertificate", vec![p("Acme", Kind::Switch), p("Force", Kind::Switch)], &[], &[]);
+        add("Get-AcmeConfig", vec![], &[], &[]);
+        add(
+            "Set-AcmeConfig",
+            vec![
+                p("AcceptTermsOfService", Kind::Bool),
+                p("ContactEmail", Kind::Str),
+                p("DirectoryUrl", Kind::Str),
+                p("DomainName", Kind::Multi),
+                p("Enabled", Kind::Bool),
+                p("Force", Kind::Switch),
+                p("HttpListen", Kind::Str),
+                p("RootCertificateFile", Kind::Str),
+            ],
+            &[],
+            &[],
+        );
+    }
+
+    // ---- DKIM (Exchange Online; the parameters that lead to records in Microsoft's zone are not there)
+    {
+        let canonicalization = || [p("BodyCanonicalization", Kind::Enum(&CANONICALIZATION_TYPE)), p("HeaderCanonicalization", Kind::Enum(&CANONICALIZATION_TYPE))];
+        add("Get-DkimSigningConfig", vec![p("Identity", Kind::Str)], &[], &["Identity"]);
+        let mut new = vec![p("DomainName", Kind::Str).req(), p("Enabled", Kind::Bool).req(), p("AdminDisplayName", Kind::Str), p("KeySize", Kind::Int)];
+        new.extend(canonicalization());
+        add("New-DkimSigningConfig", new, &[], &["DomainName", "Enabled"]);
+        // -Force is ours, see `shell/dkim.rs`.
+        add("Rotate-DkimSigningConfig", vec![p("Identity", Kind::Str).req(), p("KeySize", Kind::Int), p("Force", Kind::Switch)], &[], &["Identity"]);
+        let mut set = vec![p("Identity", Kind::Str).req(), p("AdminDisplayName", Kind::Str), p("Enabled", Kind::Bool)];
+        set.extend(canonicalization());
+        add("Set-DkimSigningConfig", set, &[], &["Identity"]);
+    }
+
+    // ---- DMARC checks of incoming mail (Exchange Online; only the parameters this server acts on). The cmdlet checks the
+    // actions itself, to say why `Quarantine` is not there.
+    add("Get-AntiPhishPolicy", vec![p("Identity", Kind::Str)], &[], &["Identity"]);
+    add(
+        "Set-AntiPhishPolicy",
+        vec![
+            p("Identity", Kind::Str).req(),
+            p("AdminDisplayName", Kind::Str),
+            p("DmarcQuarantineAction", Kind::Str),
+            p("DmarcRejectAction", Kind::Str),
+            p("Enabled", Kind::Bool),
+            p("HonorDmarcPolicy", Kind::Bool),
+        ],
+        &[],
+        &["Identity"],
+    );
 
     // ---- remote domains (`NewRemoteDomain`, `GetRemoteDomain`, `SetRemoteDomain`, `RemoveRemoteDomain`)
     {

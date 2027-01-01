@@ -20,11 +20,15 @@ is in place. Run the checks against your own resolver and, once records are live
 | [A / AAAA](#a-aaaa-the-hosts) `mail`, `autodiscover` | everything below | yes |
 | [Autodiscover](#autodiscover-outlook-phones-thunderbird) CNAME / SRV | clients finding the server | yes for Outlook and phones |
 | [SPF](#spf-who-may-send-for-the-domain) | being believed when you send | effectively yes |
+| [DKIM](#dkim-the-signature-of-your-domain) | proving that mail comes from your domain | recommended |
+| [DMARC](#dmarc-what-receivers-do-with-forged-mail) | telling receivers what to do with forged mail | recommended |
 | [PTR](#reverse-dns-ptr-and-the-helo-name) | receivers accepting your connections | yes |
 
 "Effectively yes": nothing breaks without them, but many receivers reject or junk mail from domains without SPF and
-from addresses without a matching PTR. These are the records an on-premises Exchange 2016/2019 server needs too: it
-does not sign outgoing mail and evaluates no sender policy beyond SPF, and neither does exmail.
+from addresses without a matching PTR. These are the records an on-premises Exchange 2016/2019 server needs too.
+
+DKIM and DMARC go beyond Exchange Server, which has neither. Large mail providers expect both, above all from domains that send
+many messages. exmail signs outgoing mail and checks incoming mail when you turn it on (`docs/dkim.md`, `docs/dmarc.md`).
 
 ---
 
@@ -112,11 +116,53 @@ dig +short TXT mail.example.com | grep spf1
 
 ### Incoming SPF checks
 
-Mail received on port 25 is checked against the sender's SPF record only when the Sender ID agent is installed
-(`[antispam] enabled = true`, see `docs/antispam.md`), like Exchange's Sender ID agent: it checks the Purported
-Responsible Address and stamps `X-MS-Exchange-Organization-SenderIdResult` and `Received-SPF`; by default it never
-refuses. Behind HAProxy the client address is the one in the PROXY protocol header (`docs/haproxy.md`); without PROXY
+Mail received on port 25 is checked against the sender's SPF record in two places, both off by default:
+
+* The **Sender ID agent** (`[antispam] enabled = true`, see `docs/antispam.md`) works like Exchange's: it checks the
+  Purported Responsible Address and stamps `X-MS-Exchange-Organization-SenderIdResult` and `Received-SPF`; by default it
+  never refuses.
+* The **DMARC checks** (`Set-AntiPhishPolicy -Enabled '$true'`, see `docs/dmarc.md`) check the envelope sender, together with DKIM and
+  the DMARC policy of the sender's domain, and write the results into an `Authentication-Results` header.
+
+Behind HAProxy the client address is the one in the PROXY protocol header (`docs/haproxy.md`); without PROXY
 on port 25 behind a proxy every message would look like it came from the proxy.
+
+## DKIM: the signature of your domain
+
+`exmail New-DkimSigningConfig example.com '$true'` makes a key and shows the record to publish:
+
+```
+selector1._domainkey.example.com.   3600  IN  TXT  "v=DKIM1; k=rsa; p=MIIBIjANBgkqh..."
+```
+
+Publish the record first and turn signing on afterwards (`docs/dkim.md`). A signature whose key cannot be found is worth nothing
+to the receiver, so `Set-DkimSigningConfig` refuses to enable signing until the record is there. A later change of the key uses a
+second record, `selector2._domainkey.example.com`.
+
+```sh
+dig +short TXT selector1._domainkey.example.com
+exmail Get-DkimSigningConfig                                    # compares the published records with the keys
+exmail Set-DkimSigningConfig example.com -Enabled '$true'
+```
+
+## DMARC: what receivers do with forged mail
+
+DMARC tells receivers what to do with mail that carries your domain in From but passes neither SPF nor DKIM for it:
+
+```
+_dmarc.example.com.   3600  IN  TXT  "v=DMARC1; p=none; rua=mailto:dmarc@example.com"
+```
+
+* Start with **`p=none`**: nothing changes for your mail, and receivers send daily reports to the `rua` address that show who
+  sends in the name of your domain.
+* When everything legitimate passes, go on to `p=quarantine` (junk) and then `p=reject`. Newsletter services and
+  applications that send for your domain need their own SPF entry or DKIM key before that.
+* This record is about mail that **claims to be from you**. What exmail does with the policies of other domains is set
+  with `Set-AntiPhishPolicy` (`docs/dmarc.md`). Neither exmail nor Exchange Online has a cmdlet for the record itself.
+
+```sh
+dig +short TXT _dmarc.example.com
+```
 
 ## The resolver
 

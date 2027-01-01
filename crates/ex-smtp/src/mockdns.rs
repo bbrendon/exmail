@@ -20,6 +20,7 @@ use tokio::net::UdpSocket;
 struct Zone {
     records: HashMap<(String, RecordType), Vec<RData>>,
     broken: HashSet<String>,
+    silent: HashSet<String>,
     queries: Vec<(String, RecordType)>,
 }
 
@@ -35,8 +36,18 @@ fn key(name: &str) -> String {
 
 impl MockDns {
     pub async fn start() -> Self {
-        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let addr = sock.local_addr().unwrap();
+        // The resolvers are shared process-wide by server address and keep their answers: on the port of an earlier test's server,
+        // this test would get that one's records.
+        static USED: Mutex<Vec<u16>> = Mutex::new(Vec::new());
+        let (sock, addr) = loop {
+            let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let addr = sock.local_addr().unwrap();
+            let mut used = USED.lock().unwrap();
+            if !used.contains(&addr.port()) {
+                used.push(addr.port());
+                break (sock, addr);
+            }
+        };
         let zone: Arc<Mutex<Zone>> = Arc::default();
         let z = zone.clone();
         tokio::spawn(async move {
@@ -55,6 +66,9 @@ impl MockDns {
                     let name = key(&q.name.to_utf8());
                     let mut z = z.lock().unwrap();
                     z.queries.push((name.clone(), q.query_type));
+                    if z.silent.contains(&name) {
+                        continue;
+                    }
                     if z.broken.contains(&name) {
                         resp.metadata.response_code = ResponseCode::ServFail;
                     } else {
@@ -88,6 +102,17 @@ impl MockDns {
         self.add(name, RecordType::TXT, RData::TXT(TXT::try_new(parts.into_iter().map(Box::<[u8]>::from)).unwrap()));
     }
 
+    /// Takes the TXT records of a name away; without other records there is no such name any more.
+    pub fn remove_txt(&self, name: &str) {
+        self.zone.lock().unwrap().records.remove(&(key(name), RecordType::TXT));
+    }
+
+    /// `value` instead of the TXT records the name has.
+    pub fn replace_txt(&self, name: &str, value: &str) {
+        self.remove_txt(name);
+        self.txt(name, value);
+    }
+
     pub fn a(&self, name: &str, ip: &str) {
         match ip.parse::<IpAddr>().unwrap() {
             IpAddr::V4(v4) => self.add(name, RecordType::A, RData::A(A(v4))),
@@ -107,6 +132,11 @@ impl MockDns {
     /// Queries for `name` answer SERVFAIL (a DNS failure, not "no such record").
     pub fn break_name(&self, name: &str) {
         self.zone.lock().unwrap().broken.insert(key(name));
+    }
+
+    /// Queries for `name` get no answer at all (a dead or deliberately slow name server).
+    pub fn silence(&self, name: &str) {
+        self.zone.lock().unwrap().silent.insert(key(name));
     }
 
     /// Number of queries received for `name` (any type).

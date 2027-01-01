@@ -55,22 +55,31 @@ pub fn resolver_parts(dns: &Dns) -> Result<(ResolverConfig, ResolverOpts), Strin
     Ok((config, opts))
 }
 
+/// What tells one `[dns]` section from another.
+pub(crate) fn section_key(dns: &Dns) -> String {
+    format!("{:?}/{:?}", dns.servers().iter().map(|s| s.0).collect::<Vec<_>>(), dns.external_dns_protocol_option)
+}
+
 /// A resolver for this `[dns]` section, shared process-wide.
 pub fn resolver(dns: &Dns) -> Result<Arc<TokioResolver>, String> {
     static CACHE: OnceLock<Mutex<HashMap<String, Arc<TokioResolver>>>> = OnceLock::new();
-    let key = format!("{:?}/{:?}", dns.servers().iter().map(|s| s.0).collect::<Vec<_>>(), dns.external_dns_protocol_option);
+    let key = section_key(dns);
     let mut map = CACHE.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
     if let Some(r) = map.get(&key) {
         return Ok(r.clone());
     }
+    let r = new_resolver(dns)?;
+    map.insert(key, r.clone());
+    Ok(r)
+}
+
+fn new_resolver(dns: &Dns) -> Result<Arc<TokioResolver>, String> {
     let (cfg, opts) = resolver_parts(dns)?;
     let r = hickory_resolver::Resolver::builder_with_config(cfg, hickory_resolver::net::runtime::TokioRuntimeProvider::default())
         .with_options(opts)
         .build()
         .map_err(|e| format!("building the DNS resolver: {e}"))?;
-    let r = Arc::new(r);
-    map.insert(key, r.clone());
-    Ok(r)
+    Ok(Arc::new(r))
 }
 
 /// Why a lookup produced no answer.
@@ -93,6 +102,12 @@ fn fqdn(name: &str) -> String {
 impl Lookups {
     pub fn for_config(dns: &Dns) -> Result<Self, String> {
         resolver(dns).map(Self)
+    }
+
+    /// With nothing remembered: for an administrator who looks for a record he has just published, the "no such name" of a
+    /// minute ago is the wrong answer.
+    pub fn fresh(dns: &Dns) -> Result<Self, String> {
+        new_resolver(dns).map(Self)
     }
 
     async fn answers(&self, name: &str, ty: RecordType) -> Result<Vec<RData>, DnsError> {

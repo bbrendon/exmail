@@ -24,16 +24,16 @@ async fn folder(e: &Env, addr: &str, role: FolderRole) -> Vec<String> {
     out
 }
 
-async fn in_inbox(e: &Env, addr: &str) -> Vec<String> {
+pub(super) async fn in_inbox(e: &Env, addr: &str) -> Vec<String> {
     folder(e, addr, FolderRole::Inbox).await
 }
 
-async fn in_junk(e: &Env, addr: &str) -> Vec<String> {
+pub(super) async fn in_junk(e: &Env, addr: &str) -> Vec<String> {
     folder(e, addr, FolderRole::JunkEmail).await
 }
 
 /// The first value of a header of a delivered message.
-fn hdr(text: &str, name: &str) -> Option<String> {
+pub(super) fn hdr(text: &str, name: &str) -> Option<String> {
     mime::header_value(text.as_bytes(), name)
 }
 
@@ -80,7 +80,7 @@ async fn send(addr: SocketAddr, mail_from: &str, rcpt: &str, data: &str) -> (u16
     (c, t.to_owned())
 }
 
-async fn set_junk_config(e: &Env, who: &str, cfg: serde_json::Value) {
+pub(super) async fn set_junk_config(e: &Env, who: &str, cfg: serde_json::Value) {
     let id = e.state.store.account_by_address(who).await.unwrap().unwrap().id;
     e.state.store.set_config(id, "junk_email", Some(&cfg)).await.unwrap();
 }

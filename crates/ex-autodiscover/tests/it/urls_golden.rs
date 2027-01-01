@@ -158,6 +158,8 @@ async fn cmdlet(store: &Store, dir: &std::path::Path, args: &[&str]) -> Result<S
         data_dir: dir.to_path_buf(),
         devices: None,
         inbox_rules: None,
+        dkim: None,
+        certificates: None,
     };
     let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
     let (mut out, mut err) = (Vec::new(), Vec::new());

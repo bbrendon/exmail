@@ -73,6 +73,12 @@ pub fn applies(state: &AppState, mode: crate::Mode, authenticated: bool) -> bool
     state.config.antispam.enabled && mode == crate::Mode::Relay && !authenticated
 }
 
+/// Whether the agents are installed and the client address is on the IP Allow List.
+pub fn on_ip_allow_list(state: &AppState, ip: IpAddr) -> bool {
+    let allow = &state.config.antispam.ip_allow_list;
+    state.config.antispam.enabled && on(allow.enabled, allow.external_mail_enabled) && ip::listed(&allow.entries, ip, now())
+}
+
 /// `CommonUtils.IsEnabled` for an anonymous (external) session.
 fn on(enabled: bool, external: bool) -> bool {
     enabled && external

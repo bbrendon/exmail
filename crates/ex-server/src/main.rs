@@ -1,5 +1,7 @@
 //! `exmail`: Exchange-compatible server for Linux.
 
+mod acme;
+mod certificates;
 mod tls;
 mod wirecase;
 mod logline;
@@ -189,6 +191,7 @@ async fn run() -> anyhow::Result<()> {
     let text = std::fs::read_to_string(&args.config)
         .with_context(|| format!("reading {}", args.config.display()))?;
     let config = Config::from_toml(&text).context("parsing configuration")?;
+    let command = args.command.unwrap_or(Command::Serve);
     let compression = match config.storage.compression {
         ex_core::config::CompressionSetting::None => ex_store::Compression::None,
         ex_core::config::CompressionSetting::Zstd => ex_store::Compression::Zstd(config.storage.zstd_level.clamp(1, 19)),
@@ -200,7 +203,7 @@ async fn run() -> anyhow::Result<()> {
     // config file (`InstallDefaultAcceptedDomain`), domains added to the file later are merged.
     ex_directory::transport::accepteddomain::prime(&store, &config.domains).await.context("seeding the accepted domains")?;
 
-    match args.command.unwrap_or(Command::Serve) {
+    match command {
         Command::Serve => serve(config, store).await,
         Command::User(cmd) => user(&store, &config, cmd).await,
         Command::Directory(DirectoryCommand::Sync { dry_run }) => directory_sync(&store, &config, dry_run).await,
@@ -246,6 +249,8 @@ async fn shell(store: &Store, config: &Config, args: &[String]) -> anyhow::Resul
         devices: Some(std::sync::Arc::new(ex_eas::EasDevices::new(config.data_dir.clone()).with_state(AppState { config: std::sync::Arc::new(config.clone()), store: store.clone(), tls: None }))),
         // The Inbox rules are converted by the EWS and OWA code, which works on the shared application state (no listeners are started here).
         inbox_rules: Some(std::sync::Arc::new(ex_owa::ShellInboxRules::new(AppState { config: std::sync::Arc::new(config.clone()), store: store.clone(), tls: None }))),
+        dkim: Some(std::sync::Arc::new(ex_smtp::dkim::ShellDkim::new(config.dns.clone()))),
+        certificates: Some(std::sync::Arc::new(certificates::ServerCertificates::new(config.clone()))),
     };
     // The handles stay unlocked (each write locks by itself). The log goes to stdout from whatever thread has something to
     // say, SQLite's connection threads among them (a statement slower than a second), so a lock held over this await
@@ -470,6 +475,7 @@ async fn serve(config: Config, store: Store) -> anyhow::Result<()> {
     }
     let (acceptor, certs) = tls::acceptor(&config).await?;
     let cert_auth = tls::cert_auth(&config, &certs)?;
+    let acme = acme::Service::new(&config, &store);
     let state = AppState { config: Arc::new(config), store, tls: Some(acceptor.clone()) };
     // One-time move of exmail's older OWA option copies to OWA.UserOptions / the WorkHours message (logs its counts; a
     // mailbox that fails is retried at the next start and does not stop the server).
@@ -508,7 +514,8 @@ async fn serve(config: Config, store: Store) -> anyhow::Result<()> {
     }
     if let Some(addr) = state.config.listen.http {
         let listener = bind(addr, "HTTP").await?;
-        tasks.spawn(tls::serve_http(listener, None, app.clone(), Some(stop_rx.clone())));
+        let app = acme.on_plain_http(app.clone());
+        tasks.spawn(tls::serve_http(listener, None, app, Some(stop_rx.clone())));
     }
     if tasks.is_empty() {
         bail!("no listeners enabled");
@@ -547,6 +554,15 @@ async fn serve(config: Config, store: Store) -> anyhow::Result<()> {
         if policy.enabled {
             tasks.spawn(calendar_repair(state.clone(), policy));
         }
+    }
+    // The automatic certificate (`Set-AcmeConfig`): the challenge responder and the renewals. It never returns, whatever happens to
+    // a request, and does nothing while it is not enabled.
+    {
+        let (certs, stop) = (certs.clone(), stop_rx.clone());
+        tasks.spawn(async move {
+            acme.run(certs, stop).await;
+            Ok(())
+        });
     }
     // SIGHUP (systemctl reload exmail) and changed files reload the certificate for every TLS listener.
     tasks.spawn(async move {

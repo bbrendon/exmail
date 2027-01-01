@@ -13,7 +13,7 @@ use ex_directory::transport::rules::{self, Act, DisclaimerLocation, Fallback, Im
 use ex_directory::{Recipient, Snapshot};
 use std::fmt::Write as _;
 
-const SCL_HEADER: &str = "X-MS-Exchange-Organization-SCL";
+pub(crate) const SCL_HEADER: &str = "X-MS-Exchange-Organization-SCL";
 const ORG_PREFIX: &str = "x-ms-exchange-organization-";
 /// Parts of a message and levels of nesting the disclaimer looks at.
 const MAX_PARTS: usize = 256;
@@ -130,8 +130,11 @@ pub async fn run(state: &AppState, inb: &Inbound, sender: &str, sender_account: 
                 Outcome::Moderate(moderators) => {
                     // The initiation takes the message of this copy; what it answers with the reject of a failure.
                     let to: Vec<String> = mg.rcpts.iter().map(|r| r.addr.clone()).collect();
-                    if crate::moderation::start_rule(state, snap, &moderators, to, sender, &mg.raw).await.is_err() {
+                    if crate::moderation::start_rule(state, snap, &moderators, to, sender, &mg.raw, crate::delivery::originates(snap, inb, &mg.raw), inb.dsn.no_reports).await.is_err() {
                         let failed: Vec<(String, String)> = mg.rcpts.iter().map(|r| (r.addr.clone(), "554 5.6.0 Rules.MT.Content; invalid message content".to_owned())).collect();
+                        if inb.dsn.no_reports {
+                            crate::track::failed(state, &crate::track::current(raw), raw, "AGENT", sender, &failed);
+                        }
                         crate::queue::send_failure_ndr(state, sender, sender_account, &failed, raw, &inb.dsn, &req).await;
                     }
                 }
@@ -198,7 +201,7 @@ fn view_of(state: &AppState, inb: &Inbound, envelope_sender: &str, in_org: bool,
     }
 }
 
-fn scl_of_stamps(stamps: &str) -> Option<i32> {
+pub(crate) fn scl_of_stamps(stamps: &str) -> Option<i32> {
     stamps.lines().find_map(|l| l.strip_prefix(&format!("{SCL_HEADER}:")).and_then(|v| v.trim().parse::<i32>().ok()))
 }
 
@@ -443,7 +446,7 @@ fn fnv_hex(s: &str) -> String {
 }
 
 /// Sets an organization header of the local copy (the header firewall strips them from the bytes).
-fn set_stamp(stamps: &mut String, name: &str, value: &str) {
+pub(crate) fn set_stamp(stamps: &mut String, name: &str, value: &str) {
     remove_stamp(stamps, name);
     let _ = write!(stamps, "{name}: {}\r\n", value.replace(['\r', '\n'], " "));
 }

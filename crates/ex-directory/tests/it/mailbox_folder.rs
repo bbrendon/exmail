@@ -26,6 +26,8 @@ async fn lab() -> Lab {
         data_dir: dir.path().to_path_buf(),
         devices: None,
         inbox_rules: None,
+        dkim: None,
+        certificates: None,
     };
     for (a, n) in [("ann@contoso.com", "Ann"), ("bob@contoso.com", "Bob")] {
         store.create_account(a, n, None).await.unwrap();

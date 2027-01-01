@@ -59,8 +59,33 @@ pub struct RoleDef {
     pub name: &'static str,
     pub parent: Option<&'static str>,
     pub role_type: &'static str,
+    /// The entries Exchange Server gives the role; [`RoleDef::all_entries`] has ours too.
     pub entries: &'static [RoleEntryDef],
 }
+
+/// Entries for cmdlets that Exchange Server does not have, by role type. The generated table cannot have them, and without
+/// an entry a cmdlet is refused to everybody but the local operator. That "Transport Hygiene" holds the DKIM and anti-phish cmdlets is the
+/// choice of this server: no source at hand says which role holds them in Exchange Online. The same goes for the cmdlets of the
+/// certificates: the generated table gives "Exchange Server Certificates" only Get-ExchangeServer, and the ACME cmdlets are ours.
+const OWN_ENTRIES: &[(&str, &[RoleEntryDef])] = &[(
+    "ExchangeServerCertificates",
+    &[
+        RoleEntryDef { snapin: DEFAULT_SNAPIN, cmdlet: "Get-AcmeConfig", params: "" },
+        RoleEntryDef { snapin: DEFAULT_SNAPIN, cmdlet: "Get-ExchangeCertificate", params: "DomainName,Identity,Server,Thumbprint" },
+        RoleEntryDef { snapin: DEFAULT_SNAPIN, cmdlet: "New-ExchangeCertificate", params: "Acme,Force" },
+        RoleEntryDef { snapin: DEFAULT_SNAPIN, cmdlet: "Set-AcmeConfig", params: "AcceptTermsOfService,ContactEmail,DirectoryUrl,DomainName,Enabled,Force,HttpListen,RootCertificateFile" },
+    ],
+), (
+    "TransportHygiene",
+    &[
+        RoleEntryDef { snapin: DEFAULT_SNAPIN, cmdlet: "Get-AntiPhishPolicy", params: "Identity" },
+        RoleEntryDef { snapin: DEFAULT_SNAPIN, cmdlet: "Set-AntiPhishPolicy", params: "AdminDisplayName,DmarcQuarantineAction,DmarcRejectAction,Enabled,HonorDmarcPolicy,Identity" },
+        RoleEntryDef { snapin: DEFAULT_SNAPIN, cmdlet: "Get-DkimSigningConfig", params: "Identity" },
+        RoleEntryDef { snapin: DEFAULT_SNAPIN, cmdlet: "New-DkimSigningConfig", params: "AdminDisplayName,BodyCanonicalization,DomainName,Enabled,HeaderCanonicalization,KeySize" },
+        RoleEntryDef { snapin: DEFAULT_SNAPIN, cmdlet: "Rotate-DkimSigningConfig", params: "Force,Identity,KeySize" },
+        RoleEntryDef { snapin: DEFAULT_SNAPIN, cmdlet: "Set-DkimSigningConfig", params: "AdminDisplayName,BodyCanonicalization,Enabled,HeaderCanonicalization,Identity" },
+    ],
+)];
 
 pub struct ScopeDef {
     pub role_type: &'static str,
@@ -78,6 +103,11 @@ pub struct RoleGroupDef {
 }
 
 impl RoleDef {
+    /// The entries of the role with those of [`OWN_ENTRIES`].
+    pub fn all_entries(&self) -> impl Iterator<Item = &'static RoleEntryDef> {
+        let own = OWN_ENTRIES.iter().find(|(t, _)| *t == self.role_type).map_or(&[][..], |(_, e)| e);
+        self.entries.iter().chain(own)
+    }
     pub fn is_root(&self) -> bool {
         self.parent.is_none()
     }

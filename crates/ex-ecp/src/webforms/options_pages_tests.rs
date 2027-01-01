@@ -148,6 +148,8 @@ async fn retention_tag_pages_match_the_lab_captures() {
         data_dir: data.path().to_path_buf(),
         devices: None,
         inbox_rules: None,
+        dkim: None,
+        certificates: None,
     };
     for line in [
         &["New-ManagementRoleAssignment", "-Role", "MyRetentionPolicies", "-Policy", "Default Role Assignment Policy"][..],

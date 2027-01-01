@@ -72,6 +72,8 @@ async fn cmdlet(e: &Env, line: &[&str]) {
         data_dir: e.state.config.data_dir.clone(),
         devices: None,
         inbox_rules: None,
+        dkim: None,
+        certificates: None,
     };
     let args: Vec<String> = line.iter().map(|s| (*s).to_owned()).collect();
     let (mut out, mut err) = (Vec::new(), Vec::new());
@@ -279,6 +281,8 @@ async fn my_distribution_groups_reaches_only_managed_groups() {
         data_dir: std::path::PathBuf::new(),
         devices: None,
         inbox_rules: None,
+        dkim: None,
+        certificates: None,
     };
     let params = [("Identity", ex_directory::shell::Value::Str("ZZecpcontrolsOther".into())), ("Member", ex_directory::shell::Value::Str(USER.into()))];
     let Err(err) = ex_directory::shell::invoke::invoke_as(&e.state.store, &env, &ctx, "Add-DistributionGroupMember", &params).await else { panic!("added") };

@@ -30,7 +30,7 @@ VOLUME /var/lib/exmail
 ENV RUST_LOG=info
 
 # HTTPS, SMTP, submission (STARTTLS), submissions (TLS), IMAP, IMAPS, POP3, POP3S. Add the plain-HTTP listener port
-# you configure under [listen] http (e.g. 8080) when HAProxy runs on another host.
+# you configure under [listen] http (e.g. 8080) when HAProxy runs on another host, and 80 for the automatic certificate (docs/acme.md).
 EXPOSE 443 25 587 465 143 993 110 995
 
 # Real client addresses: bridge networking hides them behind Docker's NAT. Use `--network host`, or put HAProxy in

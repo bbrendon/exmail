@@ -52,6 +52,8 @@ async fn a_vote_in_outlooks_way_approves_the_message() {
         data_dir: e.state.config.data_dir.clone(),
         devices: None,
         inbox_rules: None,
+        dkim: None,
+        certificates: None,
     };
     let args: Vec<String> = ["Set-Mailbox", "bob", "-ModerationEnabled", "$true", "-ModeratedBy", CAROL].iter().map(|s| s.to_string()).collect();
     ex_directory::shell::run(&e.state.store, &shell, &args, &mut Vec::new(), &mut Vec::new()).await.unwrap();

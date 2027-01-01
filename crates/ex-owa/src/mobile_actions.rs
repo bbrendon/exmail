@@ -96,6 +96,8 @@ fn env_for(r: &Req, acct: &Account) -> Env {
         data_dir: config.data_dir.clone(),
         devices: Some(Arc::new(OwnDevices { inner: ex_eas::EasDevices::new(config.data_dir.clone()), account_id: acct.id, requestor: acct.primary_address.clone() })),
         inbox_rules: None,
+        dkim: None,
+        certificates: None,
     }
 }
 

@@ -61,6 +61,8 @@ async fn cmd(w: &World, line: &str) -> Result<String, String> {
         data_dir: dir,
         devices: None,
         inbox_rules: None,
+        dkim: None,
+        certificates: None,
     };
     let args = split_args(line);
     let (mut out, mut err) = (Vec::new(), Vec::new());

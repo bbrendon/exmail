@@ -6,19 +6,23 @@
 //! `-Param:$true`, comma lists, `@{Add=...;Remove=...}`. See `docs/admin.md`.
 
 mod accepteddomain;
+mod acmeconfig;
 mod server;
 mod servers;
 mod activesync;
 mod activesync_legacy;
 mod mobilepolicy;
 mod restrictions;
+mod antiphish;
 mod args;
 mod binding_texts;
 mod autoreply;
 mod disconnected;
+mod dkim;
 mod groupself;
 mod useroptions;
 mod calendarconfig;
+mod certificate;
 mod calendar;
 mod common;
 mod deviceclass;
@@ -77,6 +81,8 @@ pub fn folder_rights_bits(words: &[String]) -> Option<u32> {
 pub use calendarconfig::work_hours_zone;
 pub use args::{Bound, Kind, Param, Spec, Value, bind, bind_values};
 pub use fmt::{Cell, Format, Obj, View};
+pub use certificate::{AcmeState, Certificates, FoundCertificate, FoundCertificates, Wait};
+pub use dkim::DkimKeys;
 pub use inboxrule::{BlobState, InboxRules};
 pub use selfservice::{
     CONTACT_PROPS, DELIVER_TO_MAILBOX_AND_FORWARD, FORWARDING_ADDRESS, FORWARDING_SMTP_ADDRESS, OwnMailbox, mailbox_rights_of, own_mailbox, set_contact_info, set_forwarding,
@@ -136,6 +142,10 @@ pub struct Env {
     pub devices: Option<std::sync::Arc<dyn MobileDevices>>,
     /// The Inbox rules of the mailboxes (`ex-ews` / `ex-owa` hold the conversion); `None` where there is none (the rule cmdlets then fail).
     pub inbox_rules: Option<std::sync::Arc<dyn InboxRules>>,
+    /// Makes DKIM keys and looks for their DNS records (`ex-smtp`); `None` where there is none (the DKIM cmdlets then fail).
+    pub dkim: Option<std::sync::Arc<dyn DkimKeys>>,
+    /// The certificates of the server and the state of the automatic one (`ex-server`); `None` where there is none (the certificate cmdlets then fail).
+    pub certificates: Option<std::sync::Arc<dyn Certificates>>,
 }
 
 impl Env {
@@ -319,7 +329,7 @@ pub async fn run(
         caller: None,
     };
     if bound.bool("WhatIf") == Some(true) {
-        let target = bound.str("Identity").or(bound.str("Name")).or(bound.str("StoreMailboxIdentity")).unwrap_or("");
+        let target = bound.str("Identity").or(bound.str("Name")).or(bound.str("StoreMailboxIdentity")).or(bound.str("DomainName")).unwrap_or("");
         let what = disconnected::confirmation(canonical, &bound)
             .unwrap_or_else(|| format!("Performing the operation \"{canonical}\" on target \"{target}\"."));
         writeln!(out, "What if: {what}").map_err(|e| Error::new(e.to_string()))?;
@@ -405,6 +415,16 @@ async fn dispatch(ctx: &mut Ctx<'_>, name: &str, b: Bound) -> Result<Out, Error>
         "Set-MailboxAutoReplyConfiguration" => {
             autoreply::set_mailbox_auto_reply_configuration(ctx, b).await
         }
+        "Get-AcmeConfig" => boxed(|| acmeconfig::get_config(ctx, b)).await,
+        "Set-AcmeConfig" => boxed(|| acmeconfig::set_config(ctx, b)).await,
+        "Get-ExchangeCertificate" => boxed(|| certificate::get_certificate(ctx, b)).await,
+        "New-ExchangeCertificate" => boxed(|| certificate::new_certificate(ctx, b)).await,
+        "Get-AntiPhishPolicy" => boxed(|| antiphish::get_policy(ctx, b)).await,
+        "Set-AntiPhishPolicy" => boxed(|| antiphish::set_policy(ctx, b)).await,
+        "Get-DkimSigningConfig" => boxed(|| dkim::get_config(ctx, b)).await,
+        "New-DkimSigningConfig" => boxed(|| dkim::new_config(ctx, b)).await,
+        "Set-DkimSigningConfig" => boxed(|| dkim::set_config(ctx, b)).await,
+        "Rotate-DkimSigningConfig" => boxed(|| dkim::rotate_config(ctx, b)).await,
         "Get-MailboxRegionalConfiguration" => boxed(|| useroptions::get_regional(ctx, b)).await,
         "Set-MailboxRegionalConfiguration" => boxed(|| useroptions::set_regional(ctx, b)).await,
         "Get-MailboxMessageConfiguration" => boxed(|| useroptions::get_message(ctx, b)).await,

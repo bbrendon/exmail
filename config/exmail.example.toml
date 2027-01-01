@@ -21,7 +21,8 @@ pop3s = "0.0.0.0:995"
 # proxy_protocol = ["smtp", "submission", "submissions", "imap", "imaps", "pop3", "pop3s"]   # listeners that require a PROXY v1/v2 header from a trusted proxy
 # The plain-HTTP listener answers 403 to peers that are neither loopback nor trusted.
 
-# Without this section a self-signed certificate is generated in data_dir (testing only).
+# Without this section a self-signed certificate is generated in data_dir (testing only), until one is requested from Let's Encrypt or
+# another ACME CA with Set-AcmeConfig, which needs no setting here (docs/acme.md). This section takes precedence over that.
 # [tls]
 # cert = "/etc/exmail/fullchain.pem"
 # key  = "/etc/exmail/privkey.pem"
@@ -94,6 +95,10 @@ compression = "none"
 # [[antispam.content_filter.phrases]]   # Add-ContentFilterPhrase
 # phrase = "lottery winner"
 # influence = "BadWord"                 # BadWord: SCL 9; GoodWord: SCL 0
+
+# DKIM signatures on outgoing mail have no section here: New-DkimSigningConfig sets them up, see docs/dkim.md.
+
+# SPF, DKIM and DMARC checks of incoming mail have no section here either: Set-AntiPhishPolicy turns them on, see docs/dmarc.md.
 
 # Outlook on the web (/owa). The OWA client files are not part of exmail: copy `V15/ClientAccess/Owa` from your own
 # Exchange installation to this server and name the directory here (see analysis/90-owa.md).

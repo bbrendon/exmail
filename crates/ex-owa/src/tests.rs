@@ -1037,6 +1037,8 @@ async fn retention_tags_are_offered_and_assigned_the_way_the_client_does_it() {
         data_dir: e.state.config.data_dir.clone(),
         devices: None,
         inbox_rules: None,
+        dkim: None,
+        certificates: None,
     };
     for line in [
         &["New-RetentionPolicyTag", "week", "-Type", "Personal", "-RetentionEnabled", "$true", "-AgeLimitForRetention", "7", "-RetentionAction", "DeleteAndAllowRecovery"][..],
@@ -2942,6 +2944,8 @@ async fn the_approve_and_reject_buttons_decide_a_moderated_message() {
         data_dir: e.state.config.data_dir.clone(),
         devices: None,
         inbox_rules: None,
+        dkim: None,
+        certificates: None,
     };
     let args: Vec<String> = ["Set-Mailbox", "bob", "-ModerationEnabled", "$true", "-ModeratedBy", "alice@example.test"].iter().map(|s| s.to_string()).collect();
     ex_directory::shell::run(&e.state.store, &shell, &args, &mut Vec::new(), &mut Vec::new()).await.unwrap();
@@ -3121,6 +3125,8 @@ async fn user_configuration_values_come_from_the_mailbox() {
         data_dir: e.state.config.data_dir.clone(),
         devices: None,
         inbox_rules: None,
+        dkim: None,
+        certificates: None,
     };
     let line: Vec<String> = ["Set-Mailbox", "alice", "-MaxSendSize", "20MB"].iter().map(|s| (*s).to_owned()).collect();
     ex_directory::shell::run(&e.state.store, &shell, &line, &mut Vec::new(), &mut Vec::new()).await.unwrap_or_else(|x| panic!("{}", x.0));

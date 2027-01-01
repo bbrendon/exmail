@@ -65,6 +65,8 @@ async fn cmdlet(e: &Env, line: &[&str]) {
         data_dir: e.state.config.data_dir.clone(),
         devices: None,
         inbox_rules: None,
+        dkim: None,
+        certificates: None,
     };
     let args: Vec<String> = line.iter().map(|s| (*s).to_owned()).collect();
     let (mut out, mut err) = (Vec::new(), Vec::new());
@@ -340,7 +342,7 @@ async fn a_policy_made_and_changed_in_the_control_panel_reaches_activesync_provi
     }
     // the cmdlet has what the lab's has (`Get-MobileDeviceMailboxPolicy | fl`, 2026-12-23): 5, 10 minutes, 30 days, unlimited attempts, complexity 3
     let mut out = Vec::new();
-    let env_ = ex_directory::shell::Env { hostname: HOST.into(), domains: vec!["example.test".into()], hash_password: Box::new(ex_auth::hash_password), nt_hash: Box::new(ex_auth::nt_hash), data_dir: e.state.config.data_dir.clone(), devices: None, inbox_rules: None };
+    let env_ = ex_directory::shell::Env { hostname: HOST.into(), domains: vec!["example.test".into()], hash_password: Box::new(ex_auth::hash_password), nt_hash: Box::new(ex_auth::nt_hash), data_dir: e.state.config.data_dir.clone(), devices: None, inbox_rules: None, dkim: None, certificates: None };
     ex_directory::shell::run(&e.state.store, &env_, &["Get-MobileDeviceMailboxPolicy".into(), "ZZ11bN".into()], &mut out, &mut Vec::new()).await.unwrap();
     let text = String::from_utf8_lossy(&out).into_owned();
     for want in ["MinPasswordLength", "MaxInactivityTimeLock", "00:10:00", "30.00:00:00", "Unlimited"] {

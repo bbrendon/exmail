@@ -167,3 +167,30 @@ async fn a_mailbox_user_sees_the_options_tabs_of_the_lab() {
     let Some(got) = visible(&ctx, "rfr=owa") else { return };
     check(&got, LAB_USER, HIDDEN_USER, "o-start.body");
 }
+
+/// With a small site map of our own, as the operator's is not in the repository.
+#[test]
+fn the_certificates_page_has_no_tab_whatever_the_roles_are() {
+    struct All;
+    impl super::authz::Roles for All {
+        fn is_in_role(&self, _: &str) -> bool {
+            true
+        }
+    }
+    struct NoStrings;
+    impl super::StringTable for NoStrings {
+        fn get(&self, _: &str, _: &str) -> Option<String> {
+            None
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("Web.config"), "<configuration/>").unwrap();
+    std::fs::write(
+        dir.path().join("Web.sitemap"),
+        r#"<siteMap><siteMapNode id="root" url="default.aspx" title="root"><siteMapNode id="Databases" url="DBMgmt/Databases.aspx" title="databases" contentPage="true"/><siteMapNode id="Certs" url="CertMgmt/Certificates.aspx" title="certificates" contentPage="true"/></siteMapNode></siteMap>"#,
+    )
+    .unwrap();
+    let env = Env { client_dir: dir.path(), strings: &NoStrings, roles: &All, build: "15.2.2562.57", culture: "en-US", path: "/ecp/", query: "", user_name: "Ann", canary: "x", random: &super::tests::rnd, preload: &super::engine::no_preload };
+    let tree = super::shell::create_nav_tree(&env, &super::authz::Config::new(dir.path())).unwrap();
+    assert_eq!(tree.children.iter().map(|c| c.url.as_str()).collect::<Vec<_>>(), ["/ecp/DBMgmt/Databases.aspx"]);
+}

@@ -89,6 +89,8 @@ fn shell_env(e: &Env) -> ex_directory::shell::Env {
         data_dir: c.data_dir.clone(),
         devices: None,
         inbox_rules: None,
+        dkim: None,
+        certificates: None,
     }
 }
 

@@ -92,6 +92,12 @@ pub struct Store {
     pub(crate) text_index: crate::textindex::ProviderCell,
     /// The accepted domains as the mail flow reads them (see `accepted_domains.rs`).
     pub(crate) accepted_cache: crate::accepted_domains::Cache,
+    /// The DKIM signing configurations as the outbound queue reads them (see `dkim.rs`).
+    pub(crate) dkim_cache: crate::dkim::Cache,
+    /// The settings of the automatic certificate as the server follows them (see `acme.rs`).
+    pub(crate) acme_cache: crate::acme::Cache,
+    /// The anti-phish policy as incoming mail is checked by it (see `antiphish.rs`).
+    pub(crate) anti_phish_cache: crate::antiphish::Cache,
     /// The open mailbox sessions of EWS, EAS and OWA (see `activity.rs`).
     pub(crate) sessions: crate::activity::Sessions,
 }
@@ -151,6 +157,9 @@ impl Store {
             dir_events,
             text_index: Default::default(),
             accepted_cache: Default::default(),
+            dkim_cache: Default::default(),
+            acme_cache: Default::default(),
+            anti_phish_cache: Default::default(),
             sessions: Default::default(),
         };
         // Accounts created before the special folders existed get them now (idempotent).

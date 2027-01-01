@@ -19,6 +19,8 @@ mod accepted_domains;
 mod antispam;
 mod collab;
 mod connectors;
+mod dkim;
+mod dmarc;
 mod dsn;
 mod duplicate;
 mod focused;

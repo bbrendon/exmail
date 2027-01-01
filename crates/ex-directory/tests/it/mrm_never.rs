@@ -24,6 +24,8 @@ async fn lab() -> Lab {
         data_dir: dir.path().to_path_buf(),
         devices: None,
         inbox_rules: None,
+        dkim: None,
+        certificates: None,
     };
     store.create_account("ann@contoso.com", "Ann", None).await.unwrap();
     let ann = store.account_by_address("ann@contoso.com").await.unwrap().unwrap().id;

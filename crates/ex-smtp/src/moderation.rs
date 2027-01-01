@@ -87,6 +87,13 @@ pub struct Pending {
     /// `ApprovalStatus.OofOrNdrHandled`: the sender was told.
     #[serde(default)]
     pub ndr_oof_handled: bool,
+    /// The held message originates here (`delivery::originates`). The release goes out as the transport's own message whoever
+    /// sent it, so this is what tells the two apart. An item held before this field existed counts as outside mail.
+    #[serde(default)]
+    pub own: bool,
+    /// The sender gets no notice and, after the release, no report ([`crate::dsn::Envelope::no_reports`]).
+    #[serde(default)]
+    pub no_reports: bool,
 }
 
 impl Pending {
@@ -298,7 +305,7 @@ struct Voting<'a> {
 
 /// Puts a message of an approval class in the Inbox of every addressee: a mailbox directly (the class is set on the
 /// stored item), anyone else through the transport.
-async fn post(state: &AppState, snap: &Snapshot, to: &[String], raw: &[u8], class: &str, voting: Option<&Voting<'_>>) {
+async fn post(state: &AppState, snap: &Snapshot, to: &[String], raw: &[u8], class: &str, voting: Option<&Voting<'_>>, own: bool) {
     for addr in to {
         match snap.account_for_address(addr) {
             Some(id) => {
@@ -318,7 +325,9 @@ async fn post(state: &AppState, snap: &Snapshot, to: &[String], raw: &[u8], clas
                 }
             }
             None => {
-                let inb = system_inbound(state, vec![], false);
+                let mut inb = system_inbound(state, vec![], false);
+                // The notices are from the arbitration mailbox; an approval request is from whoever sent the held message.
+                inb.forwarding.own = own;
                 if let Err(e) = Box::pin(delivery::deliver(state, &inb, &arbitration_address(state), None, &[Rcpt::new(addr)], raw)).await {
                     tracing::warn!(error = %e, recipient = %addr, "sending an approval message failed");
                 }
@@ -432,20 +441,21 @@ pub const INIT_FAILED: &str = "554 5.6.0 Resolver.MT.CannotStartModeration; reci
 
 /// `RestrictedItem.ModerateRecipient`: starts the approval of one moderated recipient. `Err` is the response of the
 /// recipient's failure (the sender gets a report); `Ok` is `250 2.1.5 Resolver.MT.StartModeration`.
-pub async fn start(state: &AppState, snap: &Snapshot, m: &Moderated, sender: &str, raw: &[u8]) -> Result<(), &'static str> {
+pub async fn start(state: &AppState, snap: &Snapshot, m: &Moderated, sender: &str, raw: &[u8], own: bool, no_reports: bool) -> Result<(), &'static str> {
     let internal = state.accepted_domains().is_internal(delivery::domain_of(sender));
     let mut notify = m.notifications == Notifications::Always || (m.notifications == Notifications::Internal && internal);
     if notify && mime::header_value(raw, "x-auto-response-suppress").is_some_and(|v| !v.trim().is_empty()) {
         notify = false;
     }
-    hold(state, snap, &m.moderators, vec![m.address.clone()], notify, sender, raw).await
+    hold(state, snap, &m.moderators, vec![m.address.clone()], notify, sender, raw, own, no_reports).await
 }
 
 /// `ModerateMessageByUser.OnExecute` -> `ApprovalInitiation.CreateAndSubmitApprovalInitiationForTransportRules`: holds
 /// the message for all `rcpts` (the recipients the rule matched); the moderators are the rule's, or the sender's manager.
 /// `Ok` also covers a loop (`ModerationLoop` gives the empty response: the message is dropped quietly).
-pub async fn start_rule(state: &AppState, snap: &Snapshot, moderators: &[String], rcpts: Vec<String>, sender: &str, raw: &[u8]) -> Result<(), &'static str> {
-    match hold(state, snap, moderators, rcpts, true, sender, raw).await {
+#[allow(clippy::too_many_arguments)]
+pub async fn start_rule(state: &AppState, snap: &Snapshot, moderators: &[String], rcpts: Vec<String>, sender: &str, raw: &[u8], own: bool, no_reports: bool) -> Result<(), &'static str> {
+    match hold(state, snap, moderators, rcpts, true, sender, raw, own, no_reports).await {
         Err(LOOP) => Ok(()),
         r => r,
     }
@@ -453,7 +463,8 @@ pub async fn start_rule(state: &AppState, snap: &Snapshot, moderators: &[String]
 
 /// `ApprovalInitiation.PopulateAndSubmitApprovalInitiation` and the initiation's processing: the pending item and the
 /// approval requests.
-async fn hold(state: &AppState, snap: &Snapshot, moderators: &[String], rcpts: Vec<String>, notify: bool, sender: &str, raw: &[u8]) -> Result<(), &'static str> {
+#[allow(clippy::too_many_arguments)]
+async fn hold(state: &AppState, snap: &Snapshot, moderators: &[String], rcpts: Vec<String>, notify: bool, sender: &str, raw: &[u8], own: bool, no_reports: bool) -> Result<(), &'static str> {
     // Any `X-MS-Exchange-Moderation-Loop` header
     // (`ModXLoopMaximumCount` = 1) or the arbitration address in it is a loop, checked before anything else is built.
     if !mime::header_values(raw, LOOP_HEADER).is_empty() {
@@ -493,6 +504,8 @@ async fn hold(state: &AppState, snap: &Snapshot, moderators: &[String], rcpts: V
         oofed: 0,
         ndr_oof: None,
         ndr_oof_handled: false,
+        own,
+        no_reports,
     };
     save(state, &p, Some(raw)).map_err(|_| INIT_FAILED)?;
     let held = if p.recipients.is_empty() { vec![p.recipient.clone()] } else { p.recipients.clone() };
@@ -564,7 +577,7 @@ async fn send_request(state: &AppState, snap: &Snapshot, p: &Pending, raw: &[u8]
     let msg = [format!("References: {refs}\r\n").into_bytes(), msg].concat();
     // From is the requestor (`TransportMailItemHandler`); an empty requestor falls back to the arbitration mailbox.
     let msg = if p.requestor.is_empty() { String::from_utf8_lossy(&msg).replacen("From: <>", &format!("From: {arb}"), 1).into_bytes() } else { msg };
-    post(state, snap, &p.moderators, &msg, REQUEST_CLASS, Some(&Voting { comment_on_reject: p.notify, correlation: &p.correlation })).await;
+    post(state, snap, &p.moderators, &msg, REQUEST_CLASS, Some(&Voting { comment_on_reject: p.notify, correlation: &p.correlation }), p.own || p.requestor.is_empty()).await;
 }
 
 /// The first lines of the original's text for the preview (bounded: the original is client input).
@@ -712,11 +725,21 @@ async fn process_ndr_oof(state: &AppState, snap: &Snapshot, raw: &[u8], count: u
     }
 }
 
+/// Instead of a notice that the message was not delivered, for a sender who is probably forged: the log and the tracking log.
+fn unreported(state: &AppState, p: &Pending, raw: &[u8], why: &str) {
+    let failed: Vec<(String, String)> = p.rcpts().into_iter().map(|r| (r, format!("550 5.7.1 {why}"))).collect();
+    tracing::info!(sender = %p.requestor, recipients = ?p.rcpts(), why, "no notice to the sender, because the message failed DMARC");
+    crate::track::failed(state, &crate::track::current(raw), raw, "ROUTING", &p.requestor, &failed);
+}
+
 /// `ModeratedDLApplication.SendExpiryNdrOofNotification` for `ModeratorsNdrNotification` / `ModeratorsOofNotification`.
 async fn send_unreachable_notice(state: &AppState, snap: &Snapshot, p: &Pending) {
     // ShouldSendNotification and a valid original sender.
     if !p.notify || p.requestor.is_empty() {
         return;
+    }
+    if p.no_reports {
+        return tracing::info!(sender = %p.requestor, recipients = ?p.rcpts(), "moderators cannot be reached; no notice to the sender, because the message failed DMARC");
     }
     let Some(ndr_only) = p.ndr_oof else { return };
     let (prefix, top) = if ndr_only {
@@ -727,7 +750,7 @@ async fn send_unreachable_notice(state: &AppState, snap: &Snapshot, p: &Pending)
     let html = html_body(top, &[esc(&recipient_string(&shown(snap, p))), format!("Subject: {}", esc(&p.subject))], "");
     let arb = arbitration_address(state);
     let msg = build(state, &Note { from: &arb, from_name: Some(ARBITRATION_NAME), sender: None, reply_to: None, to: std::slice::from_ref(&p.requestor), cc: &[], subject: &format!("{prefix}{}", p.subject), message_id: &format!("<{}@{}>", uuid::Uuid::new_v4(), domain(state)), in_reply_to: None, html: &html, attached: None });
-    post(state, snap, std::slice::from_ref(&p.requestor), &msg, REPLY_CLASS, None).await;
+    post(state, snap, std::slice::from_ref(&p.requestor), &msg, REPLY_CLASS, None, true).await;
 }
 
 /// A comment counts when it has three characters or a non-blank one (`ApprovalProcessor.BodyHasComments`).
@@ -770,7 +793,7 @@ async fn notify_conflict(state: &AppState, snap: &Snapshot, to: &str, raw: &[u8]
             attached: None,
         },
     );
-    post(state, snap, &[to.to_owned()], &msg, REPLY_CLASS, None).await;
+    post(state, snap, &[to.to_owned()], &msg, REPLY_CLASS, None, true).await;
 }
 
 /// `ApprovalAssistant.HandleEventInternal` for an approved or rejected item.
@@ -811,6 +834,8 @@ async fn act(state: &AppState, snap: &Snapshot, mut p: Pending) {
         let inb = system_inbound(state, p.rcpts(), true);
         let sender_account = snap.account_for_address(&p.requestor);
         let mut inb = inb;
+        inb.forwarding.own = p.own;
+        inb.dsn.no_reports = p.no_reports;
         inb.auth_as = sender_account.and_then(|id| snap.account(id)).map(|a| a.address.clone()).or(Some(arbitration_address(state)));
         // A new mail item: its events have their own id (Exchange resubmits the approved message).
         let rcpts: Vec<Rcpt> = p.rcpts().iter().map(|a| Rcpt::new(a)).collect();
@@ -818,6 +843,8 @@ async fn act(state: &AppState, snap: &Snapshot, mut p: Pending) {
         crate::track::approval_release(state, &ids, &raw, &p.requestor, &maker, &p.log_id, &p.rcpts());
         let resubmit = delivery::deliver(state, &inb, &p.requestor, sender_account, &rcpts, &raw);
         let _ = crate::track::CURRENT.scope(ids, Box::pin(resubmit)).await;
+    } else if p.no_reports {
+        unreported(state, &p, &raw, "rejected by a moderator");
     } else if p.notify && !p.requestor.is_empty() {
         send_reject_notice(state, snap, &p, &raw).await;
     }
@@ -838,7 +865,7 @@ async fn recall_to_moderators(state: &AppState, snap: &Snapshot, p: &Pending, re
             Some(id) => {
                 update_request(state, snap, id, p, decision, maker_display, when).await;
             }
-            None => post(state, snap, std::slice::from_ref(addr), recall, RECALL_CLASS, None).await,
+            None => post(state, snap, std::slice::from_ref(addr), recall, RECALL_CLASS, None, true).await,
         }
     }
 }
@@ -957,7 +984,7 @@ async fn send_reject_notice(state: &AppState, snap: &Snapshot, p: &Pending, _raw
             attached: None,
         },
     );
-    post(state, snap, std::slice::from_ref(&p.requestor), &msg, REJECT_CLASS, None).await;
+    post(state, snap, std::slice::from_ref(&p.requestor), &msg, REJECT_CLASS, None, true).await;
 }
 
 /// `ApprovalAssistant` expiry (`ModeratedDLApplication.OnExpire`): the requests older than their retention end;
@@ -979,14 +1006,16 @@ pub async fn expire_due(state: &AppState, now: i64) {
         if p.status == Status::Unhandled {
             let names = shown(&snap, &p);
             let recipient = recipient_string(&names);
-            if p.notify && !p.requestor.is_empty() {
+            if p.no_reports {
+                unreported(state, &p, &original(state, &p.id).unwrap_or_default(), "expired without a decision of a moderator");
+            } else if p.notify && !p.requestor.is_empty() {
                 let html = html_body(
                     "Your message has expired without any moderator decision for the following recipients.",
                     &[esc(&recipient), format!("Subject: {}", esc(&p.subject))],
                     "",
                 );
                 let msg = build(state, &Note { from: &arb, from_name: Some(ARBITRATION_NAME), sender: None, reply_to: None, to: std::slice::from_ref(&p.requestor), cc: &[], subject: &format!("Expired: {}", p.subject), message_id: &format!("<{}@{}>", uuid::Uuid::new_v4(), domain(state)), in_reply_to: None, html: &html, attached: None });
-                post(state, &snap, std::slice::from_ref(&p.requestor), &msg, REPLY_CLASS, None).await;
+                post(state, &snap, std::slice::from_ref(&p.requestor), &msg, REPLY_CLASS, None, true).await;
             }
             let sender_name = display_of(&snap, &p.requestor).unwrap_or_else(|| p.requestor.clone());
             let html = html_body(

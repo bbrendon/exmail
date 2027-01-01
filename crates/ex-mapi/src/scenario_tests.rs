@@ -2747,6 +2747,8 @@ async fn never_delete_as_outlook_writes_it_keeps_messages() {
         data_dir: e.state.config.data_dir.clone(),
         devices: None,
         inbox_rules: None,
+        dkim: None,
+        certificates: None,
     };
     for args in [
         &["New-RetentionPolicyTag", "all30", "-Type", "All", "-RetentionEnabled", "$true", "-AgeLimitForRetention", "30", "-RetentionAction", "DeleteAndAllowRecovery"][..],
@@ -2802,6 +2804,8 @@ async fn archive_tags_written_over_mapi_move_messages() {
         data_dir: e.state.config.data_dir.clone(),
         devices: None,
         inbox_rules: None,
+        dkim: None,
+        certificates: None,
     };
     for args in [&["Enable-Mailbox", "alice", "-Archive"][..], &["Set-Mailbox", "alice", "-RetentionPolicy", "Default MRM Policy"]] {
         let args: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
