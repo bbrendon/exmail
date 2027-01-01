@@ -2520,6 +2520,67 @@ impl Store {
         Ok(folder)
     }
 
+    /// Brings a deleted folder back, empty, under its old id: the row `row` or the one imported with the SourceKey
+    /// `src_key`. `None`: no such deleted folder.
+    // CreateFolder makes one with the id of the SourceKey (lab: the next download lists it, with the same id).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn revive_client_folder(
+        &self,
+        account_id: i64,
+        row: Option<i64>,
+        src_key: &[u8],
+        parent_id: i64,
+        name: &str,
+        folder_class: &str,
+        creator: i64,
+    ) -> Result<Option<Folder>> {
+        let mut tx = self.begin_write().await?;
+        let found: Option<i64> = sqlx::query_scalar(
+            "SELECT id FROM folder WHERE account_id = ? AND deleted = 1 AND special IS NULL AND role IS NULL \
+             AND (id = ? OR src_key = ?) ORDER BY modseq DESC LIMIT 1",
+        )
+        .bind(account_id)
+        .bind(row)
+        .bind(src_key)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(id) = found else { return Ok(None) };
+        let siblings: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM folder WHERE account_id = ? AND parent_id = ? AND deleted = 0 AND display_name = ? COLLATE NOCASE",
+        )
+        .bind(account_id)
+        .bind(parent_id)
+        .bind(name)
+        .fetch_one(&mut *tx)
+        .await?;
+        if siblings > 0 {
+            return Err(Error::Conflict(name.to_owned()));
+        }
+        let modseq = crate::store::next_modseq(&mut tx, account_id).await?;
+        // A new folder: nothing of what the deleted one had (its permissions went with the deletion).
+        for sql in ["DELETE FROM folder_prop WHERE folder_id = ?", "DELETE FROM rule WHERE folder_id = ?"] {
+            sqlx::query(sql).bind(id).execute(&mut *tx).await?;
+        }
+        sqlx::query(
+            "UPDATE folder SET deleted = 0, hidden = 0, parent_id = ?, display_name = ?, folder_class = ?, modseq = ?, \
+             src_key = NULL, chg_key = NULL, pcl = NULL, ics_cn = 0 WHERE id = ?",
+        )
+        .bind(parent_id)
+        .bind(name)
+        .bind(folder_class)
+        .bind(modseq)
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+        crate::events::folder_created(&mut tx, id).await?;
+        tx.commit().await?;
+        if self.public_account_id().await? == Some(account_id) {
+            self.set_folder_ace(id, Trustee::Account(creator), folder_rights::ROLE_OWNER).await?;
+        }
+        self.notify(account_id, None, modseq);
+        self.folder(account_id, id).await.map(Some)
+    }
+
     /// Gives a public folder an SMTP address: mail to it is delivered into the folder.
     pub async fn add_public_folder_address(&self, folder_id: i64, address: &str) -> Result<()> {
         let acct = self.public_account().await?;

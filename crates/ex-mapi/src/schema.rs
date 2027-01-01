@@ -241,6 +241,11 @@ pub fn message_restriction_error_for(tag: u32, needs_column: bool) -> Option<u32
         0x101E => (tag & !0xFFFF) | 0x101F,
         _ => tag,
     };
+    // A named property's id is the mailbox's own, so the fixed lists say nothing about it (the probe's 0x800F may be
+    // PidLidRecurring elsewhere, which Outlook's Reminders search restricts on).
+    if t >= 0x8000_0000 {
+        return None;
+    }
     if needs_column && has(MESSAGE_RESTRICT_TOO_COMPLEX, t) {
         return Some(0x8004_0117);
     }
@@ -262,6 +267,7 @@ mod tests {
 
     #[test]
     fn restriction_tags_follow_the_store_schema() {
+        assert_eq!(message_restriction_error(0x800F_000B), None, "a named property, whatever this mailbox calls 0x800F");
         // Subject is a Unicode string: the right type passes, another type is refused (lab, Restrict ROP).
         assert_eq!(message_restriction_error(0x0037_001F), None);
         assert_eq!(message_restriction_error(0x0037_001E), None, "ANSI strings are Unicode inside the store");

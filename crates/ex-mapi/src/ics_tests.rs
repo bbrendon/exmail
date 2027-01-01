@@ -1806,3 +1806,286 @@ async fn files_and_recipients_outlook_uploads_with_a_draft_replace_those_it_had(
     upload_with_files(&e, &mut c, acct, drafts, key, key + 4, "IPM.Note", "Draft", &[]).await;
     assert_eq!(stored().await.1, files(&[]));
 }
+
+// ---- versions of uploaded folder changes ------------------------------------------------------------------------
+
+/// A cached-mode client: a hierarchy collector on the top of the mailbox, its own replica and what it downloaded.
+struct Cached<'a> {
+    c: Cl<'a>,
+    top: StoreId,
+    mine: Uuid,
+    next: u64,
+    keys: u64,
+}
+
+/// A folder as the client holds it.
+#[derive(Clone)]
+struct Copy {
+    parent: Vec<u8>,
+    key: Vec<u8>,
+    time: u64,
+    chg: Vec<u8>,
+    pcl: Vec<u8>,
+    name: String,
+}
+
+const HOUR: u64 = 36_000_000_000;
+
+/// The counter of a 22 byte XID.
+fn xid_globcnt(xid: &[u8]) -> u64 {
+    xid[16..].iter().fold(0, |n, b| n << 8 | u64::from(*b))
+}
+
+impl<'a> Cached<'a> {
+    async fn start(e: &'a Env, top: StoreId) -> Cached<'a> {
+        let mut c = Cl::start(e).await;
+        c.open_folder(1, top).await;
+        c.ok(vec![id::SYNCHRONIZATION_OPEN_COLLECTOR, 0, 1, 2, 0]).await;
+        let mut w = Writer::new();
+        w.u8(id::GET_LOCAL_REPLICA_IDS).u8(0).u8(0).u32(100);
+        let body = c.ok(w.into_vec()).await;
+        let mut gc = [0u8; 8];
+        gc[2..].copy_from_slice(&body[16..22]);
+        Cached { c, top, mine: Uuid::from_u128(0x3204_901E_5463_B54B_8915_FE9F_AD0B_947A), next: 0x419, keys: u64::from_be_bytes(gc) }
+    }
+
+    /// A change of the client's own on its copy: a new change key, entered in the copy's PCL.
+    fn change(&mut self, of: &Copy, time: u64) -> Copy {
+        self.next += 1;
+        let chg = pv::xid(&self.mine, self.next);
+        Copy { time, pcl: crate::ics::pcl_merge(&of.pcl, &chg), chg, ..of.clone() }
+    }
+
+    fn new_folder(&mut self, name: &str) -> Copy {
+        let key = pv::xid(&self.c.guid, self.keys);
+        self.keys += 1;
+        let blank = Copy { parent: Vec::new(), key, time: 0, chg: Vec::new(), pcl: Vec::new(), name: name.into() };
+        self.change(&blank, pv::filetime(chrono::Utc::now()))
+    }
+
+    fn values(f: &Copy) -> Vec<(u16, PropValue)> {
+        vec![
+            (0x65E1, PropValue::Binary(f.parent.clone())),
+            (0x65E0, PropValue::Binary(f.key.clone())),
+            (0x3008, PropValue::SysTime(f.time)),
+            (0x65E2, PropValue::Binary(f.chg.clone())),
+            (0x65E3, PropValue::Binary(f.pcl.clone())),
+            (0x3001, PropValue::Unicode(f.name.clone())),
+        ]
+    }
+
+    /// ImportHierarchyChange with these header values; the return code.
+    async fn send(&mut self, hv: &[(u16, PropValue)]) -> u32 {
+        let mut w = Writer::new();
+        w.u8(id::SYNCHRONIZATION_IMPORT_HIERARCHY_CHANGE).u8(0).u8(2).u16(hv.len() as u16);
+        for (i, v) in hv {
+            v.write_tagged(&mut w, *i, Style::Rop);
+        }
+        w.u16(1);
+        PropValue::Unicode("IPF.Note".into()).write_tagged(&mut w, 0x3613, Style::Rop);
+        let out = self.c.exec(w.into_vec()).await;
+        u32::from_le_bytes(out[2..6].try_into().unwrap())
+    }
+
+    async fn upload(&mut self, f: &Copy) -> u32 {
+        self.send(&Self::values(f)).await
+    }
+
+    /// The change numbers of the uploads, which the client holds from then on.
+    async fn uploaded(&mut self, st: &mut IcsState) {
+        self.c.ok(vec![id::SYNCHRONIZATION_GET_TRANSFER_STATE, 0, 2, 3]).await;
+        let (bytes, _, _) = self.c.drain(3, 0x1000, 0).await;
+        self.c.release(3).await;
+        for (g, set) in parse_stream(&bytes).state.seen {
+            let all = st.seen.entry(g).or_default();
+            *all = all.union(&set);
+        }
+    }
+
+    /// An incremental hierarchy download: the folders it sends, as the client then holds them.
+    async fn sync(&mut self, st: &mut IcsState) -> Vec<Copy> {
+        let h = self.c.download(self.top, false, F_UNICODE, 0, st, 0x4000).await;
+        self.c.release(8).await;
+        self.c.release(9).await;
+        *st = h.state.clone();
+        let bin = |p: &[Tp], id| match get(p, id) {
+            Some(PropValue::Binary(b)) => b.clone(),
+            other => panic!("{id:04x}: {other:?}"),
+        };
+        h.changes
+            .iter()
+            .map(|c| Copy {
+                parent: bin(&c.header, 0x65E1),
+                key: bin(&c.header, 0x65E0),
+                time: match get(&c.header, 0x3008) {
+                    Some(PropValue::SysTime(t)) => *t,
+                    other => panic!("time: {other:?}"),
+                },
+                chg: bin(&c.header, 0x65E2),
+                pcl: bin(&c.header, 0x65E3),
+                name: text(&c.header, 0x3001),
+            })
+            .collect()
+    }
+}
+
+/// A folder the client created below the top of the mailbox, downloaded by it: (row, copy, client state).
+async fn uploaded_folder<'a>(e: &'a Env, name: &str) -> (Cached<'a>, i64, Copy, IcsState, i64) {
+    let store = &e.state.store;
+    let acct = store.account_by_address(ALICE).await.unwrap().unwrap().id;
+    let top = store.folder_by_role(acct, FolderRole::MsgFolderRoot).await.unwrap();
+    let mut c = Cached::start(e, crate::ids::fid_for_folder_row(top.id)).await;
+    let mut st = IcsState::default();
+    c.sync(&mut st).await;
+    let new = c.new_folder(name);
+    assert_eq!(c.upload(&new).await, 0);
+    c.uploaded(&mut st).await;
+    let row = store.folder_by_source_key(acct, &new.key).await.unwrap().unwrap();
+    // Its own change does not come back, and it keeps the key and time the client gave it.
+    assert!(c.sync(&mut st).await.is_empty());
+    (c, row, new, st, acct)
+}
+
+/// A second client changes a folder; the cached-mode client then uploads the copy it still has.
+#[tokio::test]
+async fn a_stale_upload_does_not_undo_a_move_or_a_rename() {
+    let e = env().await;
+    let store = &e.state.store;
+    let (mut c, row, mine, mut st, acct) = uploaded_folder(&e, "ZZ stale").await;
+    let deleted = store.folder_by_role(acct, FolderRole::DeletedItems).await.unwrap();
+    store.update_folder(acct, row, None, Some(deleted.id)).await.unwrap();
+    let moved = store.folder(acct, row).await.unwrap();
+    // The copy it uploaded, unchanged: the server has all of it. Lab: ecSyncIgnore.
+    assert_eq!(c.upload(&mine).await, 0x8004_0801);
+    // A change of its own on that copy, made before the move: a conflict the server wins. Lab: success.
+    let older = c.change(&mine, mine.time);
+    assert_eq!(c.upload(&older).await, 0);
+    assert_eq!(store.folder(acct, row).await.unwrap().parent_id, Some(deleted.id));
+    assert_eq!(store.folder(acct, row).await.unwrap().modseq, moved.modseq);
+    // The next download tells the move, with a PCL that now holds both changes and a change key of the server's.
+    let seen = c.sync(&mut st).await;
+    let f = seen.iter().find(|f| f.key == mine.key).expect("the moved folder");
+    assert!(!f.parent.is_empty());
+    assert!(crate::ics::pcl_covers(&f.pcl, &older.pcl) && !crate::ics::pcl_covers(&older.pcl, &f.pcl));
+    assert_eq!(f.chg[..16], c.c.guid.to_bytes_le()[..]);
+
+    // The same after a rename.
+    store.update_folder(acct, row, Some("ZZ server name"), None).await.unwrap();
+    let mut stale = c.change(&older, older.time);
+    stale.name = "ZZ client name".into();
+    assert_eq!(c.upload(&stale).await, 0);
+    assert_eq!(store.folder(acct, row).await.unwrap().display_name, "ZZ server name");
+}
+
+/// Conflict, the client's the later change: applied, with the client's change key and time; the change number is not
+/// entered in the client's CnsetSeen, so the next download brings the merged version back (lab).
+#[tokio::test]
+async fn a_later_change_of_the_client_wins_a_conflict() {
+    let e = env().await;
+    let store = &e.state.store;
+    let (mut c, row, mine, mut st, acct) = uploaded_folder(&e, "ZZ conflict").await;
+    store.update_folder(acct, row, Some("ZZ server name"), None).await.unwrap();
+    let mut later = c.change(&mine, mine.time + HOUR);
+    later.name = "ZZ client name".into();
+    assert_eq!(c.upload(&later).await, 0);
+    assert_eq!(store.folder(acct, row).await.unwrap().display_name, "ZZ client name");
+    c.uploaded(&mut st).await;
+    let seen = c.sync(&mut st).await;
+    let f = seen.iter().find(|f| f.key == mine.key).expect("sent back after a conflict");
+    assert_eq!((&f.name, &f.chg), (&later.name, &later.chg));
+    // (Times are kept in milliseconds.)
+    assert_eq!(f.time / 10_000, later.time / 10_000);
+    assert!(crate::ics::pcl_covers(&f.pcl, &later.pcl) && !crate::ics::pcl_covers(&later.pcl, &f.pcl));
+}
+
+/// Changes of a client that holds the server's version are applied whatever their time: rename, move, after a change
+/// made on the server, on a folder the server made itself and on one with no stored change key.
+#[tokio::test]
+async fn current_changes_of_the_client_are_applied() {
+    let e = env().await;
+    let store = &e.state.store;
+    let (mut c, row, mine, mut st, acct) = uploaded_folder(&e, "ZZ legit").await;
+    // Rename with a clock far behind.
+    let mut renamed = c.change(&mine, mine.time - 24 * HOUR);
+    renamed.name = "ZZ renamed".into();
+    assert_eq!(c.upload(&renamed).await, 0);
+    assert_eq!(store.folder(acct, row).await.unwrap().display_name, "ZZ renamed");
+    c.uploaded(&mut st).await;
+    assert!(c.sync(&mut st).await.is_empty(), "no conflict, nothing to send back");
+
+    // A change on the server, downloaded by the client, which then renames and moves it.
+    store.update_folder(acct, row, Some("ZZ by the server"), None).await.unwrap();
+    let got = c.sync(&mut st).await.into_iter().find(|f| f.key == mine.key).unwrap();
+    let mut again = c.change(&got, got.time - HOUR);
+    again.name = "ZZ after the server".into();
+    assert_eq!(c.upload(&again).await, 0);
+    assert_eq!(store.folder(acct, row).await.unwrap().display_name, "ZZ after the server");
+
+    // A folder the server made, never uploaded: no stored change key or PCL.
+    let made = store.create_folder(acct, store.folder_by_role(acct, FolderRole::Inbox).await.unwrap().id, "ZZ server made", "IPF.Note").await.unwrap();
+    c.uploaded(&mut st).await;
+    let got = c.sync(&mut st).await.into_iter().find(|f| f.name == "ZZ server made").unwrap();
+    let mut moved = c.change(&got, got.time);
+    moved.parent = mine.key.clone();
+    assert_eq!(c.upload(&moved).await, 0);
+    assert_eq!(store.folder(acct, made.id).await.unwrap().parent_id, Some(row));
+    // A child the client creates below it.
+    let mut child = c.new_folder("ZZ child");
+    child.parent = got.key.clone();
+    assert_eq!(c.upload(&child).await, 0);
+    let child_row = store.folder_by_source_key(acct, &child.key).await.unwrap().unwrap();
+    assert_eq!(store.folder(acct, child_row).await.unwrap().parent_id, Some(made.id));
+}
+
+/// A stale upload of a folder since hard-deleted.
+#[tokio::test]
+async fn an_uploaded_change_of_a_deleted_folder_creates_it_again() {
+    let e = env().await;
+    let store = &e.state.store;
+    let (mut c, row, mine, mut st, acct) = uploaded_folder(&e, "ZZ deleted").await;
+    store.delete_folder(acct, row).await.unwrap();
+    assert_eq!(c.upload(&mine).await, 0);
+    assert_eq!(store.folder_by_source_key(acct, &mine.key).await.unwrap(), Some(row));
+    assert_eq!(store.folder(acct, row).await.unwrap().display_name, "ZZ deleted");
+    // Client and server agree: the client, which still has it, is told neither a deletion nor its own change.
+    c.uploaded(&mut st).await;
+    assert!(c.sync(&mut st).await.is_empty());
+    let mut fresh = IcsState::default();
+    assert!(c.sync(&mut fresh).await.iter().any(|f| f.key == mine.key && f.chg == mine.chg));
+    let globcnt = xid_globcnt(&mine.key);
+    assert!(fresh.given[&c.c.guid].contains(globcnt));
+
+    // A folder the server made has the key of its id; it comes back under it too.
+    let made = store.create_folder(acct, store.folder_by_role(acct, FolderRole::Inbox).await.unwrap().id, "ZZ made", "IPF.Note").await.unwrap();
+    let got = c.sync(&mut st).await.into_iter().find(|f| f.name == "ZZ made").unwrap();
+    store.delete_folder(acct, made.id).await.unwrap();
+    assert_eq!(c.upload(&got).await, 0);
+    assert_eq!(store.folder(acct, made.id).await.unwrap().display_name, "ZZ made");
+}
+
+#[tokio::test]
+async fn malformed_folder_uploads_are_refused() {
+    let e = env().await;
+    let (mut c, _, mine, _, _) = uploaded_folder(&e, "ZZ params").await;
+    let good = c.change(&mine, mine.time);
+    let mut missing = good.clone();
+    missing.parent = pv::xid(&c.c.guid, c.keys + 50);
+    assert_eq!(c.upload(&missing).await, 0x8004_0803);
+    let bad = [
+        Copy { pcl: b"\x05abc".to_vec(), ..good.clone() },
+        Copy { chg: vec![1; 10], ..good.clone() },
+        Copy { key: vec![1; 10], ..good.clone() },
+        Copy { parent: vec![1; 23], ..good.clone() },
+        Copy { name: String::new(), ..good.clone() },
+    ];
+    for f in &bad {
+        assert_eq!(c.upload(f).await, 0x8007_0057);
+    }
+    let mut hv = Cached::values(&good);
+    hv.swap(0, 1);
+    assert_eq!(c.send(&hv).await, 0x8007_0057);
+    hv.swap(0, 1);
+    hv.remove(2);
+    assert_eq!(c.send(&hv).await, 0x8007_0057);
+    assert_eq!(c.upload(&good).await, 0);
+}

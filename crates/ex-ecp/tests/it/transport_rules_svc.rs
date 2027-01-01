@@ -456,6 +456,10 @@ fn lab(name: &str) -> Option<serde_json::Value> {
     Some(v.get("d").cloned().unwrap_or(v))
 }
 
+/// The dates of the capture and what the test sends in their place: (activation, expiry).
+const CAPTURED: (&str, &str) = ("Date(1798761600000", "Date(1830297600000");
+const LATER: (&str, &str) = ("Date(2114380800000", "Date(2145916800000");
+
 /// The values that legitimately differ between the lab and the test server: GUIDs, the recipient the lab resolves (`Administrator`) and the test server
 /// has (`alice`), the domain controller in an error text, the UTC offset of a date (the time zone of the machine), the stack trace of a fault.
 fn normalise(v: &serde_json::Value) -> serde_json::Value {
@@ -513,7 +517,10 @@ async fn transport_rules_service_answers_equal_the_lab_capture() {
     let mut diffs: Vec<String> = Vec::new();
     let mut check = |name: &str, got: &serde_json::Value| {
         let want = lab(name).unwrap_or_else(|| panic!("capture {name}"));
-        let (w, g) = (normalise(&want), normalise(got));
+        // The capture's activation and expiry dates (1 January 2027 and 2028) are sent ten years later, so that they
+        // stay in the future as they were when the lab answered; the answers are compared with the capture's.
+        let got = got.to_string().replace(LATER.0, CAPTURED.0).replace(LATER.1, CAPTURED.1);
+        let (w, g) = (normalise(&want), normalise(&serde_json::from_str(&got).expect("JSON")));
         if w != g {
             diffs.push(format!("== {name}\n lab: {w}\n got: {g}"));
         }
@@ -530,7 +537,7 @@ async fn transport_rules_service_answers_equal_the_lab_capture() {
     let nosuch = r#"{"__type":"Identity:ECP","DisplayName":"ZZ-nosuch","RawIdentity":"ZZ-nosuch"}"#;
     check("getobject-nosuch", &rsvc(&e, a, "GetObject", &format!(r#"{{"identity":{nosuch}}}"#)).await.1);
     let set = format!(
-        r#"{{"identity":{idj},"properties":{{"Comments":"c2","From":[{{"__type":"PeopleIdentity:ECP","Address":"alice@example.test","DisplayName":"Alice","RoutingType":"SMTP","SMTPAddress":"alice@example.test"}}],"ActivationDate":"\/Date(1798761600000)\/","ExpiryDate":"\/Date(1830297600000)\/","StopRuleProcessing":true,"SentToScope":"InOrganization"}}}}"#
+        r#"{{"identity":{idj},"properties":{{"Comments":"c2","From":[{{"__type":"PeopleIdentity:ECP","Address":"alice@example.test","DisplayName":"Alice","RoutingType":"SMTP","SMTPAddress":"alice@example.test"}}],"ActivationDate":"\/Date(2114380800000)\/","ExpiryDate":"\/Date(2145916800000)\/","StopRuleProcessing":true,"SentToScope":"InOrganization"}}}}"#
     );
     check("set-people-dates", &rsvc(&e, a, "SetObject", &set).await.1);
     check("getobject2", &rsvc(&e, a, "GetObject", &format!(r#"{{"identity":{idj}}}"#)).await.1);

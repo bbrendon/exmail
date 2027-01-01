@@ -1,15 +1,15 @@
 //! ICS upload (MS-OXCFXICS 3.3.5): the synchronization upload context ("collector") with its import ROPs, and
 //! FastTransfer destinations.
 //!
-//! Conflicts are not detected: an imported change overwrites the server's version (last writer wins). The
-//! imported SourceKey, ChangeKey and PredecessorChangeList are stored with the object so the client's
-//! identity for it stays stable, and the change number the store allocates is recorded in the collector's
+//! A folder change is compared with the server's version (`rop_import_hierarchy`); an imported message change
+//! overwrites it (last writer wins). The imported SourceKey, ChangeKey and PredecessorChangeList are stored with
+//! the object so the client's identity for it stays stable, and the change number the store allocates is recorded in the collector's
 //! state so the next download does not send the client its own change back.
 
 use crate::env::Env;
 use crate::fx::{FxParser, Tok, mk};
 use crate::ics::{pcl_merge, xid_local};
-use crate::ids::{StoreId, fid_for_folder_row, folder_from_fid, item_from_mid};
+use crate::ids::{StoreId, folder_from_fid, item_from_mid};
 use crate::mimeview::{Att, MimeDoc};
 use crate::objects::{FolderObj, ImportInfo, MsgObj, Obj};
 use crate::props::{PropTag, PropValue, Style, ec};
@@ -248,65 +248,124 @@ impl EmsmdbSession {
             fail(w, rop, in_idx, EC_NULL_OBJECT);
             return Ok(());
         };
-        let (Some(src_key), Some(name)) = (binary_of(&hv, 0x65E0).filter(|k| !k.is_empty()), text_of(&hv, 0x3001).filter(|n| !n.is_empty())) else {
+        // These six values in this order, a name and a
+        // change key of 17 to 255 bytes; FolderIdFromSourceKey: source keys of 22 bytes (the parent's may be empty).
+        const HEADER: [u32; 6] = [0x65E1_0102, 0x65E0_0102, 0x3008_0040, 0x65E2_0102, 0x65E3_0102, 0x3001_001F];
+        // (A string of the code page is the same property.)
+        let in_order = hv.len() == HEADER.len() && hv.iter().zip(HEADER).all(|((t, _), want)| t.0 == want || (want == 0x3001_001F && t.0 == 0x3001_001E));
+        let header = in_order.then(|| (binary_of(&hv, 0x65E1), binary_of(&hv, 0x65E0), hv[2].1.clone(), binary_of(&hv, 0x65E2), binary_of(&hv, 0x65E3), text_of(&hv, 0x3001)));
+        let Some((Some(parent_key), Some(src_key), PropValue::SysTime(client_time), Some(chg_key), Some(client_pcl), Some(name))) = header else {
             fail(w, rop, in_idx, ec::INVALID_PARAMETER);
             return Ok(());
         };
-        if contents {
+        if contents || name.is_empty() || !(17..256).contains(&chg_key.len()) || !(parent_key.is_empty() || parent_key.len() == 22) || src_key.len() != 22 {
             fail(w, rop, in_idx, ec::INVALID_PARAMETER);
             return Ok(());
         }
-        let parent_key = binary_of(&hv, 0x65E1).unwrap_or_default();
         let parent = if parent_key.is_empty() { Some(root) } else { resolve_folder(env, &parent_key).await };
         let Some(parent) = parent else {
-            fail(w, rop, in_idx, EC_NOT_FOUND);
+            fail(w, rop, in_idx, ec::SYNC_NO_PARENT);
             return Ok(());
         };
+        if !client_pcl.is_empty() && crate::ics::parse_pcl(&client_pcl).is_none() {
+            fail(w, rop, in_idx, ec::INVALID_PARAMETER);
+            return Ok(());
+        }
+        let client_pcl = pcl_merge(&client_pcl, &chg_key);
+        let guid = env.identity.repl_guid;
         let store = env.store();
         let account = env.account();
-        let class = text_of(&props, 0x3613).or_else(|| text_of(&hv, 0x3613)).unwrap_or_default();
-        let fid = match resolve_folder(env, &src_key).await {
-            Some(fid) => {
-                let cur = store.folder(account, fid).await;
-                let reparent = cur.as_ref().ok().filter(|f| f.parent_id != Some(parent)).map(|_| parent);
-                let rename = cur.as_ref().ok().filter(|f| f.display_name != name).map(|_| name.as_str());
-                if (reparent.is_some() || rename.is_some()) && cur.as_ref().is_ok_and(|f| f.role().is_none() && f.special.is_none())
-                    && let Err(e) = store.update_folder(account, fid, rename, reparent).await {
-                        tracing::warn!(error = %e, "ImportHierarchyChange: update failed");
-                    }
-                fid
+        let class = text_of(&props, 0x3613).unwrap_or_default();
+        let mut pcl = client_pcl.clone();
+        let mut conflict = false;
+        let mut existing = resolve_folder(env, &src_key).await;
+        if let Some(fid) = existing {
+            let Ok(cur) = store.folder_ics(account, fid).await else {
+                fail(w, rop, in_idx, EC_ERROR);
+                return Ok(());
+            };
+            let server_pcl = crate::ics::pcl_of(&guid, &cur.meta, cur.folder.modseq);
+            // The server has every change the client's copy holds: a stale copy.
+            if crate::ics::pcl_covers(&server_pcl, &client_pcl) {
+                fail(w, rop, in_idx, ec::SYNC_IGNORE);
+                return Ok(());
             }
-            None => match store.create_client_folder(account, parent, &name, &class, env.access.user).await {
-                Ok(f) => f.id,
-                Err(ex_store::Error::Conflict(_)) => {
-                    // A sibling of that name exists: the client's folder is that one.
-                    match store.folders_all(account).await.ok().and_then(|all| all.into_iter().find(|f| f.parent_id == Some(parent) && f.display_name.eq_ignore_ascii_case(&name))) {
-                        Some(f) => f.id,
-                        None => {
-                            fail(w, rop, in_idx, crate::rop::EC_DUPLICATE_NAME);
-                            return Ok(());
-                        }
+            // Each side has a change the other lacks: the later modification wins, the server's on a tie. The loser's
+            // change is then only entered in the server's PCL, which takes no new change number.
+            if !crate::ics::pcl_covers(&client_pcl, &server_pcl) {
+                conflict = true;
+                pcl = crate::ics::pcl_union(&server_pcl, &client_pcl);
+                let server_time = chrono::DateTime::from_timestamp_millis(cur.meta.modified_ms).map_or(0, pv::filetime);
+                if client_time <= server_time {
+                    let key = crate::ics::change_key_of(&guid, &cur.meta, cur.folder.modseq);
+                    if let Err(e) = store.set_folder_versions(account, fid, &key, &pcl).await {
+                        tracing::warn!(error = %e, "ImportHierarchyChange: storing the merged change list failed");
+                        fail(w, rop, in_idx, EC_ERROR);
+                        return Ok(());
                     }
-                }
-                Err(_) => {
-                    fail(w, rop, in_idx, EC_ERROR);
+                    ok(w, rop, in_idx);
+                    w.u64(0);
                     return Ok(());
                 }
-            },
+            }
+        }
+        let mut created = false;
+        if existing.is_none() {
+            // A deleted folder comes back under its id; any other is new.
+            let row = crate::ics::parse_xid(&src_key).filter(|(g, _)| *g == guid).and_then(|(_, local)| folder_from_fid(StoreId::new(crate::ids::LOCAL_REPLID, xid_local(local))));
+            let made = match store.revive_client_folder(account, row, &src_key, parent, &name, &class, env.access.user).await {
+                Ok(Some(f)) => Ok(f),
+                Ok(None) => store.create_client_folder(account, parent, &name, &class, env.access.user).await,
+                Err(e) => Err(e),
+            };
+            existing = match made {
+                Ok(f) => {
+                    created = true;
+                    Some(f.id)
+                }
+                // A sibling of that name exists: the client's folder is that one.
+                Err(ex_store::Error::Conflict(_)) => {
+                    created = true;
+                    store.folders_all(account).await.ok().and_then(|all| all.into_iter().find(|f| f.parent_id == Some(parent) && f.display_name.eq_ignore_ascii_case(&name))).map(|f| f.id)
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "ImportHierarchyChange: create failed");
+                    None
+                }
+            };
+        }
+        let Some(fid) = existing else {
+            fail(w, rop, in_idx, EC_ERROR);
+            return Ok(());
         };
+        let cur = store.folder(account, fid).await.ok();
+        // Default folders keep their name and place.
+        let ordinary = cur.as_ref().is_some_and(|f| f.role().is_none() && f.special.is_none());
+        if let Some(f) = cur.as_ref().filter(|_| ordinary) {
+            let reparent = (f.parent_id != Some(parent)).then_some(parent);
+            let rename = (f.display_name != name).then_some(name.as_str());
+            if (reparent.is_some() || rename.is_some())
+                && let Err(e) = store.update_folder(account, fid, rename, reparent).await
+            {
+                tracing::warn!(error = %e, "ImportHierarchyChange: update failed");
+                fail(w, rop, in_idx, EC_ERROR);
+                return Ok(());
+            }
+        }
         // Remaining properties (container class, comment, anything else the client keeps on folders).
-        let set: Vec<Tp> = props.into_iter().filter(|(t, _)| !matches!(t.id(), 0x65E0..=0x65E3 | 0x3001 | 0x6748 | 0x6749)).collect();
+        let set: Vec<Tp> = props.into_iter().filter(|(t, _)| !matches!(t.id(), 0x65E0..=0x65E3 | 0x3001 | 0x3008 | 0x6748 | 0x6749)).collect();
         if !set.is_empty() {
             self.write_props(env, Target::Folder(fid), set, Vec::new()).await;
         }
+        // The client's change key and time, and the change list of both sides.
         if let Ok(f) = store.folder(account, fid).await {
-            let chg = binary_of(&hv, 0x65E2).unwrap_or_else(|| pv::xid(&env.identity.repl_guid, f.modseq.max(0) as u64));
-            let pcl = pcl_merge(&binary_of(&hv, 0x65E3).unwrap_or_default(), &chg);
-            if f.role().is_none() && f.special.is_none() {
-                let _ = store.set_folder_identity(account, fid, &src_key, &chg, &pcl).await;
+            let stored = if created && ordinary { store.set_folder_identity(account, fid, &src_key, &chg_key, &pcl).await } else { store.set_folder_versions(account, fid, &chg_key, &pcl).await };
+            let time = client_time.checked_sub(116_444_736_000_000_000).and_then(|t| i64::try_from(t / 10_000).ok()).filter(|t| *t > 0);
+            if let Err(e) = stored.and(store.set_folder_times(account, fid, None, time).await) {
+                tracing::warn!(error = %e, "ImportHierarchyChange: storing the folder's version failed");
             }
-            let guid = env.identity.repl_guid;
-            if let Some(c) = self.collector_mut(collector) {
+            // A client that overwrote a newer server version gets the folder back in its next download.
+            if !conflict && let Some(c) = self.collector_mut(collector) {
                 note_cn(c, guid, f.modseq, false);
             }
         }
@@ -314,7 +373,6 @@ impl EmsmdbSession {
         ok(w, rop, in_idx);
         // The spec fixes FolderId at zero; the client identifies the folder by its SourceKey.
         w.u64(0);
-        let _ = fid_for_folder_row(fid);
         Ok(())
     }
 

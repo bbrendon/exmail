@@ -488,7 +488,7 @@ impl EmsmdbSession {
                 // Exchange (RopHandler.GetContentsTable / GetHierarchyTable): a table opened without NoNotifications
                 // reports its row changes on its own handle; the client does not register for them.
                 if flags & TABLE_NO_NOTIFICATIONS == 0 && self.regs.len() < crate::notify::MAX_REGISTRATIONS {
-                    self.add_registration(env, crate::notify::Registration { handle: h, logon_id, types: crate::notify::FNEV_TABLE_MODIFIED, scope: crate::notify::Scope::Rows });
+                    self.add_registration(env, crate::notify::Registration { handle: h, logon_id, types: crate::notify::FNEV_TABLE_MODIFIED, scope: crate::notify::Scope::Rows }).await;
                 }
                 ok(w, rop, out_idx);
                 w.u32(rows.min(u32::MAX as usize) as u32);

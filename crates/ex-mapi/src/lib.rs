@@ -118,3 +118,5 @@ mod read_flags_tests;
 mod ics_lean_tests;
 #[cfg(test)]
 mod notify_tests;
+#[cfg(test)]
+mod notify_move_tests;

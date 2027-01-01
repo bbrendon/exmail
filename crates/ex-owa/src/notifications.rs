@@ -1,7 +1,7 @@
 //! OWA's notification channel: `SubscribeToNotification` and the pending-get connection `ev.owa2?ns=PendingRequest`.
 //!
 //!
-//! exmail takes the events from the store's change broadcast. Row, hierarchy and calendar subscriptions answer a change with
+//! exmail takes the events from the store's change broadcast (new mail: from its event history). Row, hierarchy and calendar subscriptions answer a change with
 //! the `Reload` payload (`RowNotifier.AddFolderRefreshPayload`, what Exchange sends when more than 40 row changes queue up):
 //! the client reloads the view. Row-level payloads (`RowAdded`, `RowModified`, `RowDeleted` with the conversation) are not built.
 
@@ -13,7 +13,7 @@ use axum::{
 };
 use ex_ews::EwsIds;
 use ex_http::AppState;
-use ex_store::{Account, ChangeEvent, Flags, FolderRole, Item};
+use ex_store::{Account, ChangeEvent, FolderRole, Item, Store, events};
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
@@ -134,7 +134,7 @@ pub async fn subscribe(r: &Req, acct: &Account, req: &Value) -> Value {
             "SubscriptionExists": exists, "SubscriptionId": id, "SuccessfullyCreated": ok
         }));
     }
-    start_pump(r, acct, &h);
+    start_pump(r, acct, &h).await;
     Value::Array(out)
 }
 
@@ -151,7 +151,7 @@ pub fn unsubscribe(r: &Req, acct: &Account, req: &Value) -> Value {
 }
 
 /// Starts the task that turns the store's change events of this mailbox into payloads (once per mailbox).
-fn start_pump(r: &Req, acct: &Account, h: &Arc<AccountHub>) {
+async fn start_pump(r: &Req, acct: &Account, h: &Arc<AccountHub>) {
     {
         let mut started = lock(&h.pump);
         if *started {
@@ -162,6 +162,8 @@ fn start_pump(r: &Req, acct: &Account, h: &Arc<AccountHub>) {
     let (state, acct, h) = (r.state.clone(), acct.clone(), h.clone());
     let store = state.store.clone();
     let mut rx = store.subscribe();
+    // Taken before the answer to the subscription: a delivery right after it is told.
+    let mut seen = store.last_event().await.unwrap_or(i64::MAX);
     tokio::spawn(async move {
         let ids = EwsIds::new(&acct);
         let mut since = store.modseq(acct.id).await.unwrap_or(0);
@@ -184,15 +186,46 @@ fn start_pump(r: &Req, acct: &Account, h: &Arc<AccountHub>) {
                 continue;
             }
             let next = mine.iter().map(|e| e.modseq).max().unwrap_or(0).max(since);
-            tell(&state, &acct, &ids, &h, &mine, since).await;
+            let delivered = new_mail(&state.store, acct.id, &mut seen).await;
+            tell(&state, &acct, &ids, &h, &mine, &delivered, since).await;
             since = next;
         }
         *lock(&h.pump) = false;
     });
 }
 
+/// The messages delivered into the Inbox after the event counter `seen`, oldest first, which advances it: at most as
+/// many as a channel queues.
+// A mailbox subscription to NewMail events only (a move or copy raises none), of
+// which those in the Inbox are told; a message that left before it is bound has another id there and is not found.
+async fn new_mail(store: &Store, account: i64, seen: &mut i64) -> Vec<Item> {
+    const PAGE: u32 = 256;
+    let Ok(inbox) = store.folder_by_role(account, FolderRole::Inbox).await.map(|f| f.id) else { return Vec::new() };
+    let (after, mut before) = (*seen, i64::MAX);
+    let mut items = Vec::new();
+    while items.len() <= MAX_PAYLOADS {
+        let Ok(page) = store.events_newest(account, after, before, PAGE).await else { break };
+        let (Some(first), Some(last)) = (page.first(), page.last()) else { break };
+        *seen = first.seq.max(*seen);
+        before = last.seq;
+        for e in page.iter().filter(|e| e.kind == events::NEW_MAIL && e.parent_id == inbox) {
+            if items.len() <= MAX_PAYLOADS
+                && let Ok(item) = store.item(account, e.object_id).await
+                && item.folder_id == inbox
+            {
+                items.push(item);
+            }
+        }
+        if page.len() < PAGE as usize {
+            break;
+        }
+    }
+    items.reverse();
+    items
+}
+
 /// Builds the payloads for the changes and queues them on every channel of the mailbox.
-async fn tell(state: &AppState, acct: &Account, ids: &EwsIds, h: &AccountHub, events: &[ChangeEvent], since: i64) {
+async fn tell(state: &AppState, acct: &Account, ids: &EwsIds, h: &AccountHub, events: &[ChangeEvent], delivered: &[Item], since: i64) {
     let store = &state.store;
     let subs: Vec<(String, Kind)> = lock(&h.subs).iter().map(|(k, v)| (k.clone(), v.clone())).collect();
     if subs.is_empty() {
@@ -203,7 +236,6 @@ async fn tell(state: &AppState, acct: &Account, ids: &EwsIds, h: &AccountHub, ev
     folders.sort_unstable();
     folders.dedup();
     let hierarchy = events.iter().any(|e| e.folder_id.is_none());
-    let inbox = store.folder_by_role(acct.id, FolderRole::Inbox).await.ok().map(|f| f.id);
     let mut changes: HashMap<i64, ex_store::Changes> = HashMap::new();
     for f in &folders {
         if let Ok(c) = store.changes(acct.id, *f, since).await {
@@ -246,9 +278,7 @@ async fn tell(state: &AppState, acct: &Account, ids: &EwsIds, h: &AccountHub, ev
             }
             Kind::Row { folder: f, .. } | Kind::CalendarItem(f) if folders.contains(f) => payloads.push(reload_payload(id, Some(&ids.folder(*f)))),
             Kind::NewMail => {
-                let Some(inbox) = inbox.filter(|i| folders.contains(i)) else { continue };
-                let Some(ch) = changes.get(&inbox) else { continue };
-                for it in ch.changed.iter().filter(|it| it.created_modseq > since && !it.flags.contains(Flags::SEEN) && !it.flags.contains(Flags::DRAFT)) {
+                for it in delivered {
                     payloads.push(new_mail_payload(state, acct, ids, id, it).await);
                 }
             }

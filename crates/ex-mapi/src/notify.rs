@@ -1,19 +1,20 @@
-//! Notifications (MS-OXCNOTIF): the store's change events are turned into `RopNotify` responses.
+//! Notifications (MS-OXCNOTIF): what happened in the mailbox is turned into `RopNotify` responses.
 //!
-//! The store only says "folder X changed"; the session remembers the mailbox change number it last
-//! reported and asks the store what happened since (`changes`, `folder_changes`), so created, modified and
-//! deleted objects can be told apart. A small pump task per session records dirty folders and wakes
-//! `NotificationWait` requests without holding the session lock.
+//! A small pump task per session records dirty folders and wakes `NotificationWait` requests without holding the
+//! session lock. Object notifications (new mail, created, modified, deleted, moved, copied) are read from the
+//! store's event history, from the counter the session last saw, and queued like Exchange's
+//! (`RpcClientAccess.Handler.NotificationQueue`). Folder counts and table rows come from the folders' changes
+//! since the change number the session last reported.
 
 use crate::env::Env;
-use crate::ids::{fid_for_folder_row, mid_for_item_row};
+use crate::ids::{client_alias, fid_for_folder_row};
 use crate::objects::Obj;
 use crate::table::{Source, TableObj};
 use crate::pv;
 use crate::ropids;
 use crate::wire::Writer;
-use ex_store::{ChangeCursor, Flags, Store};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use ex_store::{Store, events};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
@@ -55,17 +56,6 @@ pub struct Registration {
     pub scope: Scope,
 }
 
-/// Where the pump continues one folder's change stream after a bounded batch (see `Store::changes_after`).
-#[derive(Debug, Clone)]
-struct PendingFolder {
-    /// The session's change baseline when this folder's stream started (decides created vs modified).
-    base: i64,
-    /// The next changed item, `None` once that list is exhausted.
-    changed: Option<ChangeCursor>,
-    /// The next removal, `None` once that list is exhausted.
-    removed: Option<ChangeCursor>,
-}
-
 /// One NewMail event of `RopTransportNewMail`: the folder row, the item row, the class (upper case) and the flags the
 /// spooler gave.
 #[derive(Debug, Clone)]
@@ -80,8 +70,10 @@ pub struct TransportMail {
 #[derive(Default)]
 pub struct NotifyShared {
     dirty: Mutex<BTreeSet<Option<i64>>>,
-    /// Folders whose changes did not fit one batch; the next collection continues from these cursors.
-    partial: Mutex<BTreeMap<i64, PendingFolder>>,
+    /// The account whose events are told and the event counter up to which they have been queued.
+    seen: Mutex<Option<(i64, i64)>>,
+    /// The serialized notifications that are not yet in a response, each with its registration's handle.
+    queue: Mutex<VecDeque<(u32, Vec<u8>)>>,
     /// Search folders whose population just ended.
     searched: Mutex<Vec<i64>>,
     /// `RopTransportNewMail` events raised on the mailbox, until collected.
@@ -98,7 +90,7 @@ impl NotifyShared {
 
     /// Whether notifications are still queued after a collection (the next one continues with them).
     pub fn has_queued(&self) -> bool {
-        self.partial.lock().map(|p| !p.is_empty()).unwrap_or(false)
+        self.queue.lock().map(|q| !q.is_empty()).unwrap_or(false)
     }
 
     /// Waits until something is pending or `limit` elapsed. Returns whether events are pending.
@@ -130,18 +122,42 @@ impl NotifyShared {
         self.dirty.lock().map(|mut d| std::mem::take(&mut *d).into_iter().collect()).unwrap_or_default()
     }
 
-    fn take_partial(&self) -> BTreeMap<i64, PendingFolder> {
-        self.partial.lock().map(|mut p| std::mem::take(&mut *p)).unwrap_or_default()
-    }
-
-    fn keep_partial(&self, folder: i64, p: PendingFolder) {
-        if let Ok(mut m) = self.partial.lock() {
-            m.insert(folder, p);
+    /// Events from now on are told. Called with the first registration; a later call changes nothing.
+    pub async fn watch(&self, store: &Store, account_id: i64) {
+        if self.seen.lock().map(|s| s.is_some()).unwrap_or(true) {
+            return;
+        }
+        match store.last_event().await {
+            Ok(seq) => {
+                if let Ok(mut s) = self.seen.lock() {
+                    s.get_or_insert((account_id, seq));
+                }
+            }
+            Err(e) => tracing::warn!(error = %e, "the event counter is unavailable"),
         }
     }
 
-    /// An unfinished folder keeps the session polling (`NotificationWait` reports EventPending) and the next
-    /// Execute collects its next batch.
+    /// Drops what was queued for registrations that are all gone: the next one starts from its own time.
+    pub fn forget(&self) {
+        if let Ok(mut s) = self.seen.lock() {
+            *s = None;
+        }
+        if let Ok(mut q) = self.queue.lock() {
+            q.clear();
+        }
+    }
+
+    /// Puts notifications at the end of the queue; a full queue drops the oldest.
+    fn enqueue(&self, notes: impl IntoIterator<Item = (u32, Vec<u8>)>) {
+        if let Ok(mut q) = self.queue.lock() {
+            q.extend(notes);
+            let excess = q.len().saturating_sub(MAX_EVENTS);
+            q.drain(..excess);
+        }
+    }
+
+    /// Something left over keeps the session polling (`NotificationWait` reports EventPending) and the next
+    /// Execute collects it.
     fn still_pending(&self) {
         self.pending.store(true, Ordering::Release);
         self.wake.notify_waiters();
@@ -178,14 +194,9 @@ impl NotifyShared {
         self.searched.lock().map(|mut v| std::mem::take(&mut *v)).unwrap_or_default()
     }
 
-    /// Test hook: pretends the store reported a change. `None` is the "everything may have changed" the caller
-    /// uses when it drops a notification buffer: an unfinished folder starts over from the caller's baseline.
+    /// Pretends the store reported a change. `None` is the "everything may have changed" the caller
+    /// uses when it drops a notification buffer.
     pub fn poke(&self, folder: Option<i64>) {
-        if folder.is_none()
-            && let Ok(mut p) = self.partial.lock()
-        {
-            p.clear();
-        }
         self.mark(folder);
     }
 
@@ -230,47 +241,185 @@ fn wants(r: &Registration, ty: u16) -> bool {
     r.types & ty != 0
 }
 
-/// Changed rows one collection reads from one folder before it continues in the next collection. Exchange hands the
-/// client a bounded notification queue too (`RpcClientAccess.Handler.NotificationDataQueue`); this side reads the
-/// store's changes in bounded batches instead of materialising every row of a mass change.
+/// Events (and changed rows) one query reads.
 const MAX_CHANGE_ROWS: i64 = MAX_EVENTS as i64 + 1;
+/// Folder tree events one collection tells a hierarchy table about.
+const MAX_TREE_EVENTS: u32 = 1000;
 
-/// The newest `MAX_EVENTS` changed rows of a folder after `cursor`, in change order: the older ones are what a full
-/// queue drops. Pages through the listing, keeping a bounded window.
-async fn newest_changed(store: &Store, account: i64, folder: i64, mut cursor: ChangeCursor) -> ex_store::Result<ex_store::ChangesPage> {
-    let mut keep: std::collections::VecDeque<ex_store::Item> = std::collections::VecDeque::new();
-    loop {
-        let page = store.changes_after(account, folder, Some(cursor), None, MAX_CHANGE_ROWS).await?;
-        let n = page.changed.len() as i64;
-        for it in page.changed {
-            cursor = ChangeCursor { modseq: it.modseq, id: it.id };
-            if keep.len() >= MAX_EVENTS {
-                keep.pop_front();
-            }
-            keep.push_back(it);
+/// The FIDs and MIDs notifications name: the ones the client knows the objects by.
+struct Ids<'a> {
+    env: &'a Env,
+    folders: HashMap<i64, [u8; 8]>,
+    items: HashMap<i64, [u8; 8]>,
+}
+
+impl<'a> Ids<'a> {
+    fn new(env: &'a Env) -> Self {
+        Self { env, folders: HashMap::new(), items: HashMap::new() }
+    }
+
+    /// A folder a client created with an id of its own keeps it, as in the hierarchy tables and the sync stream.
+    async fn fid(&mut self, row: i64) -> [u8; 8] {
+        if let Some(id) = self.folders.get(&row) {
+            return *id;
         }
-        if n < MAX_CHANGE_ROWS {
-            return Ok(ex_store::ChangesPage { changed: keep.into(), ..Default::default() });
+        let key = self.env.store().folder_source_key(self.env.account(), row).await.ok().flatten();
+        let id = client_alias(&self.env.identity.repl_guid, key.as_deref()).unwrap_or_else(|| fid_for_folder_row(row)).to_wire();
+        self.folders.insert(row, id);
+        id
+    }
+
+    /// The same for a message (`Env::item_mid`). One that no longer exists is named by its row.
+    async fn mid(&mut self, row: i64) -> [u8; 8] {
+        if let Some(id) = self.items.get(&row) {
+            return *id;
         }
+        let id = self.env.item_mid(row).await.to_wire();
+        self.items.insert(row, id);
+        id
     }
 }
 
-/// The removal counterpart of [`newest_changed`].
-async fn newest_removed(store: &Store, account: i64, folder: i64, mut cursor: ChangeCursor) -> ex_store::Result<ex_store::ChangesPage> {
-    let mut keep: std::collections::VecDeque<ex_store::Tombstone> = std::collections::VecDeque::new();
-    loop {
-        let page = store.changes_after(account, folder, None, Some(cursor), MAX_CHANGE_ROWS).await?;
-        let n = page.removed.len() as i64;
-        for t in page.removed {
-            cursor = ChangeCursor { modseq: t.modseq, id: t.item_id };
-            if keep.len() >= MAX_EVENTS {
-                keep.pop_front();
+/// Whether a registration is told of an event.
+fn hears(scope: &Scope, ev: &events::Event) -> bool {
+    match *scope {
+        Scope::Store => true,
+        Scope::Folder(f) => match ev.kind {
+            events::NEW_MAIL | events::CREATED => ev.parent_id == f,
+            events::DELETED | events::MODIFIED => ev.is_folder && ev.object_id == f,
+            _ => ev.parent_id == f || (ev.is_folder && ev.old_object_id == Some(f)) || ev.old_parent_id == Some(f),
+        },
+        Scope::Message(f, m) => {
+            !ev.is_folder
+                && match ev.kind {
+                    events::DELETED | events::MODIFIED => ev.parent_id == f && ev.object_id == m,
+                    events::MOVED | events::COPIED => ev.old_parent_id == Some(f) && ev.old_object_id == Some(m),
+                    _ => false,
+                }
+        }
+        Scope::Table { .. } | Scope::Rows => false,
+    }
+}
+
+/// The notification type of an event kind.
+fn fnev(kind: i64) -> Option<u16> {
+    Some(match kind {
+        events::NEW_MAIL => FNEV_NEW_MAIL,
+        events::CREATED => FNEV_OBJECT_CREATED,
+        events::DELETED => FNEV_OBJECT_DELETED,
+        events::MODIFIED => FNEV_OBJECT_MODIFIED,
+        events::MOVED => FNEV_OBJECT_MOVED,
+        events::COPIED => FNEV_OBJECT_COPIED,
+        _ => return None,
+    })
+}
+
+/// One RopNotify of an event. `None`: a NewMail of a message that is gone.
+async fn object_note(ids: &mut Ids<'_>, r: &Registration, ev: &events::Event, ty: u16) -> Option<Vec<u8>> {
+    let mut w = Writer::new();
+    header(&mut w, r.handle, r.logon_id);
+    let moved = matches!(ev.kind, events::MOVED | events::COPIED);
+    if ev.is_folder {
+        let fid = ids.fid(ev.object_id).await;
+        let parent = if ev.parent_id > 0 { ids.fid(ev.parent_id).await } else { fid };
+        w.u16(ty).bytes(&fid);
+        if moved || matches!(ev.kind, events::CREATED | events::DELETED) {
+            w.bytes(&parent);
+        }
+        if moved {
+            let old = ids.fid(ev.old_object_id.unwrap_or(ev.object_id)).await;
+            let old_parent = ids.fid(ev.old_parent_id.unwrap_or(ev.parent_id)).await;
+            w.bytes(&old).bytes(&old_parent);
+        }
+    } else {
+        let fid = ids.fid(ev.parent_id).await;
+        let mid = ids.mid(ev.object_id).await;
+        w.u16(0x8000 | ty).bytes(&fid).bytes(&mid);
+        if moved {
+            let old_fid = ids.fid(ev.old_parent_id.unwrap_or(ev.parent_id)).await;
+            let old_mid = ids.mid(ev.old_object_id.unwrap_or(ev.object_id)).await;
+            w.bytes(&old_fid).bytes(&old_mid);
+        }
+        if ev.kind == events::NEW_MAIL {
+            let item = ids.env.store().item(ids.env.account(), ev.object_id).await.ok()?;
+            w.u32(0).u8(1).utf16z(&item.item_class.to_ascii_uppercase());
+        }
+    }
+    if matches!(ev.kind, events::CREATED | events::MODIFIED) {
+        w.u16(0);
+    }
+    Some(w.into_vec())
+}
+
+/// The folders whose number of subfolders an event changed: each is a modified folder too.
+fn count_changed(ev: &events::Event) -> impl Iterator<Item = i64> {
+    let tree = ev.is_folder && matches!(ev.kind, events::CREATED | events::DELETED | events::MOVED | events::COPIED);
+    let old = ev.old_parent_id.filter(|_| ev.kind == events::MOVED);
+    [tree.then_some(ev.parent_id), old.filter(|_| tree)].into_iter().flatten().filter(|p| *p > 0)
+}
+
+/// Queues the object notifications of the events after the counter the session has seen.
+async fn queue_events(env: &Env, regs: &[Registration], shared: &NotifyShared, account: i64, after: i64) {
+    let store = env.store();
+    // A session with tables only has no use for the events: it skips to the newest.
+    if regs.iter().all(|r| matches!(r.scope, Scope::Table { .. } | Scope::Rows)) {
+        if let Ok(seq) = store.last_event().await
+            && let Ok(mut s) = shared.seen.lock()
+        {
+            *s = Some((account, seq.max(after)));
+        }
+        return;
+    }
+    let mut ids = Ids::new(env);
+    // Newest first, until the queue would be full: the older ones are what it drops.
+    let mut picked: Vec<(u32, Vec<u8>)> = Vec::new();
+    let (mut before, mut newest) = (i64::MAX, after);
+    // One change of a folder's subfolder count is told once.
+    let mut counted: HashSet<(u32, i64)> = HashSet::new();
+    'read: loop {
+        let page = match store.events_newest(account, after, before, MAX_CHANGE_ROWS as u32).await {
+            Ok(page) => page,
+            Err(e) => {
+                tracing::warn!(error = %e, "the event history is unavailable");
+                return;
             }
-            keep.push_back(t);
+        };
+        let Some(last) = page.last() else { break };
+        before = last.seq;
+        newest = newest.max(page.first().map_or(after, |e| e.seq));
+        for ev in &page {
+            let Some(ty) = fnev(ev.kind) else { continue };
+            // The parents' notifications follow the event; the list is built backwards.
+            for parent in count_changed(ev).collect::<Vec<_>>().into_iter().rev() {
+                let modified = events::Event { kind: events::MODIFIED, object_id: parent, parent_id: 0, old_object_id: None, old_parent_id: None, ..ev.clone() };
+                for r in regs.iter().rev().filter(|r| wants(r, FNEV_OBJECT_MODIFIED) && hears(&r.scope, &modified)) {
+                    if picked.len() >= MAX_EVENTS {
+                        break 'read;
+                    }
+                    if counted.insert((r.handle, parent))
+                        && let Some(note) = object_note(&mut ids, r, &modified, FNEV_OBJECT_MODIFIED).await
+                    {
+                        picked.push((r.handle, note));
+                    }
+                }
+            }
+            for r in regs.iter().rev().filter(|r| wants(r, ty) && hears(&r.scope, ev)) {
+                if picked.len() >= MAX_EVENTS {
+                    break 'read;
+                }
+                if let Some(note) = object_note(&mut ids, r, ev, ty).await {
+                    picked.push((r.handle, note));
+                }
+            }
         }
-        if n < MAX_CHANGE_ROWS {
-            return Ok(ex_store::ChangesPage { removed: keep.into(), ..Default::default() });
+        if page.len() < MAX_CHANGE_ROWS as usize {
+            break;
         }
+    }
+    picked.reverse();
+    shared.enqueue(picked);
+    if let Ok(mut s) = shared.seen.lock() {
+        *s = Some((account, newest));
     }
 }
 
@@ -291,30 +440,28 @@ pub async fn collect(env: &Env, regs: &[Registration], objects: &mut HashMap<u32
     let dirty = shared.take();
     let searched = shared.take_search_complete();
     let transport = shared.take_new_mail();
-    let mut partial = shared.take_partial();
     let store = env.store();
     let account = env.account();
     let now = store.modseq(account).await.unwrap_or(since);
     let mut work: BTreeSet<i64> = dirty.iter().flatten().copied().collect();
-    work.extend(partial.keys().copied());
     if regs.is_empty() {
-        // Nothing is registered: unfinished folders are dropped, as the old code dropped the dirty set.
+        // Nothing is registered: what is dirty or queued is of no interest.
+        shared.forget();
         return now.max(since);
     }
-    if work.is_empty() && !dirty.contains(&None) && searched.is_empty() && transport.is_empty() {
-        for (f, p) in partial {
-            shared.keep_partial(f, p);
-        }
+    if dirty.is_empty() && searched.is_empty() && transport.is_empty() && !shared.has_queued() {
         return now.max(since);
     }
+    let seen = shared.seen.lock().ok().and_then(|s| *s);
     let mut events = 0usize;
+    let mut ids = Ids::new(env);
 
     // Search folders that finished populating. The folder is modified when the criteria are set, when the population starts
     // and when it ends (the lab's order; no counts, which a client would take for the number of hits), and a table that shows
     // the folder changes if messages were found: Outlook shows hits only after that.
     for f in &searched {
         work.remove(f);
-        let fid = fid_for_folder_row(*f).to_wire();
+        let fid = ids.fid(*f).await;
         let hears = |r: &Registration, ty: u16| wants(r, ty) && (matches!(r.scope, Scope::Store) || matches!(r.scope, Scope::Folder(x) if x == *f));
         let mut body = Writer::new();
         let mut count = 0usize;
@@ -364,229 +511,101 @@ pub async fn collect(env: &Env, regs: &[Registration], objects: &mut HashMap<u32
     // `RopTransportNewMail`: the NewMail event carries the class and flags the spooler named. Exchange's advisors
     // match on the folder (a store or folder registration); a message registration never gets one.
     for ev in &transport {
-        let fid = fid_for_folder_row(ev.folder);
-        let mid = mid_for_item_row(ev.item);
+        let fid = ids.fid(ev.folder).await;
+        let mid = ids.mid(ev.item).await;
         for r in regs.iter().filter(|r| wants(r, FNEV_NEW_MAIL) && (matches!(r.scope, Scope::Store) || matches!(r.scope, Scope::Folder(f) if f == ev.folder))) {
             if full(out, events, budget) {
                 break;
             }
             events += 1;
             header(out, r.handle, r.logon_id);
-            out.u16(0x8000 | FNEV_NEW_MAIL).bytes(&fid.to_wire()).bytes(&mid.to_wire());
+            out.u16(0x8000 | FNEV_NEW_MAIL).bytes(&fid).bytes(&mid);
             out.u32(ev.flags).u8(1).utf16z(&ev.class);
         }
     }
 
-    // Hierarchy changes.
-    let hierarchy = if dirty.contains(&None) { store.folder_changes(account, since).await.ok().map(|(f, _)| f) } else { None };
-    if let Some(folders) = &hierarchy {
-        for f in folders.iter().filter(|f| f.special.is_none()) {
-            let parent = f.parent_id.map(fid_for_folder_row);
-            let ty = if f.deleted {
-                FNEV_OBJECT_DELETED
-            } else if f.modseq > since && f.uid_next <= 1 && f.id > 0 && created_since(f, since) {
-                FNEV_OBJECT_CREATED
-            } else {
-                FNEV_OBJECT_MODIFIED
-            };
-            for r in regs.iter().filter(|r| wants(r, ty) && matches!(r.scope, Scope::Store | Scope::Folder(_))) {
-                if let Scope::Folder(only) = r.scope
-                    && only != f.id
-                    && Some(only) != f.parent_id
-                {
-                    continue;
-                }
-                if full(out, events, budget) {
-                    break;
-                }
-                events += 1;
-                header(out, r.handle, r.logon_id);
-                out.u16(ty);
-                out.bytes(&fid_for_folder_row(f.id).to_wire());
-                if ty != FNEV_OBJECT_MODIFIED {
-                    out.bytes(&parent.unwrap_or(fid_for_folder_row(f.id)).to_wire());
-                }
-                if ty != FNEV_OBJECT_DELETED {
-                    out.u16(0);
-                }
-            }
-        }
+    // What happened to folders and messages, in the order it happened.
+    if let Some((event_account, after)) = seen
+        && !dirty.is_empty()
+    {
+        queue_events(env, regs, shared, event_account, after).await;
     }
-
-    // Item changes of the folders that were reported.
-    for folder in work {
-        if full(out, events, budget) {
-            // Leave the folder (and everything after it) for the next collection, so a folder that was marked in
-            // this one is not skipped when the caller advances the baseline.
-            if dirty.contains(&Some(folder)) && !partial.contains_key(&folder) {
-                partial.insert(
-                    folder,
-                    PendingFolder { base: since, changed: Some(ChangeCursor::before(since)), removed: Some(ChangeCursor::before(since)) },
-                );
-            }
-            continue;
-        }
-        // A folder not continued from an earlier collection starts with the whole backlog since `since`, which the
-        // queue cannot hold beyond its cap: only the newest entries are left (`NotificationDataQueue.AddNotificationData`).
-        let fresh = !partial.contains_key(&folder);
-        let mut p = partial.remove(&folder).unwrap_or_else(|| PendingFolder {
-            base: since,
-            changed: Some(ChangeCursor::before(since)),
-            removed: Some(ChangeCursor::before(since)),
-        });
-        let fid = fid_for_folder_row(folder);
-        // Whether a store event for this folder arrived since the last collection: the folder-level events
-        // (table changed, counts) belong to that event, exactly one report per event.
-        let marked = dirty.contains(&Some(folder));
+    // The folders whose contents changed: their tables and their counts.
+    for folder in std::mem::take(&mut work) {
+        let mut notes: Vec<(u32, Vec<u8>)> = Vec::new();
         // Table registrations only need to know the table changed.
-        if marked {
-            for r in regs {
-                if let Scope::Table { handle, folder: f } = r.scope
-                    && f == folder
-                    && wants(r, FNEV_TABLE_MODIFIED)
-                {
-                    events += 1;
-                    header(out, handle, r.logon_id);
-                    out.u16(FNEV_TABLE_MODIFIED).u16(0x0001);
-                }
-            }
-        }
-        let is_inbox = env.folders.role(ex_store::FolderRole::Inbox) == Some(folder);
-        // No registration can hear about a message of this folder: its change rows are of no interest.
-        let item_scope = regs.iter().any(|r| match r.scope {
-            Scope::Store => true,
-            Scope::Folder(f) => f == folder,
-            Scope::Message(f, _) => f == folder,
-            _ => false,
-        });
-        if !item_scope {
-            p.changed = None;
-            p.removed = None;
-        } else {
-            if let Some(cursor) = p.changed {
-                // One page per collection: a mass change is reported over as many collections as it takes, every row
-                // exactly once (the cursor is the last row written to the response).
-                let mut stopped = false;
-                if !full(out, events, budget)
-                    && let Ok(page) = if fresh { newest_changed(store, account, folder, cursor).await } else { store.changes_after(account, folder, Some(cursor), None, MAX_CHANGE_ROWS).await }
-                {
-                    for it in &page.changed {
-                        if full(out, events, budget) {
-                            stopped = true;
-                            break;
-                        }
-                        let created = it.created_modseq > p.base;
-                        let mid = mid_for_item_row(it.id);
-                        let ty = if created { FNEV_OBJECT_CREATED } else { FNEV_OBJECT_MODIFIED };
-                        for r in regs.iter().filter(|r| match r.scope {
-                            Scope::Store => true,
-                            Scope::Folder(f) => f == folder,
-                            Scope::Message(f, m) => f == folder && m == it.id,
-                            Scope::Table { .. } | Scope::Rows => false,
-                        }) {
-                            if full(out, events, budget) {
-                                break;
-                            }
-                            if wants(r, ty) {
-                                events += 1;
-                                header(out, r.handle, r.logon_id);
-                                out.u16(0x8000 | ty).bytes(&fid.to_wire()).bytes(&mid.to_wire()).u16(0);
-                            }
-                            if created && is_inbox && wants(r, FNEV_NEW_MAIL) && !it.flags.contains(Flags::SEEN) && !it.flags.contains(Flags::DRAFT) {
-                                events += 1;
-                                header(out, r.handle, r.logon_id);
-                                out.u16(0x8000 | FNEV_NEW_MAIL).bytes(&fid.to_wire()).bytes(&mid.to_wire());
-                                out.u32(0).u8(1).utf16z(&it.item_class);
-                            }
-                        }
-                        p.changed = Some(ChangeCursor { modseq: it.modseq, id: it.id });
-                    }
-                    // A short page is the end of the changed items; a full one may have more behind it.
-                    if !stopped && (fresh || (page.changed.len() as i64) < MAX_CHANGE_ROWS) {
-                        p.changed = None;
-                    }
-                } else {
-                    p.changed = None;
-                }
-            }
-            // Removals follow the changed items in the same collection once that list is exhausted.
-            if p.changed.is_none()
-                && let Some(cursor) = p.removed
+        for r in regs {
+            if let Scope::Table { handle, folder: f } = r.scope
+                && f == folder
+                && wants(r, FNEV_TABLE_MODIFIED)
             {
-                let mut stopped = false;
-                if !full(out, events, budget)
-                    && let Ok(page) = if fresh { newest_removed(store, account, folder, cursor).await } else { store.changes_after(account, folder, None, Some(cursor), MAX_CHANGE_ROWS).await }
-                {
-                    for tomb in &page.removed {
-                        if full(out, events, budget) {
-                            stopped = true;
-                            break;
+                let mut w = Writer::new();
+                header(&mut w, handle, r.logon_id);
+                w.u16(FNEV_TABLE_MODIFIED).u16(TABLE_CHANGED);
+                notes.push((r.handle, w.into_vec()));
+            }
+        }
+        let watchers: Vec<&Registration> = regs.iter().filter(|r| wants(r, FNEV_OBJECT_MODIFIED) && (matches!(r.scope, Scope::Store) || matches!(r.scope, Scope::Folder(f) if f == folder))).collect();
+        if !watchers.is_empty() {
+            let fid = ids.fid(folder).await;
+            // A search folder holds no messages itself, so the store would count none.
+            let counts = if env.folders.search(folder).is_some() { Some(None) } else { store.folder_counts(account, folder).await.ok().map(Some) };
+            if let Some(counts) = counts {
+                for r in watchers {
+                    let mut w = Writer::new();
+                    header(&mut w, r.handle, r.logon_id);
+                    match &counts {
+                        None => {
+                            w.u16(FNEV_OBJECT_MODIFIED).bytes(&fid).u16(0);
                         }
-                        let mid = mid_for_item_row(tomb.item_id);
-                        for r in regs.iter().filter(|r| matches!(r.scope, Scope::Store) || matches!(r.scope, Scope::Folder(f) if f == folder) || matches!(r.scope, Scope::Message(f, m) if f == folder && m == tomb.item_id)) {
-                            if full(out, events, budget) {
-                                break;
-                            }
-                            if wants(r, FNEV_OBJECT_DELETED) {
-                                events += 1;
-                                header(out, r.handle, r.logon_id);
-                                out.u16(0x8000 | FNEV_OBJECT_DELETED).bytes(&fid.to_wire()).bytes(&mid.to_wire());
-                            }
+                        Some(c) => {
+                            w.u16(FNEV_OBJECT_MODIFIED | 0x1000 | 0x2000).bytes(&fid).u16(0);
+                            w.u32(c.total.clamp(0, i64::from(u32::MAX)) as u32).u32(c.unread.clamp(0, i64::from(u32::MAX)) as u32);
                         }
-                        p.removed = Some(ChangeCursor { modseq: tomb.modseq, id: tomb.item_id });
                     }
-                    if !stopped && (fresh || (page.removed.len() as i64) < MAX_CHANGE_ROWS) {
-                        p.removed = None;
-                    }
-                } else {
-                    p.removed = None;
+                    notes.push((r.handle, w.into_vec()));
                 }
             }
         }
-        // The folder itself: counts changed (with the change that marked it, as before).
-        // A search folder holds no messages itself, so the store would count none.
-        if marked && env.folders.search(folder).is_some() {
-            for r in regs.iter().filter(|r| wants(r, FNEV_OBJECT_MODIFIED) && (matches!(r.scope, Scope::Store) || matches!(r.scope, Scope::Folder(f) if f == folder))) {
-                if full(out, events, budget) {
-                    break;
-                }
+        // Counts do not push older notifications out of a full queue.
+        if let Ok(mut q) = shared.queue.lock() {
+            let room = MAX_EVENTS.saturating_sub(q.len());
+            q.extend(notes.into_iter().take(room));
+        }
+    }
+    // As much of the queue as the response has room for; the rest follows.
+    if let Ok(mut q) = shared.queue.lock() {
+        while let Some((handle, note)) = q.front() {
+            if events >= MAX_EVENTS || out.len() + note.len() + EVENT_MARGIN > budget {
+                break;
+            }
+            // A registration released since then is told nothing.
+            if regs.iter().any(|r| r.handle == *handle) {
+                out.bytes(note);
                 events += 1;
-                header(out, r.handle, r.logon_id);
-                out.u16(FNEV_OBJECT_MODIFIED).bytes(&fid.to_wire()).u16(0);
             }
-        } else if marked && let Ok(c) = store.folder_counts(account, folder).await {
-            for r in regs.iter().filter(|r| matches!(r.scope, Scope::Store) || matches!(r.scope, Scope::Folder(f) if f == folder)) {
-                if full(out, events, budget) {
-                    break;
-                }
-                if wants(r, FNEV_OBJECT_MODIFIED) {
-                    events += 1;
-                    header(out, r.handle, r.logon_id);
-                    out.u16(FNEV_OBJECT_MODIFIED | 0x1000 | 0x2000).bytes(&fid.to_wire()).u16(0);
-                    out.u32(c.total.clamp(0, i64::from(u32::MAX)) as u32).u32(c.unread.clamp(0, i64::from(u32::MAX)) as u32);
-                }
-            }
-        }
-        if p.changed.is_some() || p.removed.is_some() {
-            partial.insert(folder, p);
+            q.pop_front();
         }
     }
-    // Unfinished folders continue with the next collection and keep the session polling.
-    let unfinished = !partial.is_empty();
-    for (f, p) in partial {
-        shared.keep_partial(f, p);
-    }
-    if unfinished {
+    if shared.has_queued() {
         shared.still_pending();
     }
     // Tables: their row changes (Exchange MapiViewMessage / MapiViewFolder.OnNotification).
     let mut changes: HashMap<i64, Option<ex_store::Changes>> = HashMap::new();
+    let folders_changed = dirty.contains(&None) && regs.iter().any(|r| r.scope == Scope::Rows);
+    let hierarchy = if folders_changed { store.folder_changes(account, since).await.ok().map(|(f, _)| f) } else { None };
+    // The folders that were created, deleted, moved or copied: what a hierarchy table gets or loses as a row, and
+    // whose parents' rows change.
+    let tree = match seen {
+        Some((event_account, after)) if folders_changed => store.folder_tree_events_after(event_account, after, MAX_TREE_EVENTS).await.unwrap_or_default(),
+        _ => Vec::new(),
+    };
     for r in regs.iter().filter(|r| r.scope == Scope::Rows) {
         if full(out, events, budget) {
             break;
         }
         if let Some(Obj::Table(t)) = objects.get_mut(&r.handle) {
-            table_rows(env, t, r, &dirty, hierarchy.as_deref(), since, &mut changes, budget, out, &mut events).await;
+            table_rows(env, t, r, &dirty, hierarchy.as_deref(), &tree, since, &mut changes, budget, out, &mut events).await;
         }
     }
     let _ = pv::filetime;
@@ -621,6 +640,7 @@ async fn table_rows(
     r: &Registration,
     dirty: &[Option<i64>],
     hierarchy: Option<&[ex_store::Folder]>,
+    tree: &[events::Event],
     since: i64,
     changes: &mut HashMap<i64, Option<ex_store::Changes>>,
     budget: usize,
@@ -634,15 +654,35 @@ async fn table_rows(
             let in_scope = |id: i64, parent: Option<i64>| {
                 parent == Some(folder) || (deep && (under(env, id, folder) || parent.is_some_and(|p| under(env, p, folder))))
             };
-            for f in hierarchy.unwrap_or_default().iter().filter(|f| f.special.is_none() && in_scope(f.id, f.parent_id)) {
-                let ev = if f.deleted {
-                    TABLE_ROW_DELETED
-                } else if created_since(f, since) {
-                    TABLE_ROW_ADDED
-                } else {
-                    TABLE_ROW_MODIFIED
+            for f in hierarchy.unwrap_or_default().iter().filter(|f| f.special.is_none()) {
+                // Where it was before its first move since the last collection, and whether it is new.
+                let mut moves = tree.iter().filter(|a| a.object_id == f.id && a.kind != events::DELETED);
+                let first = moves.next();
+                let new = first.is_some_and(|a| a.kind != events::MOVED);
+                let was = first.filter(|_| !new).and_then(|a| a.old_parent_id);
+                let is_in = in_scope(f.id, f.parent_id);
+                // (`in_scope` of the old parent alone: `under` of the folder itself would answer for where it is now.)
+                let was_in = was.is_some_and(|p| p == folder || (deep && under(env, p, folder)));
+                let ev = match (was.is_some(), was_in, is_in) {
+                    (true, true, false) => TABLE_ROW_DELETED,
+                    (true, false, true) if !f.deleted => TABLE_ROW_ADDED,
+                    (true, false, _) => continue,
+                    (_, _, false) => continue,
+                    _ if f.deleted => TABLE_ROW_DELETED,
+                    _ if new => TABLE_ROW_ADDED,
+                    _ => TABLE_ROW_MODIFIED,
                 };
                 evs.push((ev, f.id, None));
+            }
+            // A folder that got or lost a subfolder is modified: its row carries `PidTagSubfolders`.
+            let mut parents = HashSet::new();
+            for p in tree.iter().flat_map(count_changed).filter(|p| parents.insert(*p)) {
+                if let Some(f) = env.folders.get(p)
+                    && in_scope(p, f.parent_id)
+                    && !evs.iter().any(|(_, k, _)| *k == p)
+                {
+                    evs.push((TABLE_ROW_MODIFIED, p, None));
+                }
             }
             // A folder whose messages changed is modified (its counts).
             for d in dirty.iter().flatten() {
@@ -711,11 +751,7 @@ async fn table_rows(
     t.prefetch(env, &keys).await;
     let table_fid = t.folder().map(|f| fid_for_folder_row(f).to_wire());
     let flags = |fid: &[u8; 8]| FNEV_TABLE_MODIFIED | MOD_MESSAGE | if Some(*fid) != table_fid { MOD_SEARCH_FOLDER } else { 0 };
-    // The ids of a row: (fid, mid) of a message row, (fid, 0) of a folder row.
-    let ids = |key: i64, folder: Option<i64>| match folder {
-        Some(f) => (fid_for_folder_row(f).to_wire(), mid_for_item_row(key).to_wire()),
-        None => (fid_for_folder_row(key).to_wire(), [0u8; 8]),
-    };
+    let mut names = Ids::new(env);
     let mut body = Writer::new();
     let mut count = 0usize;
     // Exchange (`NotificationDataQueue.CollapseTableNotifications`): when the queue cannot hold the table's row
@@ -726,7 +762,7 @@ async fn table_rows(
             collapse = true;
             break;
         }
-        let (fid, mid) = ids(key, folder);
+        let (fid, mid) = row_ids(&mut names, key, folder).await;
         if ev == TABLE_ROW_DELETED {
             header(&mut body, r.handle, r.logon_id);
             body.u16(flags(&fid)).u16(ev).bytes(&fid).bytes(&mid).u32(0);
@@ -752,7 +788,7 @@ async fn table_rows(
             break;
         }
         let (pfid, pmid) = match prev {
-            Some((k, f)) => ids(k, if is_hierarchy { None } else { f }),
+            Some((k, f)) => row_ids(&mut names, k, if is_hierarchy { None } else { f }).await,
             None => ([0u8; 8], [0u8; 8]),
         };
         header(&mut body, r.handle, r.logon_id);
@@ -768,6 +804,15 @@ async fn table_rows(
     }
     *events += count;
     out.bytes(body.as_slice());
+}
+
+/// The ids of a table row: (FID, MID) of a message row, (FID, 0) of a folder row, as the rows' own columns give them
+/// (a message row's `PidTagFolderId` is the row-derived one).
+async fn row_ids(ids: &mut Ids<'_>, key: i64, folder: Option<i64>) -> ([u8; 8], [u8; 8]) {
+    match folder {
+        Some(f) => (fid_for_folder_row(f).to_wire(), ids.mid(key).await),
+        None => (ids.fid(key).await, [0u8; 8]),
+    }
 }
 
 /// Whether `id` is `root` or lies below it.
@@ -802,10 +847,4 @@ async fn folder_changes<'a>(
         slot.insert(ch);
     }
     cache.get(&folder).and_then(Option::as_ref)
-}
-
-/// A folder is "new" when its row was written after the baseline and nothing but its creation can have
-/// produced that change number; without a created-at column this is approximated by the uid counter.
-fn created_since(f: &ex_store::Folder, since: i64) -> bool {
-    f.modseq > since && f.uid_next <= 1
 }

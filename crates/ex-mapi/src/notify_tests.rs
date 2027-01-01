@@ -114,6 +114,8 @@ async fn mass_change(budget: usize) {
     let env = session_env(&e, acct).await;
     // The baseline a session has after logon; the changes below are the ones it must hear about.
     let since = e.state.store.modseq(acct).await.unwrap();
+    let shared = NotifyShared::default();
+    shared.watch(&e.state.store, acct).await;
     // One transaction, one change number per item, in this order.
     let updates: Vec<(i64, Flags)> = ids
         .iter()
@@ -124,7 +126,6 @@ async fn mass_change(budget: usize) {
         N
     );
 
-    let shared = NotifyShared::default();
     shared.poke(Some(inbox));
     let regs = [Registration {
         handle: 7,

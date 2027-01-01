@@ -1432,7 +1432,7 @@ async fn smtp_delivery_moves_the_inbox_row_of_outlooks_hierarchy_table() {
 
     let out = ol.exec(vec![]).await;
     let ns = notes(&out, &cols);
-    assert!(ns.iter().any(|n| matches!(n, Note::NewMail { handle, fid, class } if *handle == reg && *fid == inbox_fid && class == "IPM.Note")), "{ns:?}");
+    assert!(ns.iter().any(|n| matches!(n, Note::NewMail { handle, fid, class } if *handle == reg && *fid == inbox_fid && class == "IPM.NOTE")), "{ns:?}");
     let row = ns
         .iter()
         .find_map(|n| match n {

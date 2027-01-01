@@ -998,7 +998,11 @@ impl EmsmdbSession {
                     fail(w, rop, out_idx, EC_NOT_FOUND);
                     return Ok(());
                 }
-                match m.and_then(crate::ids::item_from_mid) {
+                let item = match m {
+                    Some(m) => env.item_row(m).await,
+                    None => None,
+                };
+                match item {
                     Some(item) => Scope::Message(folder, item),
                     None => Scope::Folder(folder),
                 }
@@ -1015,13 +1019,17 @@ impl EmsmdbSession {
             Scope::Table { folder, .. } => Scope::Table { handle: h, folder },
             s => s,
         };
-        self.add_registration(env, Registration { handle: h, logon_id, types, scope });
+        self.add_registration(env, Registration { handle: h, logon_id, types, scope }).await;
         ok(w, rop, out_idx);
         Ok(())
     }
 
     /// Starts reporting the changes `reg` asks for.
-    pub(crate) fn add_registration(&mut self, env: &Env, reg: Registration) {
+    pub(crate) async fn add_registration(&mut self, env: &Env, reg: Registration) {
+        if self.regs.is_empty() {
+            self.notify.forget();
+        }
+        self.notify.watch(env.store(), env.account()).await;
         if self.notify_since.is_none() {
             // Cannot await here; the baseline is taken lazily by the first collection (modseq 0 would replay
             // history), so use the account change counter captured when the environment was built.

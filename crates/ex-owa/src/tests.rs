@@ -817,6 +817,46 @@ async fn new_mail_is_pushed_on_the_pending_get() {
 }
 
 #[tokio::test]
+async fn only_a_delivery_is_pushed_as_new_mail() {
+    use futures_util::StreamExt;
+    let e = env().await;
+    let bob = logon(&e, "bob@example.test", "secret", "4").await;
+    let (bob, canary) = get_canary(&e, &bob).await;
+    let store = &e.state.store;
+    let acct = store.account_by_address("bob@example.test").await.unwrap().unwrap().id;
+    let inbox = store.folder_by_role(acct, ex_store::FolderRole::Inbox).await.unwrap().id;
+    let drafts = store.folder_by_role(acct, ex_store::FolderRole::Drafts).await.unwrap().id;
+    let raw = |subject: &str| format!("From: A <a@example.test>\r\nTo: bob@example.test\r\nSubject: {subject}\r\n\r\nx\r\n").into_bytes();
+    let moved = store.append_message(acct, drafts, &raw("Moved unread"), ex_store::Flags::default(), &[], None).await.unwrap().id;
+    let copied = store.append_message(acct, drafts, &raw("Copied unread"), ex_store::Flags::default(), &[], None).await.unwrap().id;
+    let r = service(&e, &bob, &canary, "SubscribeToNotification", &json!({"request": {}, "subscriptionData": [
+        {"SubscriptionId": "NewMailNotification", "Parameters": {"NotificationType": "NewMailNotification"}},
+        {"SubscriptionId": "HierarchyNotification", "Parameters": {"NotificationType": "HierarchyNotification"}}]})).await;
+    assert_eq!(r.status, StatusCode::OK);
+    let r = send(&e, "POST", "/owa/ev.owa2?ns=PendingRequest&ev=FinishNotificationRequest&UA=0", &[("cookie", &bob), ("x-owa-canary", &canary)], "").await;
+    let cid = r.json()["cid"].as_str().unwrap().to_owned();
+    let path = format!("/owa/ev.owa2?ns=PendingRequest&ev=PendingNotificationRequest&UA=0&cid={cid}&X-OWA-CANARY={canary}");
+    let req = Request::builder().method("GET").uri(path).header("host", "mail.example.test").header("cookie", &bob).body(Body::empty()).unwrap();
+    let mut stream = handle(e.state.clone(), req).await.into_body().into_data_stream();
+    let mut seen = String::new();
+    let read_until = async |stream: &mut axum::body::BodyDataStream, seen: &mut String, until: &str| {
+        let end = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !seen.contains(until) {
+            let chunk = tokio::time::timeout_at(end, stream.next()).await.unwrap_or_else(|_| panic!("no {until} in {seen}")).expect("stream ended").unwrap();
+            seen.push_str(&String::from_utf8_lossy(&chunk));
+        }
+    };
+    read_until(&mut stream, &mut seen, "{id:'pg',data:'noerr'}").await;
+    store.move_item(acct, moved, inbox).await.unwrap();
+    store.copy_item(acct, copied, inbox).await.unwrap();
+    read_until(&mut stream, &mut seen, "\"unreadCount\":2").await;
+    assert!(!seen.contains("\"Sender\""), "{seen}");
+    store.append_delivered(acct, inbox, &raw("Delivered"), ex_store::Flags::default()).await.unwrap();
+    read_until(&mut stream, &mut seen, "\"Subject\":\"Delivered\"").await;
+    assert_eq!(seen.matches("\"Sender\"").count(), 1, "{seen}");
+}
+
+#[tokio::test]
 async fn client_files_come_from_the_configured_directory_only() {
     let e = env().await;
     let client = tempfile::tempdir().unwrap();

@@ -379,6 +379,16 @@ impl Store {
         Ok(r.into())
     }
 
+    /// The SourceKey a client imported for a folder, also of one that is deleted (notifications name it).
+    pub async fn folder_source_key(&self, account_id: i64, folder_id: i64) -> Result<Option<Vec<u8>>> {
+        Ok(sqlx::query_scalar::<_, Option<Vec<u8>>>("SELECT src_key FROM folder WHERE account_id = ? AND id = ?")
+            .bind(account_id)
+            .bind(folder_id)
+            .fetch_optional(self.pool())
+            .await?
+            .flatten())
+    }
+
     /// ICS identity of one folder.
     pub async fn folder_ics(&self, account_id: i64, folder_id: i64) -> Result<IcsFolder> {
         let r: FolderRow = sqlx::query_as(concat!(
@@ -449,6 +459,20 @@ impl Store {
     ) -> Result<()> {
         let n = sqlx::query("UPDATE folder SET src_key = ?, chg_key = ?, pcl = ?, ics_cn = modseq WHERE account_id = ? AND id = ?")
             .bind(src_key)
+            .bind(chg_key)
+            .bind(pcl)
+            .bind(account_id)
+            .bind(folder_id)
+            .execute(self.writer())
+            .await?
+            .rows_affected();
+        if n == 0 { Err(Error::NotFound) } else { Ok(()) }
+    }
+
+    /// The change key and PredecessorChangeList a client's upload leaves on an existing folder, which keeps its SourceKey
+    /// and change number; like [`Store::set_folder_identity`] they stay in force until the folder changes again.
+    pub async fn set_folder_versions(&self, account_id: i64, folder_id: i64, chg_key: &[u8], pcl: &[u8]) -> Result<()> {
+        let n = sqlx::query("UPDATE folder SET chg_key = ?, pcl = ?, ics_cn = modseq WHERE account_id = ? AND id = ?")
             .bind(chg_key)
             .bind(pcl)
             .bind(account_id)

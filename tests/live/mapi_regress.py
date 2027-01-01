@@ -164,7 +164,8 @@ def compare(lab, loc):
             # A null object (0x4B9) answers every ROP that addresses a handle the replay never got, whatever the lab said
             # (the lab may answer ecNotSupported / ecNotFound to the same ROP: OpenStream on a folder, a missing property).
             null_obj = re.search(r"0x000004B9|ecNullObject", b["res"])
-            if desync and (null_obj or (ok_lab and "ecNotFound" in b["res"])):
+            # (0x80040803 ecSyncNoParent is the "not found" of an imported folder change whose parent the replay lacks.)
+            if desync and (null_obj or (ok_lab and re.search(r"ecNotFound|0x80040803", b["res"]))):
                 # follow-on of the first failure: the replay no longer holds the handle/object the lab session did
                 add(a, "cascade", field="result", lab_v=a["res"], loc_v=b["res"])
             else:

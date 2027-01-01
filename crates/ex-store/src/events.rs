@@ -195,6 +195,40 @@ impl Store {
         .await?)
     }
 
+    /// The mailbox's events with a counter between `after` and `before` (both exclusive), newest first, at most
+    /// `limit`: a bounded notification queue keeps the newest, so it is read from that end.
+    pub async fn events_newest(&self, account_id: i64, after: i64, before: i64, limit: u32) -> Result<Vec<Event>> {
+        Ok(sqlx::query_as(
+            "SELECT seq, at_ms, kind, is_folder, object_id, created_modseq, parent_id, old_object_id, old_created_modseq, \
+             old_parent_id, ipm FROM event_history WHERE account_id = ? AND seq > ? AND seq < ? ORDER BY seq DESC LIMIT ?",
+        )
+        .bind(account_id)
+        .bind(after)
+        .bind(before)
+        .bind(limit)
+        .fetch_all(self.pool())
+        .await?)
+    }
+
+    /// The folders that were created, deleted, moved or copied after the counter `after`, oldest first, at most
+    /// `limit`: the changes of the folder tree.
+    pub async fn folder_tree_events_after(&self, account_id: i64, after: i64, limit: u32) -> Result<Vec<Event>> {
+        Ok(sqlx::query_as(
+            "SELECT seq, at_ms, kind, is_folder, object_id, created_modseq, parent_id, old_object_id, old_created_modseq, \
+             old_parent_id, ipm FROM event_history WHERE account_id = ? AND seq > ? AND is_folder AND kind IN (?, ?, ?, ?) \
+             ORDER BY seq LIMIT ?",
+        )
+        .bind(account_id)
+        .bind(after)
+        .bind(CREATED)
+        .bind(DELETED)
+        .bind(MOVED)
+        .bind(COPIED)
+        .bind(limit)
+        .fetch_all(self.pool())
+        .await?)
+    }
+
     /// The counter of the newest event of the database (0 before the first).
     pub async fn last_event(&self) -> Result<i64> {
         Ok(sqlx::query_scalar("SELECT seq FROM sqlite_sequence WHERE name = 'event_history'")

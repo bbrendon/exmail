@@ -502,6 +502,17 @@ pub fn pcl_merge(pcl: &[u8], xid: &[u8]) -> Vec<u8> {
     out
 }
 
+/// The PCL holding the changes of both.
+pub fn pcl_union(a: &[u8], b: &[u8]) -> Vec<u8> {
+    let mut out = pcl_merge(a, &[]);
+    for (g, local) in parse_pcl(b).unwrap_or_default() {
+        let mut xid = g.to_bytes_le().to_vec();
+        xid.extend_from_slice(&local);
+        out = pcl_merge(&out, &xid);
+    }
+    out
+}
+
 /// Whether the PCL `a` already holds every change of the PCL `b`: each entry of `b` has an entry of the same GUID in
 /// `a` with a counter at least as high.
 pub fn pcl_covers(a: &[u8], b: &[u8]) -> bool {
